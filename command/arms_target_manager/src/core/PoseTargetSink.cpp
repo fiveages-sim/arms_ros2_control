@@ -1,10 +1,10 @@
 //
-// PoseTargetSink 实现：发送、显示、回显抑制、交接过渡、冻结追赶。
+// PoseTargetSink 实现：发送、显示、回显抑制、交接过渡。
 //
 // 关键点：
-//   * 发布前依次做：冻结追赶快照 → 交接过渡插值 → 发消息 → 刷新显示；
+//   * 发布前依次做：交接过渡插值 → 发消息 → 刷新显示；
 //   * 回显抑制期内只记录不显示，避免手动拖动时 marker 被拉回；
-//   * invalidate() 会清掉全部缓存（含冻结追赶状态）。
+//   * invalidate() 会清掉全部缓存。
 //
 // 注意：
 //   坐标系换算是外部注入的，因此本文件不直接依赖 TF，便于测试。
@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <utility>
+
+#include <Eigen/Geometry>
 
 namespace arms_ros2_control::command
 {
@@ -47,27 +49,6 @@ namespace arms_ros2_control::command
             out.orientation.w = q.w();
             return out;
         }
-
-        void toEigen(const geometry_msgs::msg::Pose& pose,
-                     Eigen::Vector3d& position, Eigen::Quaterniond& orientation)
-        {
-            position = Eigen::Vector3d(pose.position.x, pose.position.y, pose.position.z);
-            orientation = Eigen::Quaterniond(
-                pose.orientation.w, pose.orientation.x,
-                pose.orientation.y, pose.orientation.z);
-        }
-
-        void fromEigen(const Eigen::Vector3d& position, const Eigen::Quaterniond& orientation,
-                       geometry_msgs::msg::Pose& pose)
-        {
-            pose.position.x = position.x();
-            pose.position.y = position.y();
-            pose.position.z = position.z();
-            pose.orientation.x = orientation.x();
-            pose.orientation.y = orientation.y();
-            pose.orientation.z = orientation.z();
-            pose.orientation.w = orientation.w();
-        }
     } // namespace
 
     PoseTargetSink::PoseTargetSink(std::string control_frame, std::string marker_frame)
@@ -97,11 +78,12 @@ namespace arms_ros2_control::command
     /**
      * @brief 发布一个目标位姿
      *
-     * 处理顺序：冻结追赶（可选）→ 交接平滑 → 发布 → 刷新显示。
+     * 处理顺序：交接平滑 → 发布 → 刷新显示。
      * 目标始终以控制坐标系传入，发布时也不再换算（下游按同一基准系解释）。
+     * 冻结追赶由输入侧负责，输出层只保证“发出去的值就是收到的值”。
      *
      * @param control_pose 控制坐标系下的目标位姿
-     * @param options 本次发布选项（是否带时间戳、是否过滤冻结、是否手动来源等）
+     * @param options 本次发布选项（是否带时间戳、是否手动来源等）
      * @return false 表示未绑定发布器，或本次未发出
      */
     bool PoseTargetSink::publish(
@@ -113,15 +95,6 @@ namespace arms_ros2_control::command
         }
 
         geometry_msgs::msg::Pose out = control_pose;
-        if (options.filter_stale)
-        {
-            Eigen::Vector3d position;
-            Eigen::Quaterniond orientation;
-            toEigen(out, position, orientation);
-            stale_.apply(position, orientation);
-            fromEigen(position, orientation, out);
-        }
-
         const auto now = std::chrono::steady_clock::now();
         if (has_handover_)
         {
@@ -252,22 +225,6 @@ namespace arms_ros2_control::command
         return true;
     }
 
-    bool PoseTargetSink::refreshViewFromReported()
-    {
-        if (!last_reported_ || !view_ || !transform_)
-        {
-            return false;
-        }
-        geometry_msgs::msg::Pose marker_pose;
-        if (!transform_(last_reported_->pose, last_reported_->header.frame_id,
-                        marker_frame_, marker_pose))
-        {
-            return false;
-        }
-        view_(marker_pose);
-        return true;
-    }
-
     /**
      * @brief 清空全部缓存（命令/发布/回显/交接/冻结追赶）
      *
@@ -280,7 +237,6 @@ namespace arms_ros2_control::command
         last_reported_.reset();
         has_handover_ = false;
         echo_hold_until_ = std::chrono::steady_clock::time_point{};
-        stale_.reset();
     }
 
     /**

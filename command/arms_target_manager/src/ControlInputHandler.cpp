@@ -120,7 +120,7 @@ namespace arms_ros2_control::command
         }
 
         if (hasValidInput && target_manager_ &&
-            target_manager_->getCurrentMode() != MarkerState::CONTINUOUS)
+            target_manager_->getCurrentMode() != MarkerState::Continuous)
         {
             target_manager_->togglePublishMode();
             RCLCPP_INFO(node_->get_logger(), "🎮 ArmsTargetManager switched to CONTINUOUS mode for control input");

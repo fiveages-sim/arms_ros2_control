@@ -43,8 +43,7 @@ namespace arms_ros2_control::command
         SkeletonCore = 1u << 6,
         SkeletonArms = 1u << 7,
         Footprint = 1u << 8,
-        SkeletonLegs = 1u << 9,   // 预留
-        Count = 10,
+        Count = 9,
     };
 
     using Caps = uint32_t;
@@ -52,6 +51,33 @@ namespace arms_ros2_control::command
     constexpr Caps capOf(InputCap cap)
     {
         return static_cast<Caps>(cap);
+    }
+
+    /**
+     * 能力位 → 位下标（0..8）。
+     *
+     * InputCap 的取值是位标志（1u<<n），不能直接当数组下标用；
+     * 早期实现直接强转导致 seen_ 越界写入，这里统一走本函数。
+     * 传入 Count 或非法值时返回 Count，调用方按“越界”处理。
+     */
+    constexpr std::size_t capIndex(InputCap cap) noexcept
+    {
+        if (cap == InputCap::Count)
+        {
+            return static_cast<std::size_t>(InputCap::Count);
+        }
+        auto bits = static_cast<std::uint32_t>(cap);
+        if (bits == 0U)
+        {
+            return static_cast<std::size_t>(InputCap::Count);
+        }
+        std::size_t index = 0;
+        while ((bits & 1U) == 0U)
+        {
+            bits >>= 1U;
+            ++index;
+        }
+        return index;
     }
 
     /** 骨架关节。新增关节在这里加一项即可。 */
@@ -135,8 +161,12 @@ namespace arms_ros2_control::command
         [[nodiscard]] bool seen(InputCap cap) const;
         /** 这一类数据当前仍然新鲜（在超时阈值内）。 */
         [[nodiscard]] bool fresh(InputCap cap) const;
-        /** 当前仍然新鲜的能力位集合。 */
-        [[nodiscard]] Caps available() const;
+
+        /** 某个骨架关节当前是否既有效又未超时。 */
+        [[nodiscard]] bool jointFresh(Joint joint) const
+        {
+            return freshAt(joints_[static_cast<size_t>(joint)]);
+        }
 
         /**
          * 检查一组能力是否齐备；不齐时把中文说明填进 missing。
@@ -148,6 +178,9 @@ namespace arms_ros2_control::command
 
     private:
         [[nodiscard]] bool freshAt(const PoseSample& sample) const;
+
+        /** 标记某类能力“至少收到过一次”（内部按位下标写入，越界即忽略）。 */
+        void markSeen(InputCap cap);
 
         double timeout_sec_{0.2};
         std::array<PoseSample, 2> hands_;

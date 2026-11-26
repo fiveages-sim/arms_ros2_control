@@ -132,7 +132,7 @@ namespace arms_ros2_control::command
         {
             st.rejected++;
             st.last_reason = "no_publisher";
-            return {false, st.last_reason};
+            return {false, VerdictCode::NoPublisher, st.last_reason};
         }
 
         geometry_msgs::msg::Pose requested;
@@ -149,14 +149,14 @@ namespace arms_ros2_control::command
         {
             st.rejected++;
             st.last_reason = "no_tf";
-            return {false, st.last_reason};
+            return {false, VerdictCode::NoTransform, st.last_reason};
         }
         if (!std::isfinite(pose.position.x) || !std::isfinite(pose.position.y) ||
             !std::isfinite(pose.position.z) || !std::isfinite(pose.orientation.w))
         {
             st.rejected++;
             st.last_reason = "invalid_pose";
-            return {false, st.last_reason};
+            return {false, VerdictCode::InvalidPose, st.last_reason};
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -189,12 +189,11 @@ namespace arms_ros2_control::command
         {
             st.accepted++;
             st.last_reason = "preview";
-            return {true, st.last_reason};
+            return {true, VerdictCode::Preview, st.last_reason};
         }
 
         PoseTargetSink::Options options;
         options.stamped = intent.one_shot;
-        options.filter_stale = intent.filter_stale;
         options.manual = intent.source == SourceId::Rviz;
         options.handover = st.policy.handover_ramp;
         options.echo_hold = st.policy.echo_hold_after_manual;
@@ -203,12 +202,12 @@ namespace arms_ros2_control::command
         {
             st.rejected++;
             st.last_reason = "publish_failed";
-            return {false, st.last_reason};
+            return {false, VerdictCode::PublishFailed, st.last_reason};
         }
 
         st.accepted++;
         st.last_reason = "ok";
-        return {true, st.last_reason};
+        return {true, VerdictCode::Ok, st.last_reason};
     }
 
     void TargetRouter::release(Channel channel, SourceId source)
@@ -326,11 +325,6 @@ namespace arms_ros2_control::command
         return state(channel).sink.refreshViewFromLastCommand();
     }
 
-    bool TargetRouter::refreshViewFromReported(Channel channel)
-    {
-        return state(channel).sink.refreshViewFromReported();
-    }
-
     void TargetRouter::clearEchoHold(Channel channel)
     {
         state(channel).sink.clearEchoHold();
@@ -362,77 +356,6 @@ namespace arms_ros2_control::command
     bool TargetRouter::hasPublisher(Channel channel) const
     {
         return state(channel).sink.hasPublisher();
-    }
-
-    /**
-     * @brief 当前控制权快照
-     */
-    TeleopStatus TargetRouter::status() const
-    {
-        TeleopStatus out;
-        for (size_t i = 0; i < static_cast<size_t>(Channel::Count); ++i)
-        {
-            const auto channel = static_cast<Channel>(i);
-            const auto& st = state(channel);
-            const Ownership own =
-                ownership_.ownership(channel, std::chrono::steady_clock::now());
-            auto& entry = out.channels[i];
-            entry.channel = channel;
-            entry.owner = own.owner;
-            entry.priority = own.priority;
-            entry.active = own.active;
-            entry.blocked_for_control_input =
-                ownership_.isBlocked(channel, SourceId::ControlInput);
-            entry.has_target = st.sink.lastCommand().has_value();
-            entry.accepted = st.accepted;
-            entry.rejected = st.rejected;
-            entry.last_reason = st.last_reason;
-        }
-        return out;
-    }
-
-    /**
-     * @brief 通道名（left_arm / right_arm / head / body / base）
-     */
-    const char* TargetRouter::channelName(Channel channel)
-    {
-        switch (channel)
-        {
-            case Channel::ArmLeft:
-                return "left_arm";
-            case Channel::ArmRight:
-                return "right_arm";
-            case Channel::Head:
-                return "head";
-            case Channel::Body:
-                return "body";
-            case Channel::Base:
-                return "base";
-            case Channel::Count:
-                break;
-        }
-        return "unknown";
-    }
-
-    /**
-     * @brief 来源名（vr / rviz / control_input / ...）
-     */
-    const char* TargetRouter::sourceName(SourceId source)
-    {
-        switch (source)
-        {
-            case SourceId::None:
-                return "none";
-            case SourceId::Vr:
-                return "vr";
-            case SourceId::Rviz:
-                return "rviz";
-            case SourceId::ControlInput:
-                return "control_input";
-            case SourceId::External:
-                return "external";
-        }
-        return "unknown";
     }
 
     /**

@@ -6,11 +6,11 @@
 //   设备（手柄 / 手套 / 键盘）只负责上报编号，编号代表什么由这张表统一回答。
 //
 // 用法：
-//   decodeAction(code) 得到一个 Action，再交给会话层（ModeRegistry）判断
+//   decodeAction(code) 得到一个 Action，再交给会话层（VrSession::allows）判断
 //   当前模式是否允许它，最后才进入具体处理函数。
 //
 // 注意：
-//   这里不描述“哪个模式允许哪个动作”（那是 ModeRegistry 的事），
+//   这里不描述“哪个模式允许哪个动作”（那是 VrSession 的事），
 //   也不做任何动作处理。新增组合键只改本文件的 kDefaultBindings。
 //
 #pragma once
@@ -28,7 +28,6 @@ namespace arms_ros2_control::command
         // 状态机
         FsmNext,
         FsmBack,
-        FsmToggleRest,
         // 手臂更新
         UpdateToggle,
         ArmToggleLeft,
@@ -55,8 +54,6 @@ namespace arms_ros2_control::command
         HomeJointToggle,
         // 底盘
         ChassisToggle,
-        // 校准
-        ScaleCalibrate,
         Count,
     };
 
@@ -90,7 +87,7 @@ namespace arms_ros2_control::command
      * 默认绑定表：与头显侧（xr_target_node）现有的编号一一对应。
      *
      * 注意这里只描述“编号→动作”，不描述“哪个模式允许这个动作”，
-     * 后者在 ModeRegistry 里声明。两件事分开，加模式时不用改这张表。
+     * 后者在 VrSession 的模式规则表里声明。两件事分开，加模式时不用改这张表。
      */
     inline constexpr BindingRule kDefaultBindings[] = {
         {3, 0, 0, Action::ArmToggleLeft},
@@ -103,7 +100,6 @@ namespace arms_ros2_control::command
         {12, 0, 0, Action::FsmBack},
         {13, 0, 0, Action::HandModeToggleLeft},
         {14, 0, 0, Action::HandModeToggleRight},
-        {15, 0, 0, Action::ScaleCalibrate},
         {16, 0, 0, Action::YbSemanticsToggle},
         {20, 0, 0, Action::ChassisToggle},
         {21, 0, 0, Action::BodyVertical},
@@ -150,8 +146,6 @@ namespace arms_ros2_control::command
                 return "FSM 前进";
             case Action::FsmBack:
                 return "FSM 后退";
-            case Action::FsmToggleRest:
-                return "FSM 姿态切换";
             case Action::UpdateToggle:
                 return "更新/存储切换";
             case Action::ArmToggleLeft:
@@ -192,8 +186,6 @@ namespace arms_ros2_control::command
                 return "参考关节开关";
             case Action::ChassisToggle:
                 return "底盘遥控开关";
-            case Action::ScaleCalibrate:
-                return "尺度校准";
             case Action::Count:
                 break;
         }

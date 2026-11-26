@@ -25,8 +25,6 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 
-#include "arms_target_manager/detail/PoseFilters.h"
-
 namespace arms_ros2_control::command
 {
     class PoseTargetSink
@@ -42,7 +40,6 @@ namespace arms_ros2_control::command
         struct Options
         {
             bool stamped{false};
-            bool filter_stale{false};
             bool manual{false};              // 手动输入：占住回显
             std::chrono::milliseconds handover{0};
             std::chrono::milliseconds echo_hold{1000};
@@ -92,8 +89,6 @@ namespace arms_ros2_control::command
 
         /** 用最近一次目标刷新显示（切到连续发布时使用）。 */
         bool refreshViewFromLastCommand();
-        /** 用最近一次回传目标刷新显示。 */
-        bool refreshViewFromReported();
 
         /** 坐标系/拓扑变化时清缓存。 */
         void invalidate();
@@ -119,8 +114,6 @@ namespace arms_ros2_control::command
         std::chrono::milliseconds handover_duration_{0};
 
         std::chrono::steady_clock::time_point echo_hold_until_{};
-
-        detail::StaleCatchUpFilter stale_{2};
     };
 
 } // namespace arms_ros2_control::command

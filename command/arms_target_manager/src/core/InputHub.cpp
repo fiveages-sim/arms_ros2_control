@@ -46,29 +46,29 @@ namespace arms_ros2_control::command
         slot = pose;
         slot.stamp = std::chrono::steady_clock::now();
         slot.valid = pose.position.allFinite() && pose.orientation.coeffs().allFinite();
-        seen_[static_cast<size_t>(is_left ? InputCap::HandLeft : InputCap::HandRight)] = true;
+        markSeen(is_left ? InputCap::HandLeft : InputCap::HandRight);
     }
 
     void InputHub::setHead(const PoseSample& pose)
     {
         head_ = pose;
         head_.stamp = std::chrono::steady_clock::now();
-        seen_[static_cast<size_t>(InputCap::HeadPose)] = true;
+        markSeen(InputCap::HeadPose);
     }
 
     void InputHub::setSticks(const StickSample& sticks)
     {
         sticks_ = sticks;
         sticks_.stamp = std::chrono::steady_clock::now();
-        seen_[static_cast<size_t>(InputCap::Sticks)] = true;
-        seen_[static_cast<size_t>(InputCap::Grips)] = true;
+        markSeen(InputCap::Sticks);
+        markSeen(InputCap::Grips);
     }
 
     void InputHub::setTriggers(const TriggerSample& triggers)
     {
         triggers_ = triggers;
         triggers_.stamp = std::chrono::steady_clock::now();
-        seen_[static_cast<size_t>(InputCap::Triggers)] = true;
+        markSeen(InputCap::Triggers);
     }
 
     /**
@@ -92,13 +92,13 @@ namespace arms_ros2_control::command
             case Joint::Pelvis:
             case Joint::Spine3:
             case Joint::Head:
-                seen_[static_cast<size_t>(InputCap::SkeletonCore)] = true;
+                markSeen(InputCap::SkeletonCore);
                 break;
             case Joint::ShoulderLeft:
             case Joint::ShoulderRight:
             case Joint::HandLeft:
             case Joint::HandRight:
-                seen_[static_cast<size_t>(InputCap::SkeletonArms)] = true;
+                markSeen(InputCap::SkeletonArms);
                 break;
             case Joint::Count:
                 break;
@@ -110,7 +110,7 @@ namespace arms_ros2_control::command
         footprint_ = pose;
         footprint_.stamp = std::chrono::steady_clock::now();
         footprint_.valid = pose.position.allFinite();
-        seen_[static_cast<size_t>(InputCap::Footprint)] = true;
+        markSeen(InputCap::Footprint);
     }
 
     const PoseSample& InputHub::hand(bool is_left) const
@@ -138,9 +138,18 @@ namespace arms_ros2_control::command
         return joints_[static_cast<size_t>(joint)];
     }
 
+    void InputHub::markSeen(InputCap cap)
+    {
+        const std::size_t index = capIndex(cap);
+        if (index < seen_.size())
+        {
+            seen_[index] = true;
+        }
+    }
+
     bool InputHub::seen(InputCap cap) const
     {
-        const auto index = static_cast<size_t>(cap);
+        const std::size_t index = capIndex(cap);
         return index < seen_.size() && seen_[index];
     }
 
@@ -174,32 +183,17 @@ namespace arms_ros2_control::command
             case InputCap::SkeletonCore:
                 return freshAt(joint(Joint::Pelvis)) && freshAt(joint(Joint::Spine3));
             case InputCap::SkeletonArms:
-                return freshAt(joint(Joint::HandLeft)) && freshAt(joint(Joint::HandRight));
+                // 肩部是肩宽/臂长两条尺度链的起点，必须与双手一起判定。
+                return freshAt(joint(Joint::HandLeft)) &&
+                    freshAt(joint(Joint::HandRight)) &&
+                    freshAt(joint(Joint::ShoulderLeft)) &&
+                    freshAt(joint(Joint::ShoulderRight));
             case InputCap::Footprint:
                 return freshAt(footprint_);
-            case InputCap::SkeletonLegs:
-                return false;
             case InputCap::Count:
                 break;
         }
         return false;
-    }
-
-    /**
-     * @brief 当前仍然新鲜的能力位集合
-     */
-    Caps InputHub::available() const
-    {
-        Caps caps = 0;
-        for (uint32_t i = 0; i < static_cast<uint32_t>(InputCap::Count); ++i)
-        {
-            const auto cap = static_cast<InputCap>(1u << i);
-            if (fresh(cap))
-            {
-                caps |= capOf(cap);
-            }
-        }
-        return caps;
     }
 
     /**
@@ -261,8 +255,6 @@ namespace arms_ros2_control::command
                 return "骨架双臂";
             case InputCap::Footprint:
                 return "人体基坐标系";
-            case InputCap::SkeletonLegs:
-                return "骨架下肢";
             case InputCap::Count:
                 break;
         }

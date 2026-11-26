@@ -2,7 +2,7 @@
 // ArmsTargetManager - 节点门面。
 //
 // 负责三件事，别的都不做：
-//   ① 创建并维护 RViz 里的交互 marker（左臂 / 右臂 / 头 / 胸）；
+//   ① 维护 RViz 交互 marker 的显示策略（实际服务器/菜单/节流在 marker/MarkerScene）；
 //   ② 把 marker 的拖动、菜单操作翻译成“目标提交”交给 TargetRouter；
 //   ③ 汇总 WBC / FSM 状态，回答“这个 marker 现在该不该显示、该不该跟随”。
 //
@@ -15,7 +15,6 @@
 #include <string>
 #include <vector>
 #include <mutex>
-#include <atomic>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -24,26 +23,17 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/quaternion.hpp>
-#include <visualization_msgs/msg/interactive_marker.hpp>
 #include <visualization_msgs/msg/interactive_marker_feedback.hpp>
-#include <interactive_markers/interactive_marker_server.hpp>
-#include <interactive_markers/menu_handler.hpp>
-#include <arms_ros2_control_msgs/msg/inputs.hpp>
 #include <tf2_ros/buffer.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
-#include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/int32.hpp>
 #include <arms_ros2_control_msgs/msg/wbc_current_state.hpp>
-#include <std_msgs/msg/string.hpp>
 #include <nav_msgs/msg/path.hpp>
-#include "arms_target_manager/MarkerFactory.h"
+#include "arms_target_manager/marker/MarkerScene.h"
 #include "arms_target_manager/core/FsmClient.h"
+#include "arms_target_manager/core/MeasuredPoseBridge.h"
 #include "arms_target_manager/core/HumanoidModeClient.h"
 #include "arms_target_manager/core/TargetRouter.h"
-#include "arms_target_manager/marker/HeadMarker.h"
-#include "arms_target_manager/marker/ArmMarker.h"
-#include "arms_target_manager/marker/BodyMarker.h"
-#include "arms_target_manager/marker/BaseMarker.h"
 
 namespace arms_ros2_control::command
 {
@@ -72,17 +62,6 @@ namespace arms_ros2_control::command
             rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr pub_right_target = nullptr,
             rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_right_target_stamped = nullptr);
 
-        void setMarkerPose(
-            const std::string& armType,
-            const geometry_msgs::msg::Point& position,
-            const geometry_msgs::msg::Quaternion& orientation);
-
-        void updateMarkerPoseIncremental(
-            const std::string& armType,
-            const std::array<double, 3>& positionDelta,
-            const std::array<double, 3>& rpyDelta,
-            bool publish = true);
-
         bool updateBodyMarkerPoseIncremental(
             const std::array<double, 3>& positionDelta,
             const std::array<double, 3>& rpyDelta);
@@ -95,7 +74,16 @@ namespace arms_ros2_control::command
          */
         bool setBodyMarkerPose(const geometry_msgs::msg::Pose& pose);
 
-        geometry_msgs::msg::Pose getMarkerPose(const std::string& armType) const;
+        /**
+         * 直接设置底盘 marker 的绝对目标位姿（全身遥操人体 footprint 驱动用）。
+         *
+         * 前置条件是底盘正在追踪（FSM=OCS2 且 base_state=BASE_TRACKING）且
+         * marker 固定系与控制系一致：锁定/随动没有显式位姿目标，锚定也必须建在世界系上。
+         * 位姿表达在 marker 固定系，发布 /base_target 时由 TargetRouter 统一换算到
+         * control_base_frame。
+         * @return true 表示已应用；false 表示底盘当前不接受位姿目标
+         */
+        bool setBaseMarkerPose(const geometry_msgs::msg::Pose& pose);
 
         void togglePublishMode();
 
@@ -111,7 +99,7 @@ namespace arms_ros2_control::command
         /** 摇杆/键盘的速度流现在能不能写这条手臂（被 VR 或手动拖动占用时返回 false）。 */
         [[nodiscard]] bool canAcceptSpeedCommand(bool is_left) const;
 
-        void sendTargetPose(const std::string& marker_type = "arm");
+        void sendTargetPose(MarkerId id);
 
         void sendDualArmTargetPose();
 
@@ -119,11 +107,12 @@ namespace arms_ros2_control::command
 
         bool isStateDisabled(int32_t state) const;
 
-        bool shouldThrottle(rclcpp::Time& last_time, double interval);
-
         bool shouldShowLeftArmMarker() const;
         bool shouldShowRightArmMarker() const;
         bool shouldShowBodyMarker() const;
+
+        /** 底盘是否正在追踪显式位姿目标（FSM=OCS2 且 base_state=BASE_TRACKING）。 */
+        bool isBaseTracking() const;
         bool shouldShowBaseMarker() const;
         bool shouldShowWbcHeadMarker() const;
         bool shouldShowHeadMarker() const;
@@ -137,7 +126,6 @@ namespace arms_ros2_control::command
          * 允许随时手工干预（跟踪中拖拽会被 VR 下一帧覆盖）。
          */
         void setArmVrActive(bool is_left, bool active);
-        [[nodiscard]] bool isArmVrActive(bool is_left) const { return is_left ? left_arm_vr_active_ : right_arm_vr_active_; }
         int getCurrentBodyState() const;
         int getCurrentHeadState() const { return head_state_; }
         int getCurrentBaseState() const;
@@ -145,10 +133,6 @@ namespace arms_ros2_control::command
         int getCurrentLeftArmState() const;
         int getCurrentRightArmState() const;
         const std::string& getCurrentFsmState() const { return current_fsm_state_; }
-
-        void markPendingChanges();
-
-        void markerUpdateTimerCallback();
 
         /**
          * 接入 FSM 统一入口。
@@ -187,39 +171,12 @@ namespace arms_ros2_control::command
                 const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
                 callback);
 
-        void currentTargetJointCallback(const std_msgs::msg::Float64MultiArray::ConstSharedPtr& msg);
 
     private:
-        visualization_msgs::msg::InteractiveMarker buildMarker(
-            const std::string& name,
-            const std::string& markerType) const;
-
         void handleMarkerFeedback(
             const visualization_msgs::msg::InteractiveMarkerFeedback::ConstSharedPtr& feedback);
 
-        void setupMenu();
-
-        void setupMarkerMenu(
-            std::shared_ptr<interactive_markers::MenuHandler>& menu_handler,
-            interactive_markers::MenuHandler::EntryHandle& send_handle,
-            interactive_markers::MenuHandler::EntryHandle& toggle_handle,
-            std::function<void()> sendCallback);
-
-        void setupDualArmMenu(
-            std::shared_ptr<interactive_markers::MenuHandler>& menu_handler,
-            interactive_markers::MenuHandler::EntryHandle& both_handle);
-
-        void updateMarkerShape();
-
-        void updateMenuVisibility();
-
         void createPublishersAndSubscribers();
-
-        void updateBodyMarkerVisibility();
-        void updateBaseMarkerVisibility();
-        void updateHeadMarkerVisibility();
-        void refreshArmMarkersFromLatestCurrentTargets();
-        void refreshArmMarkersFromLatestCurrentPoses();
 
         /** 把 FSM 状态应用到 marker 形态、菜单和可见性（旧 fsmCommandCallback 的动作）。 */
         void applyFsmState(FsmState state);
@@ -228,38 +185,21 @@ namespace arms_ros2_control::command
 
         [[nodiscard]] bool shouldStreamPoseCommands() const;
 
-        void followCoupledRightMarker(
-            const geometry_msgs::msg::Pose& old_left_pose,
-            const geometry_msgs::msg::Pose& old_right_pose,
-            const geometry_msgs::msg::Pose& new_left_pose);
+        /** 把当前策略汇总成一次显示决策。 */
+        [[nodiscard]] MarkerScene::Snapshot markerSnapshot() const;
 
-        void followCoupledLeftMarker(
-            const geometry_msgs::msg::Pose& old_right_pose,
-            const geometry_msgs::msg::Pose& old_left_pose,
-            const geometry_msgs::msg::Pose& new_right_pose);
-
-        static bool bodyJointTargetsChanged(
-            const std::vector<double>& previous,
-            const std::vector<double>& current,
-            double threshold);
-
-        geometry_msgs::msg::Pose transformPose(
-            const geometry_msgs::msg::Pose& pose,
-            const std::string& sourceFrameId,
-            const std::string& targetFrameId) const;
-
-        void setServerPose(const std::string& name, const geometry_msgs::msg::Pose& pose);
+        /** 用控制器回传的目标刷新左右臂 marker。 */
+        void refreshArmMarkersFromLatestCurrentTargets();
 
         rclcpp::Node::SharedPtr node_;
-        std::shared_ptr<interactive_markers::InteractiveMarkerServer> server_;
 
-        std::shared_ptr<MarkerFactory> marker_factory_;
+        /** RViz 交互 marker 的显示场景（服务器、marker、菜单与节流）。 */
+        std::unique_ptr<MarkerScene> scene_;
 
-        rclcpp::Subscription<arms_ros2_control_msgs::msg::Inputs>::SharedPtr control_input_subscription_;
         std::function<void(
             const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
             wbc_state_callback_;
-        rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr body_joint_target_subscriber_;
+        std::unique_ptr<MeasuredPoseBridge> measured_poses_;
 
         // 目标汇聚：所有输入源都提交到 router_，由它决定谁在写、写什么、何时显示。
         std::unique_ptr<TargetRouter> router_;
@@ -287,7 +227,6 @@ namespace arms_ros2_control::command
         std::string control_base_frame_;
         std::string marker_fixed_frame_;
         std::string body_controller_name_{"body_joint_controller"};
-        std::vector<double> last_body_joint_targets_;
         double publish_rate_;
 
         std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
@@ -295,8 +234,6 @@ namespace arms_ros2_control::command
         // publish /<ns>/tf; absolute /tf is empty under multi-robot namespaces.
         rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr tf_sub_;
         rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr tf_static_sub_;
-
-        MarkerState current_mode_ = MarkerState::SINGLE_SHOT;
 
         mutable std::mutex state_update_mutex_;
         int32_t current_controller_state_ = 2;
@@ -316,25 +253,11 @@ namespace arms_ros2_control::command
         int head_state_{0};
         int base_state_{
             arms_ros2_control_msgs::msg::WbcCurrentState::BASE_LOCKED};
-        bool wbc_head_marker_visible_{false};
-        bool base_marker_visible_{false};
-        bool left_arm_marker_visible_{false};
-        bool right_arm_marker_visible_{false};
         bool head_vr_active_{false};
         bool left_arm_vr_active_{false};
         bool right_arm_vr_active_{false};
 
-        rclcpp::Time last_marker_update_time_;
+        /** marker 刷新间隔（仅用于构造显示场景）。 */
         double marker_update_interval_;
-        rclcpp::Time last_publish_time_;
-
-        rclcpp::TimerBase::SharedPtr marker_update_timer_;
-        std::atomic<bool> pending_changes_{false};
-
-        std::shared_ptr<ArmMarker> left_arm_marker_;
-        std::shared_ptr<ArmMarker> right_arm_marker_;
-        std::shared_ptr<HeadMarker> head_marker_;
-        std::shared_ptr<BodyMarker> body_marker_;
-        std::shared_ptr<BaseMarker> base_marker_;
     };
 } // namespace arms_ros2_control::command

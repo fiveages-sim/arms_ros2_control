@@ -34,6 +34,36 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 
 **分工**：界面用 `TeleopMode` 看模式状态，用 `Inputs.target` 看当前目标臂。joystick 在底盘模式下可能暂停周期发 `Inputs`，界面应缓存最近一次 `target`。
 
+### `TeleopModeState`（msg）
+
+事件总线遥操模式锁存（topic `teleop/mode_state`，由 `VRInputHandler` 发布）。
+VR 面键、脚踏板、外骨骼等只向同命名空间下的 `teleop/controller_state` 发修改事件；
+状态变化后由本消息反馈「当前处于怎样的遥操模式」，与谁按下无关。
+
+建议 QoS：`Reliable` + `TransientLocal`；启动发一次，字段变化再发。
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `stamp` | `builtin_interfaces/Time` | 发布时间戳 |
+| `enabled` | `bool` | 事件总线遥操作是否已使能 |
+| `update_mode` | `bool` | 是否处于更新（TELEOP ON）模式 |
+| `chassis_mode` | `bool` | 是否处于底盘遥控模式 |
+| `yb_pause_semantics` | `bool` | 全身模式下 Y/B 是“暂停”还是“WBC 单臂禁用” |
+| `left_arm_paused` / `right_arm_paused` | `bool` | 左右臂是否暂停 |
+| `left_stick_plane` / `right_stick_plane` | `uint8` | 左右臂摇杆平面：`PLANE_XY` / `PLANE_Z_YAW` |
+| `body_stick_plane` | `uint8` | 腰部左摇杆平面 |
+| `body_right_stick_plane` | `uint8` | 腰部右摇杆平面（预留） |
+| `left_gripper_percent_mode` / `right_gripper_percent_mode` | `bool` | 夹爪是否处于比例模式 |
+| `mirror_movement` | `bool` | 镜像开关 |
+| `mirror_profile` | `uint8` | `MIRROR_PROFILE_A` / `MIRROR_PROFILE_B` |
+| `topology` | `uint8` | `TOPOLOGY_UNKNOWN` / `TOPOLOGY_SPLIT_BODY` / `TOPOLOGY_FULL_BODY` |
+
+**消费约定**：灵巧手 / DualHand / UI 订同机器人命名空间下的 `teleop/mode_state`。
+镜像读 `mirror_movement`；按需再读暂停、夹爪模式、`update_mode`、`topology`。
+夹爪开合/比例命令仍走 `*/target_command` / `*/target_percent`，不由本消息下发。
+不要把 `teleop/controller_state` 当模式源；WBC 约束（身体锁 / 臂使能等）请读
+`WbcCurrentState`。
+
 ---
 
 ## 2. 全身控制状态（WBC）

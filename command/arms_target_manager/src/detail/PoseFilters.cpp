@@ -1,10 +1,9 @@
 //
-// PoseFilters 实现：冻结追赶、一阶低通、姿态分解、RPY 转旋转矩阵。
+// PoseFilters 实现：冻结追赶、姿态分解、RPY 转旋转矩阵。
 //
 // 关键点：
 //   * StaleCatchUpFilter 把“冻结恢复后的那一次跳变”分成 N-1 帧摊平，
 //     输入每帧都有变化时完全不干预；
-//   * PoseLowPass 第一帧直接取输入作初值，不会从零缓慢收敛；
 //   * dropRoll 只保留偏航与俯仰。
 //
 // 注意：
@@ -112,30 +111,6 @@ namespace arms_ros2_control::command::detail
     }
 
     /**
-     * @brief 一阶低通滤波
-     *
-     * 第一帧直接作为初值（不产生向零点的收敛过程），之后按 alpha 系数跟随。
-     * alpha 越大越跟随，越小越平滑。
-     *
-     * @param position 输入/输出位置，原地改写
-     * @param orientation 输入/输出姿态，原地改写（走球面插值）
-     */
-    void PoseLowPass::apply(Eigen::Vector3d& position, Eigen::Quaterniond& orientation)
-    {
-        if (!primed_)
-        {
-            position_ = position;
-            orientation_ = orientation.normalized();
-            primed_ = true;
-            return;
-        }
-        position_ += alpha_ * (position - position_);
-        orientation_ = orientation_.slerp(alpha_, orientation.normalized()).normalized();
-        position = position_;
-        orientation = orientation_;
-    }
-
-    /**
      * @brief 去掉姿态里的横滚分量，只保留偏航与俯仰
      * @param q 原始姿态
      * @return 横滚被置零后的姿态
@@ -162,6 +137,18 @@ namespace arms_ros2_control::command::detail
                 Eigen::AngleAxisd(rpy_deg[1] * M_PI / 180.0, Eigen::Vector3d::UnitY()) *
                 Eigen::AngleAxisd(rpy_deg[0] * M_PI / 180.0, Eigen::Vector3d::UnitX()))
             .toRotationMatrix();
+    }
+
+    /**
+     * @brief 保持两点相对位姿的刚性跟随
+     *
+     * new_follower = new_anchor ⊗ old_anchor⁻¹ ⊗ old_follower
+     */
+    Eigen::Isometry3d followRelative(const Eigen::Isometry3d& old_anchor,
+                                     const Eigen::Isometry3d& old_follower,
+                                     const Eigen::Isometry3d& new_anchor)
+    {
+        return new_anchor * old_anchor.inverse() * old_follower;
     }
 
 } // namespace arms_ros2_control::command::detail

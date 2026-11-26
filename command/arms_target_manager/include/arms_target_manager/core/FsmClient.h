@@ -2,7 +2,7 @@
 // FsmClient - 机器状态机（FSM）的唯一访问点。
 //
 // 为什么要它：
-//   过去 fsm 状态有三个副本（ArmsTargetManager 一份字符串、VRInputHandler 一份
+//   过去 fsm 状态有三个副本（ArmsTargetManager 一份字符串、遥操作侧一份
 //   整数、各 RViz 面板又各自用 FSMStateTransitionValidator 推一份），而且推断用
 //   的规则表与控制器实际行为并不一致。控制器其实一直在发 fsm_state，只是没人订。
 //

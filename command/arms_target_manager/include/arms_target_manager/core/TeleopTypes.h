@@ -8,7 +8,7 @@
 //     Priority    —— 优先级，数值越大越优先；
 //     Intent      —— 一次提交的全部参数（通道、来源、位姿、坐标系、租约）；
 //     Verdict     —— 提交结果与拒绝原因；
-//     TeleopStatus / ChannelStatus —— 供查询与诊断用的状态快照。
+//     ChannelPolicy —— 每个通道的租约、回显抑制与交接过渡时长。
 //
 // 注意：
 //   这里只放词汇，不包含任何 ROS 调用，也不包含业务逻辑。
@@ -31,11 +31,6 @@ namespace arms_ros2_control::command
         Left = 0,
         Right = 1,
     };
-
-    inline Side otherSide(Side side)
-    {
-        return side == Side::Left ? Side::Right : Side::Left;
-    }
 
     /** 可以被下发目标的位置。每个位置同一时刻只允许一个输入源在写。 */
     enum class Channel : uint8_t
@@ -90,24 +85,49 @@ namespace arms_ros2_control::command
         bool one_shot{false};
         /** false 表示只更新显示与内部记录，不真的发话题（兼容旧的“仅可视化”调用）。 */
         bool publish{true};
-        /**
-         * 开启冻结追赶平滑。
-         *
-         * VR 手柄数据在链路未更新时会重复发同一帧，恢复后一帧补齐整段位移；
-         * 打开后由输出层把这个缺口摊到随后几帧，正常运动不受影响。
-         * 手动拖动与程序调用不需要，保持关闭。
-         */
-        bool filter_stale{false};
+    };
+
+    /**
+     * 提交结果码。
+     *
+     * 业务判断只看 code；reason 是给人看的日志文本（可能变化，不要用它做分支）。
+     * 这样上层（例如 vr/ 里的映射模块）不必知道“谁抢了控制权”这类仲裁细节。
+     */
+    enum class VerdictCode : uint8_t
+    {
+        Ok = 0,
+        Preview,          ///< 只记录了预览目标，没有发布
+        NoSource,         ///< 提交方没有声明来源
+        Blocked,          ///< 该来源对这条通道被屏蔽
+        Busy,             ///< 同级来源正持有控制权
+        LowerPriority,    ///< 被更高优先级（自动源）占用
+        ManualOverride,   ///< 被手动拖动（High 优先级）占用
+        NoTransform,      ///< 源系到控制系的换算失败
+        InvalidPose,      ///< 位姿含非有限值
+        NoPublisher,      ///< 通道未绑定发布器
+        PublishFailed,    ///< 发布器拒绝本次发送
+        NoManager,        ///< 目标管理器缺失
+        NoRouter,         ///< 目标汇聚器缺失
     };
 
     /** 提交结果。reason 直接写进日志，便于排查“为什么不动”。 */
     struct Verdict
     {
         bool accepted{false};
+        VerdictCode code{VerdictCode::Ok};
         const char* reason{"ok"};
 
         explicit operator bool() const { return accepted; }
     };
+
+    /** 被“别人正在写这条通道”拒绝（自动源让路场景），与格式/配置类错误区分。 */
+    [[nodiscard]] inline bool isContentionVerdict(VerdictCode code)
+    {
+        return code == VerdictCode::Blocked ||
+               code == VerdictCode::Busy ||
+               code == VerdictCode::LowerPriority ||
+               code == VerdictCode::ManualOverride;
+    }
 
     /** 每个目标通道的策略。默认值与旧实现保持一致。 */
     struct ChannelPolicy
@@ -127,25 +147,6 @@ namespace arms_ros2_control::command
         Priority priority{Priority::Low};
         std::chrono::steady_clock::time_point until{};
         bool active{false};
-    };
-
-    /** 单个目标的运行状态，用于“为什么不动”这类排查。 */
-    struct ChannelStatus
-    {
-        Channel channel{Channel::ArmLeft};
-        SourceId owner{SourceId::None};
-        Priority priority{Priority::Low};
-        bool active{false};
-        bool blocked_for_control_input{false};
-        bool has_target{false};
-        std::uint64_t accepted{0};
-        std::uint64_t rejected{0};
-        const char* last_reason{"ok"};
-    };
-
-    struct TeleopStatus
-    {
-        ChannelStatus channels[static_cast<size_t>(Channel::Count)];
     };
 
 } // namespace arms_ros2_control::command

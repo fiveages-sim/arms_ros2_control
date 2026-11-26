@@ -31,22 +31,30 @@ foreach (Dependency IN ITEMS ${TARGET_MANAGER_INCLUDE_DEPENDS})
 endforeach ()
 
 add_library(${PROJECT_NAME} SHARED
+        # 根级组件：门面、VR 装配根、输入适配、入口参数
         src/ArmsTargetManager.cpp
-        src/MarkerFactory.cpp
+        src/VrTeleopHandler.cpp
         src/ControlInputHandler.cpp
+        src/NodeParams.cpp
+        # core：与具体设备无关的公共能力
         src/core/TargetRouter.cpp
         src/core/ChannelOwnership.cpp
         src/core/InputHub.cpp
         src/core/PoseTargetSink.cpp
+        src/core/MeasuredPoseBridge.cpp
         src/core/HandCommandBus.cpp
         src/core/FsmClient.cpp
         src/core/HumanoidModeClient.cpp
+        # detail：与 ROS 无关的纯计算
         src/detail/PoseFilters.cpp
-        src/VRInputHandler.cpp
-        src/marker/HeadMarker.cpp
-        src/marker/ArmMarker.cpp
-        src/marker/BodyMarker.cpp
-        src/marker/BaseMarker.cpp
+        # vr：类型/运行时 → 会话 → 映射 → 输入，单向依赖
+        src/vr/VrRuntime.cpp
+        src/vr/VrSession.cpp
+        src/vr/VrMapping.cpp
+        src/vr/VrInput.cpp
+        # marker：消息构建 + 表驱动显示场景
+        src/marker/MarkerBuilder.cpp
+        src/marker/MarkerScene.cpp
 )
 
 target_include_directories(${PROJECT_NAME}
@@ -74,6 +82,8 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
 
 add_executable(arms_target_manager_node src/arms_target_manager_node.cpp)
 target_link_libraries(arms_target_manager_node ${PROJECT_NAME})
+# 入口参数单元只给可执行文件使用，不进安装头文件。
+target_include_directories(arms_target_manager_node PRIVATE src)
 
 # Ensure the loader finds libarms_target_manager.so next to the executable (same dir as install).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -117,5 +127,33 @@ install(
 
 ament_export_dependencies(${TARGET_MANAGER_INCLUDE_DEPENDS})
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
+
+# ---------------------------------------------------------------------------
+# 测试：纯计算单测 + VR 遥操作端到端回归
+#
+#   test_vr_math     纯函数与模式规则，不需要 ROS，毫秒级；
+#   test_vr_session  会话状态机：模式迁移、WBC 请求、单臂相位（真实节点，假控制器）；
+#   test_vr_teleop   端到端：假 VR 输入 → 真 VrTeleopHandler → 断言目标话题。
+#   test_marker      差异表、marker 消息形态、可见性策略与耦合跟随。
+#
+# 运行：colcon test --packages-select arms_target_manager
+# 只看 VR：colcon test --packages-select arms_target_manager \
+#          --ctest-args -R test_vr --output-on-failure
+# ---------------------------------------------------------------------------
+if (BUILD_TESTING)
+    find_package(ament_cmake_gtest REQUIRED)
+
+    ament_add_gtest(test_vr_math test/test_vr_math.cpp)
+    target_link_libraries(test_vr_math ${PROJECT_NAME})
+
+    ament_add_gtest(test_vr_session test/test_vr_session.cpp)
+    target_link_libraries(test_vr_session ${PROJECT_NAME})
+
+    ament_add_gtest(test_vr_teleop test/test_vr_teleop.cpp)
+    target_link_libraries(test_vr_teleop ${PROJECT_NAME})
+
+    ament_add_gtest(test_marker test/test_marker.cpp)
+    target_link_libraries(test_marker ${PROJECT_NAME})
+endif ()
 
 ament_package()

@@ -117,8 +117,6 @@ namespace arms_ros2_control::command
 
         /** 用最近一次命令刷新显示，返回是否真的刷新了。 */
         bool refreshViewFromLastCommand(Channel channel);
-        /** 用控制器回传的实际目标刷新显示，返回是否真的刷新了。 */
-        bool refreshViewFromReported(Channel channel);
         /** 结束回显抑制，允许控制器回传值立即接管显示。 */
         void clearEchoHold(Channel channel);
 
@@ -135,16 +133,9 @@ namespace arms_ros2_control::command
         [[nodiscard]] Ownership ownership(Channel channel) const;
         /** 该通道是否已绑定发布器（单臂模式下的右臂为 false）。 */
         [[nodiscard]] bool hasPublisher(Channel channel) const;
-        /** 全部通道的汇总状态，供诊断与调试使用。 */
-        [[nodiscard]] TeleopStatus status() const;
 
         [[nodiscard]] const std::string& controlFrame() const { return config_.control_frame; }
         [[nodiscard]] const std::string& markerFrame() const { return config_.marker_frame; }
-
-        /** 通道名（left_arm / right_arm / head / body），用于日志与界面。 */
-        static const char* channelName(Channel channel);
-        /** 来源名（vr / rviz / control_input / ...），用于日志与界面。 */
-        static const char* sourceName(SourceId source);
 
     private:
         struct ChannelState

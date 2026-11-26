@@ -52,13 +52,13 @@ namespace arms_ros2_control::command
     {
         if (source == SourceId::None)
         {
-            return {false, "no_source"};
+            return {false, VerdictCode::NoSource, "no_source"};
         }
 
         auto& e = entry(channel);
         if (isBlocked(channel, source))
         {
-            return {false, "blocked"};
+            return {false, VerdictCode::Blocked, "blocked"};
         }
 
         if (e.own.owner != SourceId::None && now >= e.own.until)
@@ -73,11 +73,14 @@ namespace arms_ros2_control::command
             if (incoming < current)
             {
                 const bool manual = current == priorityValue(Priority::High);
-                return {false, manual ? "manual_override" : "lower_priority"};
+                return {
+                    false,
+                    manual ? VerdictCode::ManualOverride : VerdictCode::LowerPriority,
+                    manual ? "manual_override" : "lower_priority"};
             }
             if (incoming == current)
             {
-                return {false, "busy"};
+                return {false, VerdictCode::Busy, "busy"};
             }
         }
 
@@ -85,7 +88,7 @@ namespace arms_ros2_control::command
         e.own.priority = priority;
         e.own.until = now + lease;
         e.own.active = true;
-        return {true, "ok"};
+        return {true, VerdictCode::Ok, "ok"};
     }
 
     /**
