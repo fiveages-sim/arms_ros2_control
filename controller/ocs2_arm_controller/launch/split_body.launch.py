@@ -75,15 +75,12 @@ def launch_setup(context, *args, **kwargs):
         return []
 
     task_file_path = os.path.join(robot_pkg_path, "config", "ocs2", f"{info_file_name}.info")
-    print(f"[INFO] Using task file for ArmsTargetManager: {task_file_path}")
-
     config_file_path = None
     full_body_pkg = get_robot_package_path(ctx.robot_name)
     if full_body_pkg is not None:
         candidate = os.path.join(full_body_pkg, "config", "ocs2", "target_manager.yaml")
         if os.path.exists(candidate):
             config_file_path = candidate
-            print(f"[INFO] Using target_manager.yaml from full body robot description: {config_file_path}")
         else:
             print(f"[WARN] target_manager.yaml not found at: {candidate}")
 

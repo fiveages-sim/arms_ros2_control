@@ -83,6 +83,8 @@ def build_ocs2_control_context(context) -> Ocs2ControlContext:
         configs["arms"] = robot_arms
         print(f"[INFO] Using robot xacro default arms '{robot_arms}'")
     robot_variant = resolve_robot_variant(configs, profile, robot_name=robot_name)
+    if robot_variant and not str(configs.get("variant") or "").strip():
+        configs["variant"] = robot_variant
 
     # Keep the arm controller's task/config package aligned with the dual-arm kit,
     # unless this humanoid generates its own dual-arm tree (topology:=dual).
@@ -120,6 +122,16 @@ def build_ocs2_control_context(context) -> Ocs2ControlContext:
         print(
             f"[INFO] Isaac: {main_controller}.recompile_libraries=false"
         )
+
+    if (
+        not str(robot_type or "").strip()
+        and meta.resolved_type
+        and not control_left
+        and not control_right
+    ):
+        robot_type = meta.resolved_type
+        configs["type"] = robot_type
+        control_left, control_right = resolve_control_sides(configs, profile)
 
     return Ocs2ControlContext(
         robot_name=robot_name,
@@ -223,8 +235,6 @@ def create_controller_stack_nodes(
         in ("true", "1", "yes")
     )
     override_path = prepare_ros2_controllers_override_path(ctx.meta)
-    if override_path:
-        print(f"[INFO] Preloaded ros2_control config: {override_path}")
 
     if use_include:
         forward_args = forward_robot_launch_args(context)
@@ -260,6 +270,8 @@ def create_controller_stack_nodes(
         launch_configurations=ctx.launch_configurations,
         preloaded_config=ctx.config,
         preloaded_meta=ctx.meta,
+        control_left=ctx.control_left,
+        control_right=ctx.control_right,
     )
 
 
@@ -357,15 +369,11 @@ def resolve_rviz_config(
     robot_pkg_path = get_robot_package_path(robot_name)
     if robot_pkg_path is not None:
         robot_rviz_config = os.path.join(robot_pkg_path, "config", "rviz", rviz_filename)
-        print(f"[INFO] Checking for rviz config in robot description package: {robot_rviz_config}")
         if os.path.exists(robot_rviz_config):
-            print(f"[INFO] Using rviz config from robot description package: {robot_rviz_config}")
             return robot_rviz_config
 
     rviz_base = os.path.join(get_package_share_directory("ocs2_arm_controller"), "config")
-    rviz_config_path = os.path.join(rviz_base, fallback_filename)
-    print(f"[INFO] Using default rviz config: {rviz_config_path}")
-    return rviz_config_path
+    return os.path.join(rviz_base, fallback_filename)
 
 
 def resolve_marker_fixed_frame(
@@ -461,8 +469,6 @@ def create_main_controller_spawner(
     param_file = write_spawner_controller_param_file(
         controller_name, planning_urdf_params, quiet=True
     )
-    plan_path = (planning_urdf_params.get("planning_urdf_path") or "").strip()
-    print(f"[INFO] OCS2 planning URDF: {plan_path} (params: {param_file})")
     spawner = Node(
         package="controller_manager",
         executable="spawner",
