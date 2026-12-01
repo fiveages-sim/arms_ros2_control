@@ -1,16 +1,20 @@
-# control topology (ATM detects active controller)
+# 事件总线遥操模式锁存（VR / 脚踏 / 外骨骼等共用）。
+# 发布者：arms_target_manager 的 VR 侧；订阅者：RViz HUD、灵巧手、DualHand 等。
+# 事件入口仍是 teleop/controller_state（Int32），本消息只反馈“当前处于怎样的遥操模式”。
+
+# 控制拓扑（由 ATM 根据当前 active 控制器判定）
 uint8 TOPOLOGY_UNKNOWN=0
 uint8 TOPOLOGY_SPLIT_BODY=1
 uint8 TOPOLOGY_FULL_BODY=2
 
-# stick / body-thumbstick plane (0=default, 1=alt for that stick)
-# Arm sticks: PLANE_XY / PLANE_Z_YAW
-# Body left  (body_stick_plane):       0=XY, 1=X_ROLL (forward + roll)
-# Body right (body_right_stick_plane): 0=Z_YAW (lift + yaw), 1=PITCH_YAW
+# 摇杆平面（0=默认平面，1=备用平面）
+# 手臂摇杆：PLANE_XY / PLANE_Z_YAW
+# 腰部左摇杆（body_stick_plane）：0=XY，1=X_ROLL（前后 + 横滚）
+# 腰部右摇杆（body_right_stick_plane）：0=Z_YAW（升降 + 偏航），1=PITCH_YAW
 uint8 PLANE_XY=0
 uint8 PLANE_Z_YAW=1
 
-# mirror processing profile (only meaningful when mirror_movement is true)
+# 镜像处理方案（仅 mirror_movement 为 true 时有意义）
 uint8 MIRROR_PROFILE_A=0
 uint8 MIRROR_PROFILE_B=1
 

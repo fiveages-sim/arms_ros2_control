@@ -14,12 +14,13 @@
 #include <QGridLayout>
 #include <QFontDatabase>
 #include <QFrame>
+#include <QMetaObject>
+#include <QThread>
 #include <QToolButton>
 #include <QSignalBlocker>
 #include <arms_controller_common/utils/Interpolation.h>
 #include <map>
 #include <set>
-#include <arms_controller_common/utils/FSMStateTransitionValidator.h>
 
 namespace
 {
@@ -418,10 +419,10 @@ namespace arms_rviz_control_plugin
         updateCategoryOptions();
 
         // Create subscribers
-        // Subscribe to FSM command (dedicated topic for state transitions)
-        fsm_command_subscriber_ = node_->create_subscription<std_msgs::msg::Int32>(
-            "/fsm_command", 10,
-            std::bind(&JointControlPanel::onFsmCommandReceived, this, std::placeholders::_1));
+        // 订阅真实 FSM 状态（transient_local：控制器只在变化时发一次）
+        fsm_state_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
+            "fsm_state", rclcpp::QoS(1).reliable().transient_local(),
+            std::bind(&JointControlPanel::onFsmStateReceived, this, std::placeholders::_1));
 
         joint_state_subscriber_ = node_->create_subscription<sensor_msgs::msg::JointState>(
             "/joint_states", rclcpp::SensorDataQoS(),
@@ -438,7 +439,8 @@ namespace arms_rviz_control_plugin
 
         wbc_current_state_subscriber_ =
             node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
-                "/ocs2_wbc_controller/current_state", 10,
+                "ocs2_wbc_controller/current_state",
+                rclcpp::QoS(1).reliable().transient_local(),
                 std::bind(&JointControlPanel::onWbcCurrentStateReceived, this, std::placeholders::_1));
 
         head_coupling_timer_ = std::make_unique<QTimer>(this);
@@ -501,49 +503,45 @@ namespace arms_rviz_control_plugin
         }
     }
 
-    void JointControlPanel::onFsmCommandReceived(const std_msgs::msg::Int32::SharedPtr msg)
+    void JointControlPanel::onFsmStateReceived(const std_msgs::msg::Int32::SharedPtr msg)
     {
-        // 使用公共的状态转换验证工具类
-        std::string new_state;
-        bool valid_transition = arms_controller_common::FSMStateTransitionValidator::validateTransition(
-            current_state_, msg->data, new_state);
-
-        int32_t old_command = current_command_;
-
-        // 只有在有效转换时才更新状态和命令
-        if (valid_transition)
+        if (!msg)
         {
-            current_state_ = new_state;
-            current_command_ = msg->data;
+            return;
+        }
 
-            // Enable joint control when command is 3 (OCS2) or 4 (MOVEJ)
-            bool should_enable = (msg->data == 3 || msg->data == 4);
+        // 直接采用控制器报的真实状态；不再用本地规则表推断。
+        static constexpr const char* kNames[] = {"RESET", "HOME", "HOLD", "OCS2", "MOVEJ"};
+        const int32_t code = msg->data;
 
-            if (should_enable != is_joint_control_enabled_)
+        const int32_t old_command = current_command_;
+        current_command_ = code;
+        current_state_ = (code >= 0 && code <= 4) ? kNames[code] : "UNKNOWN";
+
+        // 控件更新投递回 GUI 线程（本回调在 executor 线程执行）。
+        QMetaObject::invokeMethod(
+            this,
+            [this, old_command, code]()
             {
-                is_joint_control_enabled_ = should_enable;
-                // Update publisher when enabling/disabling (left/right category uses different publishers in different modes)
-                if (is_joint_control_enabled_)
+                // 关节控制只在 OCS2(3) / MOVEJ(4) 下可用
+                const bool should_enable = (code == 3 || code == 4);
+                if (should_enable != is_joint_control_enabled_)
                 {
-                    updatePublisher();
+                    is_joint_control_enabled_ = should_enable;
+                    if (is_joint_control_enabled_)
+                    {
+                        updatePublisher();
+                    }
+                    updatePanelVisibility();
                 }
-                updatePanelVisibility();
-            }
-            else if (old_command != current_command_ && is_joint_control_enabled_)
-            {
-                // Command changed but control is still enabled, update publisher and button text
-                // Left/right category uses different publishers in OCS2 vs MOVEJ mode
-                updatePublisher();
-                updatePanelVisibility();
-            }
-        }
-        else if (msg->data == 0 || msg->data == 100)
-        {
-            // 对于 command 0 和 100（切换姿态等特殊命令），不更新状态但允许处理
-            // 这些命令不影响状态转换
-            current_command_ = msg->data;
-        }
-        // 如果转换无效，不更新任何状态
+                else if (old_command != code && is_joint_control_enabled_)
+                {
+                    // 状态在 OCS2 与 MOVEJ 之间切换：发布器不同，需要重建
+                    updatePublisher();
+                    updatePanelVisibility();
+                }
+            },
+            Qt::QueuedConnection);
     }
 
     std::string JointControlPanel::classifyJoint(const std::string& joint_name)
@@ -684,38 +682,72 @@ namespace arms_rviz_control_plugin
             }
         }
 
+        // 先把数据落到缓存（回调线程只碰数据，不碰控件）。
+        if (joints_initialized_ && !msg->name.empty() && !msg->position.empty())
+        {
+            for (size_t i = 0; i < joint_names_.size(); ++i)
+            {
+                auto it = std::find(msg->name.begin(), msg->name.end(), joint_names_[i]);
+                if (it == msg->name.end())
+                {
+                    continue;
+                }
+                const size_t msg_index = std::distance(msg->name.begin(), it);
+                if (msg_index < msg->position.size() && i < joint_positions_.size())
+                {
+                    joint_positions_[i] = msg->position[msg_index];
+                }
+            }
+        }
+
         // Initialize joint names and positions on first message
         if (!joints_initialized_ && !msg->name.empty())
         {
-            initializeJoints(msg->name);
+            // 建控件必须回到 GUI 线程；重复投递时由 lambda 内的标志位过滤。
+            const std::vector<std::string> names = msg->name;
+            QMetaObject::invokeMethod(
+                this,
+                [this, names]()
+                {
+                    if (!joints_initialized_ && !names.empty())
+                    {
+                        initializeJoints(names);
+                    }
+                },
+                Qt::QueuedConnection);
+            return;
         }
 
         // Update joint positions from joint state
         // Only update when NOT in joint control mode (command != 3 and != 4)
-        // This allows users to modify values when in control mode
-        if (joints_initialized_ && !msg->name.empty() && !msg->position.empty() && !is_joint_control_enabled_)
+        // This allows users to modify values when in control mode.
+        // 刷新节流到 10 Hz，避免 100 Hz 的 /joint_states 把 GUI 事件队列灌满。
+        if (!is_joint_control_enabled_)
         {
-            // Update spinbox values from joint state (only if not in control mode)
-            for (size_t i = 0; i < joint_names_.size(); ++i)
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_state_ui_refresh_ >= std::chrono::milliseconds(100))
             {
-                const std::string& joint_name = joint_names_[i];
-
-                // Find this joint in the message
-                auto it = std::find(msg->name.begin(), msg->name.end(), joint_name);
-                if (it != msg->name.end())
-                {
-                    size_t msg_index = std::distance(msg->name.begin(), it);
-                    if (msg_index < msg->position.size())
+                last_state_ui_refresh_ = now;
+                // 投递快照，避免 GUI 线程与回调线程同时读写 joint_positions_。
+                const std::vector<double> snapshot = joint_positions_;
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, snapshot]()
                     {
-                        double position = msg->position[msg_index];
-                        joint_positions_[i] = position;
-
-                        if (joint_types_ready_ && joint_spinboxes_[i])
+                        if (is_joint_control_enabled_ || !joints_initialized_ || !joint_types_ready_)
                         {
-                            setJointSpinboxFromSiValue(i, position);
+                            return;
                         }
-                    }
-                }
+                        const size_t count = std::min(joint_spinboxes_.size(), snapshot.size());
+                        for (size_t i = 0; i < count; ++i)
+                        {
+                            if (joint_spinboxes_[i])
+                            {
+                                setJointSpinboxFromSiValue(i, snapshot[i]);
+                            }
+                        }
+                    },
+                    Qt::QueuedConnection);
             }
         }
     }
@@ -735,13 +767,20 @@ namespace arms_rviz_control_plugin
         left_current_pose_ = msg->pose;
         left_current_pose_valid_ = true;
 
-        // 相对模式保留用户输入的增量，不覆盖 spinbox
-        if (use_relative_pose_ || left_arm_spinboxes_.size() < 6)
-        {
-            return;
-        }
-
-        setArmPoseSpinboxesFromPose(left_arm_spinboxes_, msg->pose);
+        // spinbox 只能在 GUI 线程更新，这里把位姿投递过去（本回调在 executor 线程）。
+        const geometry_msgs::msg::Pose pose = msg->pose;
+        QMetaObject::invokeMethod(
+            this,
+            [this, pose]()
+            {
+                // 相对模式保留用户输入的增量，不覆盖 spinbox
+                if (use_relative_pose_ || left_arm_spinboxes_.size() < 6)
+                {
+                    return;
+                }
+                setArmPoseSpinboxesFromPose(left_arm_spinboxes_, pose);
+            },
+            Qt::QueuedConnection);
     }
 
     void JointControlPanel::onRightCurrentTargetReceived(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
@@ -754,12 +793,18 @@ namespace arms_rviz_control_plugin
         right_current_pose_ = msg->pose;
         right_current_pose_valid_ = true;
 
-        if (use_relative_pose_ || right_arm_spinboxes_.size() < 6)
-        {
-            return;
-        }
-
-        setArmPoseSpinboxesFromPose(right_arm_spinboxes_, msg->pose);
+        const geometry_msgs::msg::Pose pose = msg->pose;
+        QMetaObject::invokeMethod(
+            this,
+            [this, pose]()
+            {
+                if (use_relative_pose_ || right_arm_spinboxes_.size() < 6)
+                {
+                    return;
+                }
+                setArmPoseSpinboxesFromPose(right_arm_spinboxes_, pose);
+            },
+            Qt::QueuedConnection);
     }
 
     void JointControlPanel::onBodyPoseCurrentTargetReceived(
@@ -773,12 +818,18 @@ namespace arms_rviz_control_plugin
         body_current_pose_ = msg->pose;
         body_current_pose_valid_ = true;
 
-        if (use_relative_pose_ || !isBodyTrackingPoseMode() || body_pose_spinboxes_.size() < 6)
-        {
-            return;
-        }
-
-        setArmPoseSpinboxesFromPose(body_pose_spinboxes_, msg->pose);
+        const geometry_msgs::msg::Pose pose = msg->pose;
+        QMetaObject::invokeMethod(
+            this,
+            [this, pose]()
+            {
+                if (use_relative_pose_ || !isBodyTrackingPoseMode() || body_pose_spinboxes_.size() < 6)
+                {
+                    return;
+                }
+                setArmPoseSpinboxesFromPose(body_pose_spinboxes_, pose);
+            },
+            Qt::QueuedConnection);
     }
 
     void JointControlPanel::onWbcCurrentStateReceived(
@@ -791,14 +842,29 @@ namespace arms_rviz_control_plugin
         wbc_head_state_ = msg->head_state;
         const uint8_t prev = wbc_body_state_;
         wbc_body_state_ = msg->body_state;
-        if (prev != wbc_body_state_ && is_joint_control_enabled_)
+        if (prev == wbc_body_state_)
         {
-            if (current_category_ == "body")
-            {
-                updatePublisher();
-            }
-            updatePanelVisibility();
+            return;
         }
+
+        // 本回调运行在 rviz 的 executor 线程，Qt 控件只能在 GUI 线程里改。
+        // 之前直接在这里 setVisible()/重建 publisher，进入全身遥操作把身体模式
+        // 切到 BODY_TRACKING 时会与绘制线程竞争，导致 rviz2 段错误（exit -11）。
+        QMetaObject::invokeMethod(
+            this,
+            [this]()
+            {
+                if (!is_joint_control_enabled_)
+                {
+                    return;
+                }
+                if (current_category_ == "body")
+                {
+                    updatePublisher();
+                }
+                updatePanelVisibility();
+            },
+            Qt::QueuedConnection);
     }
 
     bool JointControlPanel::shouldShowSendButton() const
@@ -832,6 +898,16 @@ namespace arms_rviz_control_plugin
 
     void JointControlPanel::updateWaistControlsVisibility(bool visible)
     {
+        // 该函数也会从 executor 线程进来（/joint_states 首次回调里的能力检查），
+        // Qt 控件只能在 GUI 线程改，统一下投递。
+        if (QThread::currentThread() != this->thread())
+        {
+            QMetaObject::invokeMethod(
+                this, [this, visible]() { updateWaistControlsVisibility(visible); },
+                Qt::QueuedConnection);
+            return;
+        }
+
         if (waist_group_box_)
         {
             waist_group_box_->setVisible(visible);

@@ -1,261 +1,219 @@
 //
-// Created for Arms ROS2 Control - ArmsTargetManager Node
+// arms_target_manager 节点入口。
 //
+// 只做装配：装载参数 → 创建目标发布器 → 按固定顺序构造各模块并注入
+// FSM / WBC / current_pose 回调 → spin。任何业务判断都不应写在这里。
+//
+// 参数声明、单位换算与合法性检查在 src/NodeParams.{h,cpp}；
+// 头部 marker 参数是例外，仍由 MarkerScene 在构造期声明。
+//
+#include <memory>
 
 #include <rclcpp/rclcpp.hpp>
-#include <std_msgs/msg/int32.hpp>
+
+#include <arms_ros2_control_msgs/msg/inputs.hpp>
+#include <arms_ros2_control_msgs/msg/wbc_current_state.hpp>
+
+#include "NodeParams.h"
 #include "arms_target_manager/ArmsTargetManager.h"
 #include "arms_target_manager/ControlInputHandler.h"
-#include "arms_target_manager/VRInputHandler.h"
+#include "arms_target_manager/VrTeleopHandler.h"
+#include "arms_target_manager/core/FsmClient.h"
+#include "arms_target_manager/core/HumanoidModeClient.h"
 
 using namespace arms_ros2_control::command;
 
+namespace
+{
+    /** 目标类话题的发送队列长度：只关心最新目标。 */
+    constexpr int kTargetQueueSize = 1;
+    /** 手柄/键盘输入队列长度。 */
+    constexpr int kControlInputQueueSize = 10;
+
+    /** 预创建的目标发布器集合，交给 ArmsTargetManager 注入 TargetRouter。 */
+    struct TargetPublishers
+    {
+        rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr left_target;
+        rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr left_target_stamped;
+        rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr right_target;
+        rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr right_target_stamped;
+    };
+
+    /**
+     * @brief 创建目标发布器；单臂模式下不广告右臂话题
+     * @param node 节点
+     * @param dual_arm 是否双臂
+     * @return 发布器集合
+     */
+    TargetPublishers createTargetPublishers(const rclcpp::Node::SharedPtr& node,
+                                            const bool dual_arm)
+    {
+        TargetPublishers publishers;
+        publishers.left_target =
+            node->create_publisher<geometry_msgs::msg::Pose>("left_target", kTargetQueueSize);
+        publishers.left_target_stamped = node->create_publisher<geometry_msgs::msg::PoseStamped>(
+            "left_target/stamped", kTargetQueueSize);
+        if (dual_arm)
+        {
+            publishers.right_target =
+                node->create_publisher<geometry_msgs::msg::Pose>("right_target", kTargetQueueSize);
+            publishers.right_target_stamped =
+                node->create_publisher<geometry_msgs::msg::PoseStamped>(
+                    "right_target/stamped", kTargetQueueSize);
+        }
+        return publishers;
+    }
+
+    /**
+     * 装配结构：统一持有全部模块与订阅的所有权。
+     * 回调只持有 weak_ptr，模块析构后不会留下悬空引用。
+     */
+    struct Assembly
+    {
+        std::shared_ptr<ArmsTargetManager> target_manager;
+        std::shared_ptr<ControlInputHandler> control_handler;
+        std::shared_ptr<VrTeleopHandler> vr_handler;
+        std::shared_ptr<FsmClient> fsm_client;
+        std::shared_ptr<HumanoidModeClient> mode_client;
+        rclcpp::Subscription<arms_ros2_control_msgs::msg::Inputs>::SharedPtr
+            control_subscription;
+    };
+
+    /**
+     * @brief 按固定顺序装配全部模块
+     *
+     * 顺序不能随意调整：目标发布器先建、目标管理器先初始化，
+     * 之后才注入 FSM / WBC 客户端与实测位姿回调（实测位姿注册时会立即回放一帧）。
+     *
+     * @param node 节点
+     * @param params 入口参数
+     * @param publishers 目标发布器
+     * @return 装配结果
+     */
+    Assembly buildAssembly(const rclcpp::Node::SharedPtr& node,
+                           const NodeParams& params,
+                           const TargetPublishers& publishers)
+    {
+        Assembly assembly;
+
+        assembly.target_manager = std::make_shared<ArmsTargetManager>(
+            node,
+            params.manager.dual_arm_mode,
+            params.manager.control_base_frame,
+            params.manager.marker_fixed_frame,
+            params.manager.publish_rate,
+            params.disable_auto_update_states,
+            params.manager.marker_update_interval);
+        assembly.target_manager->initialize(
+            publishers.left_target, publishers.left_target_stamped,
+            publishers.right_target, publishers.right_target_stamped);
+
+        assembly.control_handler = std::make_shared<ControlInputHandler>(
+            node, assembly.target_manager.get(),
+            params.manager.linear_scale, params.manager.angular_scale,
+            params.manager.control_input_rate, params.manager.hand_controllers);
+
+        std::weak_ptr<ControlInputHandler> control_weak = assembly.control_handler;
+        assembly.control_subscription =
+            node->create_subscription<arms_ros2_control_msgs::msg::Inputs>(
+                "control_input", kControlInputQueueSize,
+                [control_weak](const arms_ros2_control_msgs::msg::Inputs::ConstSharedPtr msg)
+                {
+                    if (auto handler = control_weak.lock())
+                    {
+                        handler->processControlInput(msg);
+                    }
+                });
+
+        // FSM 统一入口：一个 fsm_state 订阅 + 一个 fsm_command 发布器。
+        assembly.fsm_client = std::make_shared<FsmClient>(
+            node, params.manager.fsm_state_topic, params.manager.fsm_command_topic);
+        assembly.target_manager->attachFsmClient(assembly.fsm_client.get());
+
+        // WBC 模式统一入口：一个 current_state / capabilities 订阅 + 一个命令发布器。
+        assembly.mode_client = std::make_shared<HumanoidModeClient>(
+            node, params.manager.wbc_controller_name, params.manager.mode_command_topic);
+        assembly.target_manager->attachHumanoidModeClient(assembly.mode_client.get());
+
+        if (!params.vr.enable_vr)
+        {
+            return assembly;
+        }
+
+        assembly.vr_handler = std::make_shared<VrTeleopHandler>(
+            node, assembly.target_manager.get(), params.manager.hand_controllers,
+            params.vr.thumbstick_linear_scale, params.vr.thumbstick_angular_scale,
+            params.vr.pose_scale, params.vr.vr_follow_frame,
+            params.vr.absolute_options);
+        assembly.vr_handler->attachFsmClient(assembly.fsm_client.get());
+        assembly.vr_handler->attachHumanoidModeClient(assembly.mode_client.get());
+
+        // 实测位姿经目标管理器已有的订阅转发给 VR；注册即回放最近一帧。
+        // WBC 模式状态由会话直接订阅 HumanoidModeClient，不再经过门面缓存。
+        std::weak_ptr<VrTeleopHandler> vr_weak = assembly.vr_handler;
+        assembly.target_manager->setCurrentPoseCallback(
+            "left",
+            [vr_weak](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
+            {
+                if (auto vr = vr_weak.lock())
+                {
+                    vr->onMeasuredArm(vr::Side::Left, *msg);
+                }
+            });
+        if (params.manager.dual_arm_mode)
+        {
+            assembly.target_manager->setCurrentPoseCallback(
+                "right",
+                [vr_weak](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
+                {
+                    if (auto vr = vr_weak.lock())
+                    {
+                        vr->onMeasuredArm(vr::Side::Right, *msg);
+                    }
+                });
+        }
+        // 胸部实测位姿：全身接管渐入以实测位姿为锚点，避免带底盘时从旧目标飞过来。
+        assembly.target_manager->setCurrentPoseCallback(
+            "body",
+            [vr_weak](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
+            {
+                if (auto vr = vr_weak.lock())
+                {
+                    vr->onMeasuredBody(*msg);
+                }
+            });
+
+        return assembly;
+    }
+} // namespace
+
+/**
+ * @brief 节点入口：装载参数、装配模块并进入 spin
+ * @return 0 正常退出；1 启动过程抛异常
+ */
 int main(int argc, char** argv)
 {
     rclcpp::init(argc, argv);
-
     auto node = rclcpp::Node::make_shared("arms_target_manager_node");
-
-    bool dual_arm_mode = node->declare_parameter("dual_arm_mode", false);
-    std::string control_base_frame = node->declare_parameter("control_base_frame", "world");
-    std::string marker_fixed_frame = node->declare_parameter("marker_fixed_frame", "base_link");
-    std::string body_controller_name = node->declare_parameter("body_controller_name", "body_joint_controller");
-    double linear_scale = node->declare_parameter("linear_scale", 0.1);
-    double angular_scale = node->declare_parameter("angular_scale", 0.25);
-    double control_input_rate = node->declare_parameter("control_input_rate", 50.0);
-    double vr_pose_scale = node->declare_parameter("vr_pose_scale", 1.0);
-    std::string reference_link = node->declare_parameter("reference_link", "head_link2");
-    std::string vr_follow_frame =
-        node->declare_parameter("vr_follow_frame", "base_footprint");
-    if (vr_follow_frame.empty())
-    {
-        RCLCPP_WARN(
-            node->get_logger(),
-            "vr_follow_frame is empty; falling back to base_footprint");
-        vr_follow_frame = "base_footprint";
-    }
-
-    bool enable_vr = node->declare_parameter("enable_vr", true);
-    bool enable_movej_cartesian_markers = node->declare_parameter(
-        "enable_movej_cartesian_markers",
-#ifdef HAS_LINA_PLANNING
-        true
-#else
-        false
-#endif
-    );
-
-    std::vector<std::string> hand_controllers = node->declare_parameter("hand_controllers", std::vector<std::string>());
-
-    bool auto_detected_dual_arm = hand_controllers.size() > 1;
-
-    if (!hand_controllers.empty())
-    {
-        std::string controllers_list;
-        for (size_t i = 0; i < hand_controllers.size(); ++i) {
-            if (i > 0) controllers_list += ", ";
-            controllers_list += hand_controllers[i];
-        }
-
-        if (dual_arm_mode != auto_detected_dual_arm)
-        {
-            RCLCPP_WARN(node->get_logger(),
-                        "⚠️  Dual arm mode mismatch: parameter=%s, auto-detected=%s (from %zu hand controllers)",
-                        dual_arm_mode ? "true" : "false",
-                        auto_detected_dual_arm ? "true" : "false",
-                        hand_controllers.size());
-            RCLCPP_WARN(node->get_logger(),
-                        "⚠️  Detected hand controllers: %s",
-                        controllers_list.c_str());
-        }
-        else
-        {
-            RCLCPP_INFO(node->get_logger(),
-                        "✅ Hand controllers detected: %zu controller(s) - %s mode",
-                        hand_controllers.size(),
-                        auto_detected_dual_arm ? "DUAL-ARM" : "SINGLE-ARM");
-            RCLCPP_INFO(node->get_logger(), "   Controllers: %s", controllers_list.c_str());
-        }
-    }
-
-    RCLCPP_INFO(node->get_logger(),
-                "Starting ArmsTargetManager with dual_arm_mode: %s, control_base_frame: %s, marker_fixed_frame: %s, body_controller: %s",
-                dual_arm_mode ? "true" : "false",
-                control_base_frame.c_str(),
-                marker_fixed_frame.c_str(),
-                body_controller_name.c_str());
-    RCLCPP_INFO(node->get_logger(),
-                "Joystick/keyboard scales: linear=%.3f, angular=%.3f (deadzone handled at input source)",
-                linear_scale, angular_scale);
-
-    RCLCPP_INFO(node->get_logger(),
-            "VR control: enabled=%s",
-            enable_vr ? "true" : "false");
-    if (enable_vr)
-    {
-        RCLCPP_INFO(node->get_logger(),
-                    "VR thumbstick uses joystick velocity scales: linear=%.3f m/s, angular=%.3f rad/s",
-                    linear_scale, angular_scale);
-        RCLCPP_INFO(node->get_logger(),
-                    "VR pose scale: left=1.0, right=1.0 (fixed, not configurable)");
-        RCLCPP_INFO(node->get_logger(),
-                    "VR reference_link: %s (from target_manager.yaml, default=head_link2)",
-                    reference_link.c_str());
-        RCLCPP_INFO(
-            node->get_logger(),
-            "VR follow frame: %s (used by VR target mapping)",
-            vr_follow_frame.c_str());
-    }
 
     try
     {
-        auto pub_left_target = node->create_publisher<geometry_msgs::msg::Pose>("left_target", 1);
-        auto pub_left_target_stamped =
-            node->create_publisher<geometry_msgs::msg::PoseStamped>("left_target/stamped", 1);
-        auto pub_left_twist =
-            node->create_publisher<geometry_msgs::msg::Twist>("left_target/twist", 10);
-        auto pub_right_twist =
-            node->create_publisher<geometry_msgs::msg::Twist>("right_target/twist", 10);
-        auto pub_head_target = node->create_publisher<geometry_msgs::msg::Pose>("head_target", 10);
-        auto pub_head_target_stamped =
-            node->create_publisher<geometry_msgs::msg::PoseStamped>("head_target/stamped", 10);
-        rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr pub_right_target;
-        rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_right_target_stamped;
-        rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_dual_target_stamped;
-        if (dual_arm_mode)
-        {
-            pub_right_target = node->create_publisher<geometry_msgs::msg::Pose>("right_target", 1);
-            pub_right_target_stamped =
-                node->create_publisher<geometry_msgs::msg::PoseStamped>("right_target/stamped", 1);
-            pub_dual_target_stamped =
-                node->create_publisher<nav_msgs::msg::Path>("dual_target/stamped", 1);
-        }
+        const NodeParams params = loadNodeParams(node);
+        logNodeParams(node, params);
 
+        const TargetPublishers publishers =
+            createTargetPublishers(node, params.manager.dual_arm_mode);
         RCLCPP_INFO(node->get_logger(),
-                    "✅ Created unified target publishers (dual_arm=%s)",
-                    dual_arm_mode ? "true" : "false");
+                    "✅ Created unified target pose publishers (queue_size=%d, dual_arm=%s)",
+                    kTargetQueueSize, params.manager.dual_arm_mode ? "true" : "false");
 
-        const bool movej_cartesian_markers =
-#ifdef HAS_LINA_PLANNING
-            enable_movej_cartesian_markers;
-#else
-            false;
-#endif
-        if (enable_movej_cartesian_markers && !movej_cartesian_markers)
-        {
-            RCLCPP_WARN(
-                node->get_logger(),
-                "enable_movej_cartesian_markers is true but lina_planning is not compiled in; MOVEJ markers stay hidden");
-        }
-
-        std::vector<int32_t> disable_auto_update_states{3};
-        if (movej_cartesian_markers)
-        {
-            disable_auto_update_states.push_back(4);
-        }
-        RCLCPP_INFO(
-            node->get_logger(),
-            "Interactive arm markers: OCS2%s",
-            movej_cartesian_markers ? "+MOVEJ (IK MoveL)" : " only");
-
-        auto target_manager = std::make_unique<ArmsTargetManager>(
-            node, dual_arm_mode, control_base_frame, marker_fixed_frame,
-            20.0,
-            disable_auto_update_states,
-            0.05);
-
-        target_manager->initialize(
-            pub_left_target, pub_left_target_stamped,
-            pub_right_target, pub_right_target_stamped,
-            pub_head_target, pub_head_target_stamped,
-            pub_dual_target_stamped);
-
-        auto control_handler = std::make_unique<ControlInputHandler>(
-            node, target_manager.get(),
-            pub_left_twist, pub_right_twist,
-            linear_scale, angular_scale, control_input_rate, hand_controllers);
-
-        std::unique_ptr<VRInputHandler> vr_handler = nullptr;
-        if (enable_vr)
-        {
-            vr_handler = std::make_unique<VRInputHandler>(
-                node, target_manager.get(),
-                pub_left_target, pub_right_target,
-                pub_left_twist, pub_right_twist,
-                pub_head_target, pub_dual_target_stamped,
-                target_manager->getTfBuffer(),
-                hand_controllers,
-                linear_scale, angular_scale,
-                vr_pose_scale, reference_link, vr_follow_frame);
-        }
-
-        auto control_subscription = node->create_subscription<arms_ros2_control_msgs::msg::Inputs>(
-            "control_input", 10,
-            [control_handler_ptr = control_handler.get()](
-            const arms_ros2_control_msgs::msg::Inputs::ConstSharedPtr msg)
-            {
-                if (control_handler_ptr)
-                {
-                    control_handler_ptr->processControlInput(msg);
-                }
-            });
-
-        auto fsm_command_subscription = node->create_subscription<std_msgs::msg::Int32>(
-            "fsm_command", 10,
-            [target_manager_ptr = target_manager.get(), vr_handler_ptr = vr_handler.get()](
-            const std_msgs::msg::Int32::ConstSharedPtr msg)
-            {
-                if (target_manager_ptr)
-                {
-                    target_manager_ptr->fsmCommandCallback(msg);
-                }
-                if (vr_handler_ptr)
-                {
-                    auto shared_msg = std::const_pointer_cast<std_msgs::msg::Int32>(msg);
-                    vr_handler_ptr->fsmCommandCallback(shared_msg);
-                }
-            });
-
-        if (enable_vr && vr_handler)
-        {
-            target_manager->setWbcStateCallback(
-                [vr_handler_ptr = vr_handler.get()](
-                    const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr& msg)
-                {
-                    if (vr_handler_ptr)
-                    {
-                        vr_handler_ptr->wbcStateCallback(msg);
-                    }
-                });
-
-            target_manager->setCurrentPoseCallback("left",
-                [vr_handler_ptr = vr_handler.get()](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
-                {
-                    if (vr_handler_ptr)
-                    {
-                        auto shared_msg = std::const_pointer_cast<geometry_msgs::msg::PoseStamped>(msg);
-                        vr_handler_ptr->robotLeftPoseCallback(shared_msg);
-                    }
-                });
-
-            if (dual_arm_mode)
-            {
-                target_manager->setCurrentPoseCallback("right",
-                    [vr_handler_ptr = vr_handler.get()](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
-                    {
-                        if (vr_handler_ptr)
-                        {
-                            auto shared_msg = std::const_pointer_cast<geometry_msgs::msg::PoseStamped>(msg);
-                            vr_handler_ptr->robotRightPoseCallback(shared_msg);
-                        }
-                    });
-            }
-        }
+        Assembly assembly = buildAssembly(node, params, publishers);
 
         RCLCPP_INFO(node->get_logger(), "ArmsTargetManager is ready!");
         RCLCPP_INFO(node->get_logger(), "Use RViz to interact with the markers.");
-        RCLCPP_INFO(node->get_logger(), "Control input handler is ready for joystick/keyboard control!");
-        if (enable_vr)
+        RCLCPP_INFO(node->get_logger(),
+                    "Control input handler is ready for joystick/keyboard control!");
+        if (assembly.vr_handler)
         {
             RCLCPP_INFO(node->get_logger(), "VR input handler is ready for VR control!");
         }
@@ -265,6 +223,7 @@ int main(int argc, char** argv)
     catch (const std::exception& e)
     {
         RCLCPP_ERROR(node->get_logger(), "Exception in ArmsTargetManager: %s", e.what());
+        rclcpp::shutdown();
         return 1;
     }
 

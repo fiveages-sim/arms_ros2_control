@@ -11,9 +11,11 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 | 路径 | 修改（command） | 反馈（status） | 谁发反馈 |
 |------|-----------------|----------------|----------|
 | 手柄 / 键盘 | `control_input`（`Inputs`）等 | `teleop_mode`（`TeleopMode`） | `joystick_teleop` / `keyboard_teleop` |
-| 事件总线（VR / 脚踏 / 外骨骼） | `teleop/controller_state`（`Int32` 事件码） | `teleop/mode_state`（`TeleopModeState`） | `VRInputHandler`（ATM） |
+| 事件总线（VR / 脚踏 / 外骨骼） | `teleop/controller_state`（`Int32` 事件码） | `teleop/mode_state`（`TeleopModeState`） | `VrSession`（ATM） |
 
 **分工**：改模式发修改链路；看当前模式只订反馈链路。灵巧手 / UI **不要**把 `teleop/controller_state` 当模式源。修改与反馈均为**相对话题**，落在机器人 namespace下（如 `/robot_a/teleop/...`），同场景多机互不串扰。
+
+> ATM 内所有遥操话题（VR 设备、光学 R0、镜像锁存、`teleop/mode_state` 反馈）均为**相对名**，跟随节点命名空间；多机部署时各机器人各自一个 ns 即可互不串扰。
 
 ### `Inputs`（msg）
 
@@ -43,25 +45,33 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 
 ### `TeleopModeState`（msg）
 
-事件总线遥操模式锁存（topic `teleop/mode_state`，由 `VRInputHandler` 发布）。VR 面键、脚踏板、外骨骼等只向同命名空间下的 `teleop/controller_state` 发修改事件；状态变化后由此消息反馈「当前处于怎样的遥操模式」，与谁按下无关。建议 QoS：`Reliable` + `TransientLocal`；启动发一次，字段变化再发。**不**复用 `TeleopMode`，也**不**重复 WBC 约束（身体锁 / 臂使能等请读 `WbcCurrentState`）。
+事件总线遥操模式锁存（topic `teleop/mode_state`，由 ATM 的 `VrSession`（`ModeReporter`）发布）。
+VR 面键、脚踏板、外骨骼等只向同命名空间下的 `teleop/controller_state` 发修改事件；
+状态变化后由本消息反馈「当前处于怎样的遥操模式」，与谁按下无关。
+
+建议 QoS：`Reliable` + `TransientLocal`；启动发一次，字段变化再发。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `stamp` | `builtin_interfaces/Time` | 发布时间戳 |
-| `enabled` | `bool` | 事件总线遥操处理器是否启用 |
-| `update_mode` | `bool` | `true`=UPDATE（跟随），`false`=STORAGE |
-| `chassis_mode` | `bool` | `true`=底盘遥控（事件 20），`false`=末端摇杆 |
-| `yb_pause_semantics` | `bool` | FULL_BODY 下 Y/B：`false`=WBC 单臂禁用，`true`=遥操暂停 |
-| `left_arm_paused` / `right_arm_paused` | `bool` | 单臂遥操暂停（与 WBC `arm_state` 独立） |
-| `left_stick_plane` / `right_stick_plane` | `uint8` | 臂摇杆：`PLANE_XY=0` / `PLANE_Z_YAW=1` |
-| `body_stick_plane` | `uint8` | 腰部左摇杆：`0`=XY，`1`=前进+侧摆(roll) |
-| `body_right_stick_plane` | `uint8` | 腰部右摇杆：`0`=升降+yaw，`1`=俯仰+yaw |
-| `left_gripper_percent_mode` / `right_gripper_percent_mode` | `bool` | `true`=比例，`false`=开合 |
+| `enabled` | `bool` | 事件总线遥操作是否已使能 |
+| `update_mode` | `bool` | 是否处于更新（TELEOP ON）模式 |
+| `chassis_mode` | `bool` | 是否处于底盘遥控模式 |
+| `yb_pause_semantics` | `bool` | 全身模式下 Y/B 是“暂停”还是“WBC 单臂禁用” |
+| `left_arm_paused` / `right_arm_paused` | `bool` | 左右臂是否暂停 |
+| `left_stick_plane` / `right_stick_plane` | `uint8` | 左右臂摇杆平面：`PLANE_XY` / `PLANE_Z_YAW` |
+| `body_stick_plane` | `uint8` | 腰部左摇杆平面 |
+| `body_right_stick_plane` | `uint8` | 腰部右摇杆平面（预留） |
+| `left_gripper_percent_mode` / `right_gripper_percent_mode` | `bool` | 夹爪是否处于比例模式 |
 | `mirror_movement` | `bool` | 镜像开关 |
-| `mirror_profile` | `uint8` | `MIRROR_PROFILE_A=0` / `MIRROR_PROFILE_B=1` |
-| `topology` | `uint8` | `TOPOLOGY_UNKNOWN=0` / `SPLIT_BODY=1` / `FULL_BODY=2` |
+| `mirror_profile` | `uint8` | `MIRROR_PROFILE_A` / `MIRROR_PROFILE_B` |
+| `topology` | `uint8` | `TOPOLOGY_UNKNOWN` / `TOPOLOGY_SPLIT_BODY` / `TOPOLOGY_FULL_BODY` |
 
-**消费约定**（灵巧手 / DualHand / UI）：订同机器人命名空间下的 `teleop/mode_state`，建议 QoS `Reliable` + `TransientLocal`。镜像读 `mirror_movement`；按需再读 pause、夹爪模式、`update_mode`、`topology`。夹爪开合/比例命令仍走 `*/target_command` / `*/target_percent`，不由本消息下发。不要把 `teleop/controller_state` 当模式源。
+**消费约定**：灵巧手 / DualHand / UI 订同机器人命名空间下的 `teleop/mode_state`。
+镜像读 `mirror_movement`；按需再读暂停、夹爪模式、`update_mode`、`topology`。
+夹爪开合/比例命令仍走 `*/target_command` / `*/target_percent`，不由本消息下发。
+不要把 `teleop/controller_state` 当模式源；WBC 约束（身体锁 / 臂使能等）请读
+`WbcCurrentState`。
 
 ---
 
@@ -85,6 +95,7 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 | `head_tracking_ee_enabled` | `bool` | Head 6D 跟踪是否启用 |
 | `head_midpoint_gaze_enabled` | `bool` | 双手末端中点注视能力 |
 | `has_home_joint_reference` | `bool` | HOME 关节参考约束 |
+| `base_tracking_enabled` | `bool` | 底盘平面跟随能力（移动底盘且外部世界 TF 可用） |
 
 ### `WbcCurrentState`（msg）
 
@@ -92,7 +103,7 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 
 | 字段 | 类型 | 取值 |
 |------|------|------|
-| `base_state` | `uint8` | `BASE_LOCKED=0` / `BASE_UNLOCKED=1` |
+| `base_state` | `uint8` | `BASE_LOCKED=0` / `BASE_UNLOCKED=1` / `BASE_TRACKING=2` |
 | `body_state` | `uint8` | `BODY_FREE=0` / `VERTICAL=1` / `TRACKING=2` / `LOCKED=3` / `CUSTOM_LOCKED=5`（4 为旧锁头值，不再发布） |
 | `bimanual_state` | `uint8` | `BIMANUAL_INDEPENDENT=0` / `BIMANUAL_COUPLED=1` |
 | `left_arm_state` / `right_arm_state` | `uint8` | `ARM_DISABLED=0` / `ARM_ENABLED=1` |

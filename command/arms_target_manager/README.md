@@ -1,191 +1,59 @@
-# ArmsTargetManager
+# arms_target_manager
 
-机械臂目标管理器 - 提供 3D 交互式 marker、手柄适配与 VR 输入，用于设置末端目标。
+机械臂 / 人形机器人目标管理器。**它是"目标位姿"的唯一入口与唯一出口**：
+接收多个来源（VR、RViz 拖拽、摇杆/键盘、其它程序）的目标意图，仲裁控制权，
+换算到下游约定的坐标系后统一发布。
 
-## 功能特点
+## 文档
 
-- **3D 交互式 marker**：在 RViz 中拖拽设置绝对目标 pose
-- **单臂/双臂支持**
-- **手柄适配**：订阅 `control_input`（`Inputs`），按 `linear_scale`/`angular_scale` 放大为 `*/twist` 速度（m/s、rad/s）；marker 仅可视化
-- **VR**：UPDATE 下发绝对 `left_target` / `right_target`；STORAGE 下不发末端目标与 VR 夹爪
+| 文档 | 内容 |
+|---|---|
+| [doc/01-包结构与代码逻辑.md](doc/01-包结构与代码逻辑.md) | 分层、目标链路、控制权仲裁、坐标系、marker 显示、统一入口、扩展清单 |
+| [doc/02-VR代码逻辑.md](doc/02-VR代码逻辑.md) | VR 五模块职责、状态模型、数据流、单一路径设计、全身映射数学、不变量 |
+| [doc/03-VR操作手册.md](doc/03-VR操作手册.md) | 组合键总表、常用流程、日志速查、排查表、参数速查 |
 
-## 使用方法
+## 能力
 
-### 1. 编译包
+| 能力 | 说明 |
+|---|---|
+| RViz 交互 marker | 五个目标（左/右臂、头、胸、底盘）可在 RViz 中直接拖动 |
+| 控制权仲裁 | 同一通道同一时刻只允许一个来源写；RViz 拖动优先，松手自动交还 |
+| 摇杆/键盘 | `control_input` 速度流，按 `linear_scale` / `angular_scale` 放大 |
+| VR 遥操作 | 普通模式相对映射 + 全身模式骨架绝对映射，共用一份状态 |
+| 状态上报 | `teleop/mode_state`（`Reliable` + `TransientLocal`），供 HUD / 灵巧手读取 |
+
+## 目标话题
+
+| 通道 | 连续 | 单次 |
+|---|---|---|
+| 左臂 | `left_target` | `left_target/stamped` |
+| 右臂 | `right_target` | `right_target/stamped` |
+| 头部 | `head_target` | `head_target/stamped` |
+| 胸部 | `body_target` | `body_target/stamped` |
+| 底盘 | `base_target` | `base_target/stamped` |
+| 双臂合成 | — | `dual_target/stamped`（`nav_msgs/Path`） |
+
+全部为相对名，靠节点命名空间隔离多机器人。
+
+VR/光学/镜像输入（如 `teleop/left_ee_pose`、`teleop/controller_state`、`teleop/optical_r0_*`、`teleop/mirror_mode`）同样使用相对名，跟随 ATM 节点命名空间。
+
+## 构建与测试
 
 ```bash
-cd ~/ros2_ws
-colcon build --packages-up-to arms_target_manager
+cd ~/fa_w2_ws
+source /opt/ros/jazzy/setup.bash
+colcon build --packages-select arms_target_manager \
+  --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+colcon test --packages-select arms_target_manager
+colcon test-result --test-result-base build/arms_target_manager
 ```
 
-### 2. 启动节点
+## 启动
 
-通过 OCS2 控制器 launch 文件启动（会自动包含 ArmsTargetManager）：
+通过控制器 launch 文件启动（会自动包含本节点）：
 
 ```bash
 ros2 launch ocs2_arm_controller demo.launch.py robot:=cr5
 ```
 
-### 3. 在 RViz 中查看
-
-1. 启动 RViz
-2. 添加 InteractiveMarkers 显示
-3. 设置 Fixed Frame 为配置的 frame_id
-4. 拖拽 marker 设置目标 pose
-
-## PoseBasedReferenceManager 入站话题（左臂；右臂对称）
-
-| Topic | 消息 | 行为 | 主要客户端 |
-|-------|------|------|------------|
-| `left_target` | `geometry_msgs/Pose` | 立即绝对 | VR / marker 连续 |
-| `left_target/stamped` | `geometry_msgs/PoseStamped` | 绝对 **moveL**；`frame_id` 非 base 则 TF→base | RViz 绝对 |
-| `left_target/twist` | `geometry_msgs/Twist` | **速度流**（m/s、rad/s），latch + `dt` 积分 | **手柄 / VR 臂摇杆** |
-| `left_target/relative` | `geometry_msgs/TwistStamped` | **一次相对位移**（m、rad）+ moveL；`frame_id` 选坐标系 | **RViz 相对基座/末端** |
-| `left_current_target` | `PoseStamped` | 当前指令目标反馈（`frame_id`=base） | RViz / 可视化 |
-| `body_target` | `geometry_msgs/Pose` | 立即绝对（需 `body_target_enabled`） | VR / marker |
-| `body_target/stamped` | `geometry_msgs/PoseStamped` | 绝对 **moveL** | RViz 身体绝对（TRACKING） |
-| `body_target/twist` | `geometry_msgs/Twist` | **速度流**（m/s、rad/s），latch + `dt` 积分 | **VR BODY_TRACKING 摇杆** |
-| `body_target/relative` | `geometry_msgs/TwistStamped` | **一次相对位移** + moveL；`frame_id`=base/`body_frame` | **RViz 相对基座/身体** |
-| `body_current_target` | `PoseStamped` | 身体当前指令目标反馈 | RViz / marker |
-| `head_target` | `geometry_msgs/Pose` | WBC Head 6D 最终目标连续更新 | full-body Head marker |
-| `head_target/stamped` | `geometry_msgs/PoseStamped` | WBC Head 6D 插值目标 | full-body Head marker 单次发送 |
-| `head_current_target` | `geometry_msgs/PoseStamped` | WBC Head 最终目标回写；本节点只订阅 | Head marker |
-
-**MOVEJ 下同一 stamped 话题**：`PoseBasedReferenceManager` 是 `left/right/dual_target/stamped` 与 TF buffer 的唯一持有者。FSM 为 OCS2 时写入参考缓冲；非 OCS2 时转给 `StateMoveJ` 走 `startLinearTrajectory`（lina MoveL + 逐点 IK），语义同 `execute_linear`。vel/acc/jerk 留空则用控制器 `cartesian_defaults`（默认 `max_linear_velocity=0.25`，`ik_type=AUTO`，`time_mode=false`）。无 `lina_planning` 时 MOVEJ 侧为 no-op。
-
-### MOVEJ 手臂 Marker（需 `lina_planning`）
-
-有 `lina_planning` 且 **MOVEJ 接了 IK MoveL**（`ocs2_arm_controller`）时，默认 `disable_auto_update_states = {3, 4}`。切到 MOVEJ（`/fsm_command=4`）后：
-
-1. 左右臂 marker 可拖，只改可视化。
-2. 菜单「发送目标」发一次 `*/stamped` → StateMoveJ IK MoveL。「发送双臂」走 `dual_target/stamped`（3 个 pose 时忽略 body）。
-3. 菜单不显示「切换到连续发布」；进入 MOVEJ 时若已是连续模式，按单次处理。
-4. Python `send_target_stamped` 发同一 stamped 话题；须保持 FSM=MOVEJ（关闭位姿类自动切 OCS2），才会走 IK MoveL。RViz Joint 面板 MOVEJ 仍只发关节数组，不走 stamped。
-
-`ocs2_wbc_controller` 的 MOVEJ **没有** IK MoveL（只走关节）。全身 launch 会设 `enable_movej_cartesian_markers:=false`，MOVEJ 下手臂 marker 不显示、跟实际位姿，与改前相同。无 `lina_planning` 时默认同样不显示。
-
-要点：
-
-- `relative` 用 **TwistStamped**：`twist` 为位移增量；`header.frame_id` 为表达该增量的坐标系（base / EE link / 其它 TF）。非 base 时控制器将 `linear`/`angular` TF 旋到 base 再合成。
-- `twist` 话题仍为裸 `Twist`（速度语义，仅基座）。
-- `angular.{x,y,z}` 对应 roll / pitch / yaw（合成：`R' = RΔ(yaw)·RΔ(pitch)·RΔ(roll)·R`）。
-- `left_current_pose` / `left_current_target` 的 `frame_id` 是 **base（或 WBC 轮式 world）**，不是 EE link 名。
-
-### 控制器 frame 参数（加载时一次生效）
-
-这些参数属于 `ocs2_arm_controller` / `ocs2_wbc_controller`（**仅启动**），不是本节点参数。`ocs2_wbc_controller` 为私有子模块，此处仅转述已有说明。
-
-| 参数 | 默认 | 生效时机 | 含义 |
-|------|------|------|------|
-| `base_frame` | task.info `baseFrame` | 仅启动 | 模型/参考基座（可被 YAML 覆盖） |
-| `left_ee_frame` | task.info `eeFrame` | 仅启动 | 左末端 tip（YAML 可改为 `left_tcp` 等） |
-| `right_ee_frame` | task.info `eeFrame1` | 仅启动 | 右末端 tip |
-| `body_frame`（仅 WBC） | `bodyRelative.bodyLinkName` | 仅启动 | 身体 link |
-
-- YAML 已配 → 用配置；未配 → 用 info，并写入 param 供外界读取。
-- 覆盖在 **Interface 构造时内存注入** `createManipulatorModelInfo`（不写临时 info），MPC 真正跟踪新 tip。
-- **不支持**像 `movel_duration` 那样运行时热改；改 tip 需重启控制器。`movel_*` 由控制器在下一次插值 / stamped 命令时 `get_parameter` 重读（**运行时**）。MOVEJ 侧 `cartesian_defaults.*` 同样在下一条 MOVEJ 命令时重读（**运行时**）。
-
-RViz Joint Panel：绝对 / 相对基座 / 相对末端（手臂）或相对身体（Body TRACKING）；相对基座填 `current_target`/`base_frame`；相对末端填 `left/right_ee_frame`；相对身体填 `body_frame`。
-
-### Full-body WBC Head 6D Marker
-
-`enable_wbc_head_tracking_marker`（本节点参数，**仅启动**，默认 `false`）打开 WBC Head XYZ+RPY 六轴 Marker。共享 YAML 中保持关闭；`full_body.launch.py` 只在实际选择 `ocs2_wbc_controller` 时覆盖，`split_body` 不覆盖。Marker 还受运行态门控：只有 FSM=OCS2 且 `WbcCurrentState.head_state=HEAD_TRACKING` 时插入，离开模式立即移除并停止发布。头部相机注视双手中点激活时（`head_midpoint_gaze_active=true`）`head_state` 会随之变为 `HEAD_GAZE`，Marker 走同一门控自动隐藏，VR 头部输入同样停止，无需单独处理。
-
-每次进入该模式，Marker 先从 `marker_fixed_frame -> head_link_name` TF 同步当前完整位姿；模式内 Marker 表示最终目标，不持续跟随实际 Head 或 MPC 中间轨迹。自身发布后的短暂回显冷却避免 `head_target -> head_current_target -> Marker` 抖动，其他最终目标随后可通过 `head_current_target` 回写 Marker。
-
-## 参数说明
-
-本节点在 `main` 里 `declare_parameter` 后把值传入构造函数，**没有** `add_on_set_parameters_callback`，之后也不再 `get_parameter`。下表全部为 **仅启动**（改参数需重启节点）。无 **运行时** / **未核实** 项。
-
-### 节点参数
-
-| 参数 | 含义 | 默认 | 生效时机 |
-|------|------|------|------|
-| `dual_arm_mode` | 双臂模式；由 launch / task.info 自动配置 | `false` | 仅启动 |
-| `control_base_frame` | 控制基座坐标系 | `"world"` | 仅启动 |
-| `hand_controllers` | 手部控制器名列表（用于检测/校验） | `[]` | 仅启动 |
-| `marker_fixed_frame` | Marker 固定坐标系 | `"base_link"` | 仅启动 |
-| `enable_movej_cartesian_markers` | MOVEJ 下是否显示可拖手臂 marker（发 stamped → IK MoveL）。`full_body.launch.py` 在 `ocs2_wbc_controller` 下设为 `false` | 有 `lina_planning` 时 `true`，否则 `false` | 仅启动 |
-| `enable_wbc_head_tracking_marker` | 是否具备 full-body WBC Head 6D Marker 启动能力；仍需 OCS2 + `HEAD_TRACKING` | `false` | 仅启动 |
-
-### YAML 配置（`config/default.yaml` 或 task 旁 `target_manager.yaml`）
-
-| 参数 | 含义 | 默认 | 生效时机 |
-|------|------|------|------|
-| `linear_scale` | 映射到 `*/twist` 的线速度上限 **m/s**（满杆）；**joystick 与 VR 摇杆共用** | `0.1` | 仅启动 |
-| `angular_scale` | 映射到 `*/twist` 的角速度上限 **rad/s**（满杆）；同上 | `0.25` | 仅启动 |
-| `control_input_rate` | 上游 `control_input` 典型频率 Hz（仅手感估算，不参与实时换算） | `50.0` | 仅启动 |
-| `enable_vr` | 是否启用 VR | `false` | 仅启动 |
-
-VR 摇杆（仅当路由为**臂末端**时）：发 `left|right_target/twist`，并 **mute** 该臂 VR 绝对 pose；回中后用 `current_target`/手柄 rebase 再 unmute。`BODY_TRACKING` 发 `body_target/twist`，**不** mute 臂 pose。CHASSIS 仍走 `cmd_vel`。
-
-### 手柄 / 键盘 scale（速度，不是每帧位移）
-
-`ControlInputHandler` 将 `control_input`（`Inputs`）适配为 `left_target/twist` / `right_target/twist`：
-
-```text
-twist.linear.{x,y,z}  = Inputs.{x,y,z}     * linear_scale     # 单位：m/s
-twist.angular.{x,y,z} = Inputs.{roll,pitch,yaw} * angular_scale  # 单位：rad/s
-```
-
-- **`linear_scale` / `angular_scale`**：满杆对应的线/角速度上限（m/s、rad/s）。
-- `Inputs` 轴量大致在 `[-1, 1]`（再乘 teleop 侧 `speed_scale`）；满杆时末端指令速度约为上述 scale。
-- 各机器人可在自身 `target_manager.yaml` 覆盖默认值。
-- OCS2 对 `*/twist` 做 latch + `dt` 积分；需要更快/更慢时直接调大/调小这两个 scale。
-
-## VR 面键的单臂控制
-
-| 控制拓扑 | 非镜像：左 Y | 非镜像：右 B | 镜像：左 Y | 镜像：右 B |
-|---|---|---|---|---|
-| FULL_BODY（默认） | 左臂 ENABLE/DISABLE | 右臂 ENABLE/DISABLE | 右臂 ENABLE/DISABLE | 左臂 ENABLE/DISABLE |
-| FULL_BODY（事件 16 后） | 左臂 VR 暂停/恢复 | 右臂 VR 暂停/恢复 | 右臂 VR 暂停/恢复 | 左臂 VR 暂停/恢复 |
-| SPLIT_BODY | 左臂 VR 暂停/恢复 | 右臂 VR 暂停/恢复 | 右臂 VR 暂停/恢复 | 左臂 VR 暂停/恢复 |
-| UNKNOWN | 忽略 | 忽略 | 忽略 | 忽略 |
-
-- FULL_BODY 默认 Y/B 为 ENABLE/DISABLE，不依赖 VR UPDATE/STORAGE，但要求 VR enabled、FSM=OCS2。
-- 双臂耦合时禁止通过 Y/B 单独切换任一臂。
-- 事件 16（左右握把 + 左 Y + 右 B）在全身下锁存切换为暂停语义（需 UPDATE）；再按 16 切回禁用。SPLIT_BODY 忽略 16。
-- 切换时：已禁用臂 → ENABLE 后暂停；已暂停臂 → DISABLE 后清暂停；未动过的臂不变。双臂耦合时不能把暂停语义切回禁用。
-- 暂停语义下右摇杆进 UPDATE 不再清暂停。
-- 禁用语义下 Y/B 与 case 25–26、28 复用现有 WBC pending、2 秒超时和右摇杆回中安全门；case 27 预留，当前不处理。
-
-### FULL_BODY 单臂禁用后的 VR 恢复
-
-- WBC 确认某臂为 `ARM_DISABLED` 后，VR 停止发布映射到该臂的 pose 目标，也不再对该臂发 `*/twist`；另一臂保持可控。
-- 禁用期间可自由移动对应 VR 手柄。重新启用确认后，机器人基准取 `observation_.state` 对应的 `left/right_current_pose`，VR 基准取手柄当前位置。
-- rebase 成功前该臂保持抑制；current pose 或 TF 暂不可用时不会回退到禁用前 target。
-- `left_current_target` / `right_current_target` 可能因参考管理器同步发布而刷新时间戳；禁用臂 pose 数值应保持不受 VR 输入影响。
-- 镜像模式只交换物理手柄到实际机械臂的映射，WBC enabled/disabled 和 rebase 状态始终按实际机械臂保存。
-
-## 本包发布 / 订阅摘要
-
-节点内统一创建并注入以下 publisher（ATM / VR / joystick 不重复 `create_publisher`）：
-
-- `left_target`、`left_target/stamped`、`left_target/twist`
-- `right_target`、`right_target/stamped`、`right_target/twist`、`dual_target/stamped`（双臂）
-- `head_target`、`head_target/stamped`
-
-TF：`ArmsTargetManager` 维护一份相对 `tf`/`tf_static` 的 `Buffer`，经 `getTfBuffer()` 交给 VR 与各 Marker。
-
-**发布**
-
-- Marker 单次「发送目标」：`left_target/stamped`、`right_target/stamped`（`PoseStamped`）；双臂耦合：`dual_target/stamped`
-- Marker 连续 / VR：`left_target`、`right_target`（绝对 Pose；MOVEJ 下不发）
-- WBC Head Marker / VR 头显：`head_target`（连续）或 `head_target/stamped`（单次）
-- 手柄 / VR 摇杆：`left_target/twist`、`right_target/twist`；VR 腰部：`body_target/twist`
-- 事件总线模式反馈：`teleop/mode_state`（`TeleopModeState`，`Reliable` + `TransientLocal`）
-
-**订阅**
-
-- `control_input`（`arms_ros2_control_msgs/Inputs`）
-- `left_current_pose` / `right_current_pose`（更新 marker；frame_id=base）
-- `head_current_target`（仅 WBC Head 6D 最终目标回写）
-- VR 相关话题（启用时）
-
-## 依赖
-
-- rclcpp
-- geometry_msgs
-- visualization_msgs
-- interactive_markers
+`enable_vr=false` 时退化为纯 RViz / 摇杆目标管理器。
