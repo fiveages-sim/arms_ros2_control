@@ -113,6 +113,10 @@ namespace arms_ros2_control::command::vr
      *   LastCommand  —— 用台账里最后一次真正下发的目标（保持输出连续）；
      *   MeasuredPose —— 用机器人实测末端（开启跟踪时用，避免从旧目标飞过来）。
      * 两者都不可用时返回 false，调用方下一帧重试即可（幂等）。
+     *
+     * 锚点一律锁存在**跟随系**（`vr_follow_frame`）中：手柄增量与锚点在同一
+     * 坐标系里相加，发布前才换算回控制器系。这样底盘移动时目标随之移动，
+     * 不会冻结在世界系的旧位置。
      */
     class Rebaser
     {
@@ -146,13 +150,31 @@ namespace arms_ros2_control::command::vr
                                      Pose& output) const;
 
         /**
-         * @brief 为某条手臂建立机器人锚点并冻结跟随系旋转
+         * @brief 为某条手臂建立机器人锚点
+         *
+         * 锚点先换算到跟随系再锁存；跟随系与控制系相同时等价于直接锁存。
+         *
          * @return true 表示锚点已建立（`ArmState::origin_valid` 置位）
          */
         bool anchor(Side arm, AnchorSource source);
 
-        /** 该手臂的跟随系→控制器系旋转是否已建立。 */
-        [[nodiscard]] bool hasFollowRotation(Side arm) const;
+        /**
+         * @brief 把跟随系中的锚点换算到控制器系
+         *
+         * 用于“目标保持不动、但底盘已经移动”的重发场景（暂停、底盘遥控、
+         * 控制器单臂禁用期间）。每帧调用都安全。
+         *
+         * @return false 表示锚点未建立或 TF 不可用
+         */
+        [[nodiscard]] bool anchorTarget(Side arm, Pose& output) const;
+
+        /**
+         * @brief 把跟随系中的目标位姿换算到控制器系
+         * @return false 表示坐标系缺失、TF 不可用或结果非有限
+         */
+        [[nodiscard]] bool toControlFrame(const char* tag,
+                                          const Pose& target_follow,
+                                          Pose& output) const;
 
     private:
         [[nodiscard]] rclcpp::Node* node() const { return context_.node; }

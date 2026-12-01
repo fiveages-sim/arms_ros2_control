@@ -271,29 +271,49 @@ namespace arms_ros2_control::command::vr
             return false;
         }
 
-        // 只需 F → C 的旋转：VR 增量在跟随系里表达，锚点与输出都在控制器系。
-        Pose rotation;
-        if (!transform("anchor", Pose{}, *context_.follow_frame, *context_.ee_frame, rotation))
-        {
-            return false;
-        }
-
+        // 锚点来源都在控制器系（台账与实测位姿同系）。
         const Pose& anchor_pose = use_last ? last.pose : state.measured;
         if (!anchor_pose.finite())
         {
             return false;
         }
 
-        state.origin = anchor_pose.normalized();
-        state.follow_rotation = rotation.orientation.normalized();
-        context_.ledger->resetSmoothing(arm);
+        // 换算到跟随系后锁存：底盘移动时锚点跟着走，目标不会留在世界系旧位置。
+        Pose anchor_follow;
+        if (!transform("anchor", anchor_pose, *context_.ee_frame,
+                       *context_.follow_frame, anchor_follow))
+        {
+            return false;
+        }
+
+        state.origin = anchor_follow.normalized();
         state.origin_valid = true;
+        context_.ledger->resetSmoothing(arm);
         return true;
     }
 
-    bool Rebaser::hasFollowRotation(Side arm) const
+    bool Rebaser::anchorTarget(Side arm, Pose& output) const
     {
-        return (*context_.arms)[index(arm)].origin_valid;
+        const ArmState& state = (*context_.arms)[index(arm)];
+        if (!state.origin_valid || context_.ee_frame->empty() ||
+            context_.follow_frame->empty())
+        {
+            return false;
+        }
+        return transform("anchor", state.origin, *context_.follow_frame,
+                         *context_.ee_frame, output);
+    }
+
+    bool Rebaser::toControlFrame(const char* tag,
+                                 const Pose& target_follow,
+                                 Pose& output) const
+    {
+        if (context_.ee_frame->empty() || context_.follow_frame->empty())
+        {
+            return false;
+        }
+        return transform(tag, target_follow, *context_.follow_frame,
+                         *context_.ee_frame, output);
     }
 
     // =========================================================================

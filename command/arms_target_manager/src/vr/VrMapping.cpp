@@ -171,6 +171,22 @@ namespace arms_ros2_control::command::vr
         return verdict;
     }
 
+    void ArmSubmitter::release(Side arm_side)
+    {
+        const Channel channel =
+            arm_side == Side::Left ? Channel::ArmLeft : Channel::ArmRight;
+        if (deps_.router)
+        {
+            // 交还控制权会同时清掉 sink 的目标缓存，下一次提交不再做交接渐入。
+            deps_.router->release(channel, SourceId::Vr);
+        }
+        if (deps_.ledger)
+        {
+            deps_.ledger->forget(arm_side);
+            deps_.ledger->resetSmoothing(arm_side);
+        }
+    }
+
     // =========================================================================
     // ArmRelativeMapper
     // =========================================================================
@@ -207,8 +223,12 @@ namespace arms_ros2_control::command::vr
         if (deps_.session->enabled() && deps_.session->fullBody() &&
             !deps_.session->prepareArmInput(arm_side))
         {
+            // 控制器把该臂禁用了：VR 不再驱动它，但目标要贴着实测末端走，
+            // 否则底盘一移动，marker 和恢复点都会留在世界系旧位置。
+            holdAtMeasured(arm_side);
             return;
         }
+        suppressed_[index(arm_side)] = false;
 
         if (!deps_.session->enabled() || !deps_.session->updateMode())
         {
@@ -240,22 +260,92 @@ namespace arms_ros2_control::command::vr
             return;
         }
 
-        // 先在局部系算增量（robot_origin 传单位阵），再旋到控制器系叠加锚点。
+        // 增量与锚点都在跟随系中相加，最后一次性换算到控制器系：
+        // 底盘移动时目标跟着一起走，而不是冻结在世界系的旧位置。
         const Pose local = math::relativeTarget(
             vr_current, vr_origin, Pose{}, deps_.session->mirror(),
             deps_.session->mirrorProfile());
 
+        Pose target_follow;
+        target_follow.position = arm_state.origin.position + local.position;
+        target_follow.orientation =
+            (local.orientation * arm_state.origin.orientation).normalized();
+
         Pose target;
-        target.position =
-            arm_state.origin.position + arm_state.follow_rotation * local.position;
-        target.orientation =
-            (arm_state.follow_rotation * local.orientation *
-             arm_state.follow_rotation.conjugate() *
-             arm_state.origin.orientation).normalized();
+        if (!deps_.rebaser->toControlFrame("arm", target_follow, target))
+        {
+            return;
+        }
 
         if (deps_.submitter)
         {
             deps_.submitter->submit(arm_side, target);
+        }
+    }
+
+    void ArmRelativeMapper::holdAtMeasured(Side arm_side)
+    {
+        ArmState& arm_state = arm(arm_side);
+        if (!arm_state.has_measured || !arm_state.measured.finite())
+        {
+            return;
+        }
+        if (!suppressed_[index(arm_side)])
+        {
+            suppressed_[index(arm_side)] = true;
+            if (deps_.submitter)
+            {
+                // 交还控制权并清掉交接缓存：下一帧直接出现在实测位置，不再从
+                // 旧目标平滑“飞”过来。
+                deps_.submitter->release(arm_side);
+            }
+            arm_state.origin_valid = false;
+            RCLCPP_INFO(deps_.node->get_logger(),
+                        "🕹️ %s臂被控制器禁用：目标已贴合实测末端，"
+                        "恢复时按实测位姿重建基准",
+                        sideName(arm_side));
+        }
+        if (deps_.submitter)
+        {
+            deps_.submitter->submit(arm_side, arm_state.measured);
+        }
+    }
+
+    void ArmRelativeMapper::holdAnchorTarget(Side arm_side,
+                                             bool allow_measured_fallback)
+    {
+        ArmState& arm_state = arm(arm_side);
+        Pose target;
+        if (arm_state.origin_valid && deps_.rebaser &&
+            deps_.rebaser->anchorTarget(arm_side, target))
+        {
+            if (deps_.submitter)
+            {
+                deps_.submitter->submit(arm_side, target);
+            }
+            return;
+        }
+        if (allow_measured_fallback && arm_state.has_measured &&
+            arm_state.measured.finite() && deps_.submitter)
+        {
+            deps_.submitter->submit(arm_side, arm_state.measured);
+        }
+    }
+
+    void ArmRelativeMapper::holdAllAnchorTargets()
+    {
+        if (!deps_.session->enabled() || deps_.session->wholeBody())
+        {
+            return;
+        }
+        for (Side side : {Side::Left, Side::Right})
+        {
+            if (deps_.session->armSuppressed(side))
+            {
+                holdAtMeasured(side);
+                continue;
+            }
+            holdAnchorTarget(side, /*allow_measured_fallback=*/true);
         }
     }
 
@@ -1699,15 +1789,27 @@ namespace arms_ros2_control::command::vr
             (*deps_.handles)[index(Side::Right)].stick.setZero();
         }
 
+        // ---- 身体模式请求 pending：必须与摇杆分流无关地推进 ----
+        // 解除条件是「控制器确认 + 左摇杆回中」。底盘遥控期间左摇杆被底盘占用，
+        // 如果把它放在底盘分支之后，请求永远等不到回中而卡死，后续身体模式
+        // 请求会被“上一条仍在等待确认”拒绝。
+        const bool body_busy = deps_.session->advanceBodyRequest();
+
         // ---- 底盘遥控：进入该模式后摇杆不再驱动末端 ----
         if (deps_.chassis->active())
         {
             chassisStick();
+            if (!deps_.session->updateMode())
+            {
+                // 存储态本来不发目标；底盘一动，最后目标就留在世界系旧位置。
+                // 这里按跟随系重发一次，让目标与 marker 跟着底盘走。
+                deps_.arms_mapper->holdAllAnchorTargets();
+            }
             return;
         }
 
         // ---- 身体模式请求 pending：左摇杆既不给腰部也不给左臂 ----
-        if (deps_.session->advanceBodyRequest())
+        if (body_busy)
         {
             deps_.arms_mapper->onStick(Side::Right);
             return;

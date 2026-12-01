@@ -82,6 +82,14 @@ namespace arms_ros2_control::command::vr
         /** @brief 提交一条手臂目标（控制器坐标系）。 */
         Verdict submit(Side arm, const Pose& target);
 
+        /**
+         * @brief 放弃这条通道的 VR 控制权并清空目标缓存
+         *
+         * 用于「控制器把手臂禁用」这类语义切换：下一次提交不再从旧目标做
+         * 交接渐入，而是直接以新目标（实测位姿）开始。
+         */
+        void release(Side arm);
+
     private:
         /** 解耦后重建右臂基准：以实测位姿为锚点，并清掉摇杆累积。 */
         void rebaseRight();
@@ -119,8 +127,26 @@ namespace arms_ros2_control::command::vr
         /** @brief 一侧摇杆帧：把轴值累积到目标臂。 */
         void onStick(Side handle);
 
+        /**
+         * @brief 重发“相对底盘保持”的当前目标（不叠加手柄增量）
+         *
+         * 只在目标不跟手柄走的场景使用（存储态、底盘遥控、控制器禁用）。
+         * 锚点表达在跟随系中，所以底盘一移动，换算到控制器系的目标也跟着移动，
+         * 不会把手臂拉向世界系的旧位置。
+         *
+         * @param side 目标臂
+         * @param allow_measured_fallback 没有锚点时是否退回实测位姿
+         */
+        void holdAnchorTarget(Side side, bool allow_measured_fallback);
+
+        /** @brief 两条手臂各重发一次“相对底盘保持”的目标。 */
+        void holdAllAnchorTargets();
+
     private:
         void submit(Side arm, const Pose& vr_current, const Pose& vr_origin);
+
+        /** @brief 控制器禁用该臂期间：目标贴在实测末端上，恢复时不再跳变。 */
+        void holdAtMeasured(Side arm);
 
         [[nodiscard]] HandleState& handle(Side side)
         {
@@ -129,6 +155,8 @@ namespace arms_ros2_control::command::vr
         [[nodiscard]] ArmState& arm(Side side) { return (*deps_.arms)[index(side)]; }
 
         Deps deps_;
+        /** 上一条手柄帧里该臂是否处于“控制器禁用”抑制中（用于只释放一次通道）。 */
+        std::array<bool, 2> suppressed_{false, false};
     };
 
     // =========================================================================
@@ -375,7 +403,11 @@ namespace arms_ros2_control::command::vr
      * @brief 目标层门面：输入分派与摇杆分流。
      *
      * 摇杆分流顺序固定（改顺序会改变组合键手感）：
-     *   全身早退 → 方向抑制 → WBC 开关 pending → 底盘遥控 → 腰部 → 双臂微调
+     *   全身早退 → 方向抑制 → WBC 开关 pending → 身体模式 pending → 底盘遥控
+     *   → 腰部 → 双臂微调
+     *
+     * 身体模式 pending 必须在底盘遥控之前推进：它的解除条件是「控制器确认 +
+     * 左摇杆回中」，而底盘遥控期间左摇杆被底盘占用，放在后面会永远卡住。
      */
     class VrMapping
     {

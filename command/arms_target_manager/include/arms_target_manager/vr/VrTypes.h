@@ -189,17 +189,23 @@ namespace arms_ros2_control::command::vr
     /**
      * 一条机器人手臂的状态。
      *
-     * 只放“这条手臂自己的数据”：锚点、跟随系旋转、暂停相位、摇杆累积与实测位姿。
+     * 只放“这条手臂自己的数据”：锚点、暂停相位、摇杆累积与实测位姿。
      */
     struct ArmState
     {
-        Pose origin;                                       ///< 机器人锚点
-        Eigen::Quaterniond follow_rotation{Eigen::Quaterniond::Identity()}; ///< 跟随系→控制器系的旋转
-        bool origin_valid{false};                          ///< 锚点是否在本模式要求的坐标系中建立
+        /**
+         * 机器人锚点，表达在跟随系（`vr_follow_frame`，通常是机器人底座）中。
+         *
+         * 不在控制器系里锁存，是为了让“目标相对底盘保持”：底盘移动时锚点跟着
+         * 一起走，重新换算到控制器系后目标仍然贴在机器人上，而不是留在世界系
+         * 的旧位置把手臂拉过去。
+         */
+        Pose origin;
+        bool origin_valid{false};                          ///< 锚点是否已建立
         bool paused{false};                                ///< VR 暂停相位
         StickOffset stick;                                 ///< 摇杆累积（属于目标臂）
         bool stick_z_yaw{false};                           ///< 摇杆平面
-        Pose measured;                                     ///< 实测末端位姿
+        Pose measured;                                     ///< 实测末端位姿（控制器系）
         bool has_measured{false};                          ///< 是否收到过有效实测
 
         void clearStick() { stick.clear(); }
