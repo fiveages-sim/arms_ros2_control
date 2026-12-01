@@ -17,6 +17,8 @@
 #include <string>
 #include <functional>
 #include <utility>
+#include <unordered_map>
+#include <unordered_set>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
@@ -101,6 +103,9 @@ namespace arms_controller_common
         void setupSubscriptions(const std::string& topic_base_name = "target_joint_position",
                                 bool enable_prefix_topics = false);
 
+        void loadJointCategoryConfig();
+        bool isJointInCategory(const std::string& joint_name, const std::string& category) const;
+
         /**
          * @brief Update joint limits from URDF
          * 
@@ -160,11 +165,11 @@ namespace arms_controller_common
         void setMotionMode(MotionMode mode) { motion_mode_ = mode; }
 
         /**
-         * @brief 控制腰部相对当前位置移动局部 lifting_delta=[dx,dz,dphi]
+         * @brief Relative waist move; lifting_delta=[dx,dz,dphi]
          */
         bool moveWaistLifting(const Eigen::Vector3d& lifting_delta);
         /**
-         * @brief 控制腰部移动到 body_base 坐标系下的绝对目标 target_xz_phi=[x,z,phi]
+         * @brief Absolute waist target in body_base; target_xz_phi=[x,z,phi]
          */
         bool moveWaistLiftingToBodyBaseXz(const Eigen::Vector3d& target_xz_phi);
 
@@ -181,19 +186,19 @@ namespace arms_controller_common
             const std::string& target_frame);
 
         /**
-         * @brief 控制腰部升降指令，command=0 停止，command=1 上升 ，command=2 下降
+         * @brief Waist lift command: 0=stop, 1=up, 2=down
          */
         bool setWaistLiftingCommand(int command);
 
         /**
-         * @brief 控制腰部升降速度系数，factor取值建议[-1, 1]
-         * 实际目标速度 = factor * default_waist_lifting_para_[0]
+         * @brief Waist lift speed factor in [-1, 1]
+         * Target speed = factor * default_waist_lifting_para_[0]
          */
         bool setWaistLiftingFactor(double factor);
 
         /**
-         * @brief 控制腰部转向速度系数，factor取值建议[-1, 1]
-         * 实际目标速度 = factor * default_waist_turning_para_[0]
+         * @brief Waist turn speed factor in [-1, 1]
+         * Target speed = factor * default_waist_turning_para_[0]
          */
         bool setWaistTurningFactor(double factor);
         bool setWaistPhiFactor(double factor);
@@ -203,7 +208,6 @@ namespace arms_controller_common
         void setupWaistLiftingPoseAction(const std::string& action_name = "waist_lifting_pose");
 
         void setKinematicsSolver(const std::shared_ptr<ArmKinematics>& kinematics = nullptr);
-        // 在 StateMoveJ.h 的 public 部分添加
         /**
         * @brief Setup linear trajectory service for MoveL planning
         * @param service_name Service name (default: "execute_linear")
@@ -248,17 +252,17 @@ namespace arms_controller_common
         */
         void setupCircleTrajectoryService(const std::string& service_name = "execute_circle_use_ik");
         /**
-         * @brief 设置碰撞检查回调
+         * @brief Set collision check callback
          */
         void setCollisionCheckCallback(CollisionCheckCallback callback);
 
         /**
-         * @brief 启用/禁用碰撞检测
+         * @brief Enable/disable collision checking
          */
         void setCollisionEnabled(bool enabled);
 
         /**
-         * @brief 设置碰撞检测阈值
+         * @brief Set collision check threshold
          */
         void setCollisionThreshold(double threshold);
 
@@ -324,10 +328,10 @@ namespace arms_controller_common
         bool moveWaistLiftingToBodyBaseXzImpl(const Eigen::Vector3d& target_xz_phi);
 
         /**
-         * @brief 根据当前关节角计算腰部在 body_base 下的位姿 [x, z, phi]。
+         * @brief Waist pose in body_base [x, z, phi] from current joints.
          *
-         * 三关节：FK 计算末端 x/z/phi；单关节：表达为 [0, joint_angle, 0]。
-         * 供 absolute/relative 目标解析与 result 回填复用。
+         * Three-joint: FK for x/z/phi; single-joint: [0, joint_angle, 0].
+         * Shared by absolute/relative goal parsing and result fill-back.
          */
         bool getCurrentWaistPoseForCommand(
             const Eigen::VectorXd& current_angles,
@@ -335,10 +339,10 @@ namespace arms_controller_common
             std::string& error_message) const;
 
         /**
-         * @brief 将 source_frame 下的绝对目标 [x, z, phi] 经 TF 转换到 body_base。
+         * @brief TF absolute [x,z,phi] from source_frame into body_base.
          *
-         * 仅对 x/z 做点变换（y 固定为 0）；phi 原样透传，与 topic absolute 语义一致。
-         * 依赖 setupWaistAbsoluteTransform() 注入的 TF buffer 与 frame 参数。
+         * Transforms x/z as a point (y=0); phi is passed through.
+         * Requires TF buffer/frames from setupWaistAbsoluteTransform().
          */
         bool resolveWaistAbsoluteTargetToBodyBase(
             const Eigen::Vector3d& source_xz_phi,
@@ -346,11 +350,11 @@ namespace arms_controller_common
             std::string& error_message) const;
 
         /**
-         * @brief 将 WaistLiftingPose action goal 解析为规划用的 lifting_delta 与 requested_target。
+         * @brief Parse WaistLiftingPose goal into lifting_delta and requested_target.
          *
-         * MODE_RELATIVE：三关节直接使用 [dx, dz, dphi]；单关节仅用 z（及透传 phi），x 归零。
-         * MODE_ABSOLUTE：三关节先 TF 再减当前 pose；单关节仅对 z 做 TF 后减当前关节位置。
-         * 不加锁，可在已持有 target_mutex_ 的 action 回调中安全调用。
+         * MODE_RELATIVE: 3-joint uses [dx,dz,dphi]; 1-joint uses z (+phi), x=0.
+         * MODE_ABSOLUTE: 3-joint TF then subtract pose; 1-joint TF z then subtract.
+         * No lock; safe when caller already holds target_mutex_.
          */
         bool resolveWaistPoseGoalToDelta(
             uint8_t mode,
@@ -498,6 +502,9 @@ namespace arms_controller_common
         MotionMode motion_mode_{MotionMode::MOVEJ};
         // indices of joints that belong to body/waist (determined from joint_names_)
         std::vector<size_t> body_joint_indices_;
+        std::unordered_map<std::string, std::unordered_set<std::string>> configured_category_joints_;
+        std::unordered_map<std::string, std::string> joint_category_override_;
+        std::string controller_category_;
 
 
         // Waist lifting support
@@ -530,7 +537,7 @@ namespace arms_controller_common
         std::string waist_single_joint_pitch_joint_name_{"body_joint2"};
         bool waist_single_joint_has_pitch_{false};
 
-        std::vector<std::string> waist_joint_names_; // 腰部关节名称（前三个关节）
+        std::vector<std::string> waist_joint_names_;
         void setWaistLiftingPlaner();
 
         /**
@@ -588,14 +595,12 @@ namespace arms_controller_common
         void publishWaistLiftingPoseFeedback();
         void finishWaistLiftingPoseAction(bool success, int32_t error_code, const std::string& message);
 
-        // 辅助函数
         bool validateJointNames(const std::vector<std::string>& request_joint_names, std::string& error_msg);
         std::vector<double> getCurrentJointPositions(const std::vector<std::string>& joint_names);
         std::vector<double> mapToFullJointPositions(
             const std::vector<std::string>& request_joint_names,
             const std::vector<double>& request_positions);
 
-        //增加movel相关的代码
         CartesianTrajectoryManager cartesian_manager_;
 
         struct CartesianCommandDefaults
@@ -653,7 +658,6 @@ namespace arms_controller_common
         void publishLinearFeedback();
         void finishLinearAction(bool success, bool canceled, const std::string& message);
 
-        // 添加 MoveL 相关的辅助方法
         bool validateLinearRequest(const arms_ros2_control_msgs::msg::LinearMessage& linear_params,
                                    std::string& error_msg);
 
@@ -690,7 +694,6 @@ namespace arms_controller_common
         void publishCircleFeedback();
         void finishCircleAction(bool success, bool canceled, const std::string& message);
 
-        // 添加 MoveL 相关的辅助方法
         bool validateCircleRequest(const arms_ros2_control_msgs::msg::CircleMessage& circle_params,
                                    std::string& error_msg);
         CollisionCheckCallback collision_check_callback_;

@@ -105,7 +105,7 @@ namespace ocs2::mobile_manipulator
             const std::string urdf_file = resolvePlanningUrdfPath();
             const std::string lib_folder = auto_declare(
                 "ocs2_library_folder", defaultOcs2LibraryFolder(robot_name_, task_file, urdf_file));
-            RCLCPP_INFO(node_->get_logger(), "CppAD library folder: %s", lib_folder.c_str());
+            RCLCPP_DEBUG(node_->get_logger(), "CppAD library folder: %s", lib_folder.c_str());
 
             // Frame / model_settings params: YAML overrides task.info; applied in-memory into Interface.
             const auto info_frames = loadInfoFrameDefaults(task_file);
@@ -122,7 +122,7 @@ namespace ocs2::mobile_manipulator
             frame_overrides.eeFrame = left_ee_frame;
             frame_overrides.eeFrame1 = right_ee_frame;
             frame_overrides.recompileLibraries = recompile_libraries;
-            RCLCPP_INFO(node_->get_logger(), "recompile_libraries=%s",
+            RCLCPP_DEBUG(node_->get_logger(), "recompile_libraries=%s",
                         recompile_libraries ? "true" : "false");
 
             setupInterface(task_file, lib_folder, urdf_file, frame_overrides);
@@ -149,7 +149,7 @@ namespace ocs2::mobile_manipulator
             }
             visualizer_->initialize();
             visualizer_->setPosePublishPeriod(dds_publish_period_sec_);
-            RCLCPP_INFO(node_->get_logger(), "Future time offset: %.2f seconds", future_time_offset_);
+            RCLCPP_DEBUG(node_->get_logger(), "Future time offset: %.2f seconds", future_time_offset_);
 
             auto_declare("movel_trajectory_duration", 2.0);
             auto_declare("movel_duration", 2.0);

@@ -68,7 +68,7 @@ source install/setup.bash
 
 ### 2.3 WBC（可选）
 
-当节点参数 `wbc_available:=true`（检测到 `ocs2_wbc_controller`）时，在 OCS2 状态下显示 WBC 控件：底盘、双臂耦合、左右臂使能、HOME 关节参考、身体模式等，经 `mode_command` 下发。
+当运行中的节点里出现 `ocs2_wbc_controller` 时，在 OCS2 状态下显示 WBC 控件：底盘、双臂耦合、左右臂使能、HOME 关节参考、身体模式等，经 `mode_command` 下发。不需要 launch 传入 `wbc_available`。
 
 ### 2.4 话题
 
@@ -88,6 +88,8 @@ source install/setup.bash
 ### 3.1 分类
 
 根据控制器与关节名自动出现：`全部` / `Body` / `Head` / `Left` / `Right` / `Left Hand` / `Right Hand`。  
+
+面板从当前 ROS 图里发现已经运行、名字以 `_controller` 结尾的节点。夹爪控制器由夹爪面板处理。控制器名已经对应单一类别时，它的 `joints` 全部归入该类别：`left_hand_controller` 归左手，`right_hand_controller` 归右手，头控制器归头部，身体控制器归身体。`ocs2_wbc_controller` 和 `ocs2_arm_controller` 使用 `head_joints` / `body_joints` / `left_joints` / `right_joints`；名单之外的关节按名字规则分类：`head` 归头部，`body` / `lift_joint` 归身体，`left` / `right` 前缀归左右臂。  
 `ocs2_wbc_controller` 可覆盖 body/head/left/right；单臂无 left/right 前缀时归到 **Left**，对接 `left_target`。
 
 ### 3.2 显示单位
@@ -130,7 +132,7 @@ source install/setup.bash
 - `/ocs2_wbc_controller/target_joint_position/{left\|right\|body\|head}`
 - 单臂 MoveJ：`/ocs2_arm_controller/target_joint_position`（无 `/left` 子话题）
 
-关节顺序优先取控制器 `joints` 参数；并做 URDF 限位裁剪。
+滑条和发送顺序沿用控制器 `joints` 里该类别的相对顺序。不在该控制器 `joints` 中的关节不进入面板。数值按 URDF 限位裁剪。
 
 ### 3.5 腰部（Body）
 
@@ -169,7 +171,7 @@ source install/setup.bash
 
 ## 4. GripperControlPanel
 
-自动发现手部/夹爪控制器，提供开关与位置（0~1）发送。
+从当前 ROS 图中发现夹爪控制器：名字包含 `gripper`，或名为 `hand_controller`、`left_hand_controller`、`right_hand_controller`。提供开关与位置（0~1）发送。
 
 | 方向 | 话题 | 类型 |
 |---|---|---|

@@ -84,7 +84,7 @@ namespace ocs2::controller_common
         std_msgs::msg::String urdf_msg;
         urdf_msg.data = std::move(urdf_content);
         robot_description_publisher_->publish(urdf_msg);
-        RCLCPP_INFO(node_->get_logger(), "Published OCS2 robot description from: %s", urdf_file_.c_str());
+        RCLCPP_DEBUG(node_->get_logger(), "Published OCS2 robot description from: %s", urdf_file_.c_str());
 
         auto geometry_opt = std::move(config_.pinocchio_geometry);
         if (geometry_opt)
@@ -94,7 +94,7 @@ namespace ocs2::controller_common
             geometry_visualization_ = std::make_unique<GeometryInterfaceVisualization>(
                 node_->get_node_topics_interface(), node_->get_clock(),
                 pinocchio_interface_, std::move(*geometry_opt), base_frame_, activationDistance);
-            RCLCPP_INFO(node_->get_logger(),
+            RCLCPP_DEBUG(node_->get_logger(),
                         "Self-collision visualization initialized (activation distance: %.3f m)", activationDistance);
         }
     }

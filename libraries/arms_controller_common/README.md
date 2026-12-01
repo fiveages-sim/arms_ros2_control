@@ -96,6 +96,7 @@ arms_controller_common/
 | `movej_max_acceleration` | `4.0` | 运行时 | 加速度上限（doubles / servo） |
 | `movej_max_jerk` | `20.0` | 运行时 | jerk 上限（doubles / servo） |
 | `movej_auto_extend_duration` | `true` | 运行时 | 超限时是否自动拉长 duration |
+| `head_joints` / `body_joints` / `left_joints` / `right_joints` | `[]`（控制器 `auto_declare`） | 仅启动 | 各控制器在构造 MoveJ 之前声明，只处理本控制器的 `joints`。控制器名已经对应单一类别时，把本控制器关节写入该类别。`ocs2_wbc_controller` 和 `ocs2_arm_controller` 保留 yaml 里的名单；没写的按名字规则填入：`body` / `lift_joint` 归身体，`head` 归头部，`left` / `right` 前缀归左右臂。关节面板从运行中的控制器读取这些参数。`StateMoveJ` 只读这些参数 |
 
 腰部运动中，仅 `waist_lifting_duration` 在每次腰部位置规划时重读（**运行时**）。`waist_lifting_type`、默认速度三元组、杆长/方向等在 `setWaistLiftingPlaner()` **首次创建规划器**时读取，之后不再更新（**仅启动**）。`waist_lifting_enabled` 与绝对 TF 坐标系由各控制器在 `on_init` 读取（**仅启动**）。
 

@@ -696,7 +696,7 @@ namespace ocs2::mobile_manipulator
             throw std::runtime_error(
                 "planning_urdf_path does not exist: " + planning_urdf_path_);
         }
-        RCLCPP_INFO(node_->get_logger(),
+        RCLCPP_DEBUG(node_->get_logger(),
                     "Using xacro-generated planning URDF: %s",
                     planning_urdf_path_.c_str());
         return planning_urdf_path_;

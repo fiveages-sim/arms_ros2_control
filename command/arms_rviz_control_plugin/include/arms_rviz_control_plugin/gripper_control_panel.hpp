@@ -6,6 +6,9 @@
 #include <QLabel>
 #include <QGroupBox>
 #include <QDoubleSpinBox>
+#include <QTimer>
+
+#include <chrono>
 
 #include <string>
 #include <vector>
@@ -46,6 +49,7 @@ namespace arms_rviz_control_plugin
         void createTargetCommandSubscriptions();
         void createToolControlUi();
         void determineControllerMapping();
+        void pollGripperControllers();
         std::string getDisplayNameFromControllerName(const std::string& controller_name);
 
         // ROS2
@@ -80,6 +84,10 @@ namespace arms_rviz_control_plugin
         // Robot configuration
         bool is_dual_arm_mode_ = false;
         std::vector<std::string> hand_controllers_;
+        std::vector<std::string> observed_gripper_controllers_;
+        std::unique_ptr<QTimer> gripper_poll_timer_;
+        std::chrono::steady_clock::time_point gripper_poll_started_{};
+        std::chrono::steady_clock::time_point gripper_one_side_since_{};
 
         bool left_gripper_open_ = false;
         bool right_gripper_open_ = false; // Right arm gripper state

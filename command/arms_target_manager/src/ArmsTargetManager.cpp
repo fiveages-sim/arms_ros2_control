@@ -378,10 +378,10 @@ namespace arms_ros2_control::command
                     tf_buffer_->setTransform(t, "isaac_tf_authority", true);
                 }
             });
-        RCLCPP_INFO(node_->get_logger(),
-                    "ATM TF buffer on relative '%s'+'%s' (ns=%s)",
-                    tf_topic.c_str(), tf_static_topic.c_str(),
-                    node_->get_namespace());
+        RCLCPP_DEBUG(node_->get_logger(),
+                     "TF buffer topics %s %s ns=%s",
+                     tf_topic.c_str(), tf_static_topic.c_str(),
+                     node_->get_namespace());
 
         left_arm_marker_ = std::make_shared<ArmMarker>(
             node_, marker_factory_, tf_buffer_, marker_fixed_frame_, control_base_frame_,
@@ -549,20 +549,6 @@ namespace arms_ros2_control::command
         updateMenuVisibility();
         updateBodyMarkerVisibility();
         markPendingChanges();
-
-        RCLCPP_INFO(node_->get_logger(),
-                    "ArmsTargetManager initialized. Mode: %s, Control Base Frame: %s, Marker Fixed Frame: %s, Publish Rate: %.1f Hz",
-                    dual_arm_mode_ ? "dual_arm" : "single_arm",
-                    control_base_frame_.c_str(),
-                    marker_fixed_frame_.c_str(),
-                    publish_rate_);
-        RCLCPP_INFO(node_->get_logger(),
-                    "📍 Markers will be created in frame: %s | "
-                    "🔄 Received current_pose will be transformed to marker frame: %s | "
-                    "📤 Published target poses will be transformed to control base frame: %s",
-                    marker_fixed_frame_.c_str(),
-                    marker_fixed_frame_.c_str(),
-                    control_base_frame_.c_str());
     }
 
     visualization_msgs::msg::InteractiveMarker ArmsTargetManager::buildMarker(
@@ -1181,9 +1167,9 @@ namespace arms_ros2_control::command
                 body_joint_target_topic, 10,
                 std::bind(&ArmsTargetManager::currentTargetJointCallback, this, std::placeholders::_1));
 
-        RCLCPP_INFO(node_->get_logger(),
-                    "Subscribed to body joint target topic: %s (waist teleop marker sync trigger)",
-                    body_joint_target_topic.c_str());
+        RCLCPP_DEBUG(node_->get_logger(),
+                     "Body joint target topic: %s",
+                     body_joint_target_topic.c_str());
     }
 
     bool ArmsTargetManager::bodyJointTargetsChanged(

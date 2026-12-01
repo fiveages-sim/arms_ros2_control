@@ -25,12 +25,6 @@ namespace adaptive_gripper_controller
 
         target_position_ = 0.0;
 
-        RCLCPP_INFO(get_node()->get_logger(),
-                    "Adaptive Gripper Controller initialized - controller: %s, joint: %s, use_effort: %s, force threshold: %.3f, force feedback ratio: %.3f",
-                    controller_name_.c_str(), joint_name_.c_str(), use_effort_interface_ ? "true" : "false",
-                    force_threshold_,
-                    force_feedback_ratio_);
-
         return controller_interface::CallbackReturn::SUCCESS;
     }
 
@@ -45,13 +39,6 @@ namespace adaptive_gripper_controller
         if (use_effort_interface_)
         {
             available_state_interface_types_.emplace_back(hardware_interface::HW_IF_EFFORT);
-            RCLCPP_INFO(get_node()->get_logger(),
-                        "Effort interface enabled (adaptive force feedback)");
-        }
-        else
-        {
-            RCLCPP_INFO(get_node()->get_logger(),
-                        "Effort interface disabled (position-only mode)");
         }
 
         // Relative names respect ControllerManager / robot namespace (multi-robot).
@@ -95,9 +82,6 @@ namespace adaptive_gripper_controller
 
                 pending_direct_position_.store(clamped, std::memory_order_relaxed);
             });
-
-        RCLCPP_INFO(get_node()->get_logger(),
-                    "Direct position control subscribed to topic: %s", position_command_topic.c_str());
 
         // Switch control 0/1 open/close.
         // Relative with controller name → /<ns>/<controller>/target_command
@@ -221,9 +205,6 @@ namespace adaptive_gripper_controller
 
             gripper_interfaces_.effort_state_interface_ = *effort_state_interface_it;
             has_effort_interface_ = true;
-            RCLCPP_INFO(get_node()->get_logger(),
-                        "Effort feedback interface bound for joint: %s",
-                        joint_name_.c_str());
         }
         else
         {
@@ -263,10 +244,6 @@ namespace adaptive_gripper_controller
             gripper_interfaces_.clear();
             return controller_interface::CallbackReturn::ERROR;
         }
-
-        RCLCPP_INFO(get_node()->get_logger(),
-                    "Holding current gripper position on activation: %.6f",
-                    target_position_);
 
         return controller_interface::CallbackReturn::SUCCESS;
     }
@@ -452,10 +429,6 @@ namespace adaptive_gripper_controller
                     joint_upper_limit_ = std::stod(upper_str);
                     joint_lower_limit_ = std::stod(lower_str);
                     limits_initialized_ = true;
-
-                    RCLCPP_INFO(get_node()->get_logger(),
-                                "Successfully parsed joint limits for %s: lower=%.6f, upper=%.6f",
-                                joint_name_.c_str(), joint_lower_limit_, joint_upper_limit_);
                 }
             }
             else
@@ -568,9 +541,6 @@ namespace adaptive_gripper_controller
                     if (!initial_value_str.empty())
                     {
                         config_initial_position_ = std::stod(initial_value_str);
-                        RCLCPP_INFO(get_node()->get_logger(),
-                                    "Parsed initial_value for %s: %.6f",
-                                    joint_name_.c_str(), config_initial_position_);
                     }
                 }
             }
@@ -595,10 +565,11 @@ namespace adaptive_gripper_controller
                     open_position_ = joint_upper_limit_;
                 }
 
-                RCLCPP_INFO(get_node()->get_logger(),
-                            "Gripper positions - Closed: %.6f, Open: %.6f (initial_value: %.6f, limits: [%.6f, %.6f])",
-                            closed_position_, open_position_, config_initial_position_, joint_lower_limit_,
-                            joint_upper_limit_);
+                RCLCPP_INFO(
+                    get_node()->get_logger(),
+                    "%s closed=%.3f open=%.3f initial=%.3f effort=%s threshold=%.3f",
+                    joint_name_.c_str(), closed_position_, open_position_, config_initial_position_,
+                    use_effort_interface_ ? "true" : "false", force_threshold_);
 
                 // 更新目标位置为关闭位置
                 target_position_ = closed_position_;

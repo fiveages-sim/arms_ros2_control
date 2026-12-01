@@ -28,18 +28,6 @@ namespace arms_ros2_control::command
           , right_twist_publisher_(std::move(right_twist_publisher))
           , hand_controllers_(handControllers)
     {
-        RCLCPP_INFO(node_->get_logger(),
-                    "🎮 ControlInputHandler: twist velocity scales linear=%.3f m/s, angular=%.3f rad/s "
-                    "(control_input_rate=%.1f Hz)",
-                    linear_scale_, angular_scale_, control_input_rate_);
-        if (!hand_controllers_.empty()) {
-            RCLCPP_INFO(node_->get_logger(), "🎮 Hand controllers configured: %zu controller(s)", hand_controllers_.size());
-            for (size_t i = 0; i < hand_controllers_.size(); ++i) {
-                RCLCPP_INFO(node_->get_logger(), "   [%zu] %s", i, hand_controllers_[i].c_str());
-            }
-        } else {
-            RCLCPP_INFO(node_->get_logger(), "🎮 No hand controllers configured - hand_command will be ignored");
-        }
     }
 
     void ControlInputHandler::processControlInput(const arms_ros2_control_msgs::msg::Inputs::ConstSharedPtr msg)
