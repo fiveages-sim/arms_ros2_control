@@ -34,6 +34,7 @@ namespace arms_ros2_control::command
         ArmLeft = 0,
         ArmRight,
         Body,
+        Head,
         Count
     };
 

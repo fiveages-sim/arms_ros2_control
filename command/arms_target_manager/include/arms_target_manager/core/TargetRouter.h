@@ -105,6 +105,19 @@ namespace arms_ros2_control::command
         bool publishNow(Channel channel, bool stamped);
 
         /**
+         * @brief 用实测位姿重置某通道的命令与发布缓存
+         *
+         * 模式边界（进入 OCS2 等）调用：期望位姿、marker 显示与交接渐入的起点
+         * 统一回到机器人当前位姿，避免上一轮的拖动预览被菜单/连续发布复活。
+         *
+         * @param channel 目标通道
+         * @param measured 实测位姿（`*_current_pose` 原始消息，含坐标系）
+         * @return false 表示该通道没有发布器、实测缺失或坐标系换算不可用
+         */
+        bool resetChannelToMeasured(Channel channel,
+                                    const geometry_msgs::msg::PoseStamped& measured);
+
+        /**
          * @brief 双臂合成一条 Path 下发
          * @param include_body true 时把胸部目标一并写进 Path
          * @return false 表示左右臂目标尚未就绪

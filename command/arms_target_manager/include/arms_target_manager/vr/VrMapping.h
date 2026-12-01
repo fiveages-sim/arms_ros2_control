@@ -349,6 +349,13 @@ namespace arms_ros2_control::command::vr
 
         void armRamps(bool anchor_at_measured);
         void resetRamps();
+        /**
+         * @brief 用机器人实测位姿重新布置某条手臂的接管渐入
+         *
+         * 全身模式单臂从「控制器禁用」恢复时使用：骨架绝对映射没有相对增量，
+         * 不走渐入就会从禁用前的旧目标一步跳到当前骨架位姿。
+         */
+        void armRampFromMeasured(Side side);
 
         Verdict submitHead(const geometry_msgs::msg::Pose& pose, const std::string& frame);
 
@@ -393,6 +400,9 @@ namespace arms_ros2_control::command::vr
         bool has_last_body_{false};
         Pose last_body_;
         std::chrono::steady_clock::time_point last_body_stamp_{};
+
+        /** 上一条骨架帧里该臂是否处于「控制器禁用」抑制中（用于只释放一次通道）。 */
+        std::array<bool, 2> suppressed_{false, false};
     };
 
     // =========================================================================

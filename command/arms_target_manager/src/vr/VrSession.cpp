@@ -242,6 +242,19 @@ namespace arms_ros2_control::command::vr
             return false;
         }
 
+        // 离开 OCS2 后控制器不会再消费这条命令，确认永远等不到。
+        // 必须立即丢弃：否则（摇杆一直没回中时）后续所有 WBC 组合键与
+        // Y/B 语义切换都会被“上一条请求仍在等待确认”挡住。
+        if (!ports_.ocs2_active || !ports_.ocs2_active())
+        {
+            toggle_pending_ = false;
+            toggle_expected_base_ = -1;
+            toggle_target_ = WbcTarget::None;
+            RCLCPP_INFO(node_->get_logger(),
+                        "🔘 已离开 OCS2：丢弃未确认的 WBC 开关请求");
+            return false;
+        }
+
         const Eigen::Vector2d stick = ports_.stick_raw
             ? ports_.stick_raw(Side::Right)
             : Eigen::Vector2d::Zero();
@@ -261,8 +274,7 @@ namespace arms_ros2_control::command::vr
             matches = readToggle(toggle_target_, view, enabled) &&
                       enabled == toggle_expected_enabled_;
         }
-        const bool confirmed =
-            (ports_.ocs2_active && ports_.ocs2_active()) && matches;
+        const bool confirmed = matches;
 
         if (confirmed && centered)
         {
@@ -287,14 +299,22 @@ namespace arms_ros2_control::command::vr
             return false;
         }
 
+        // 与开关请求同理：非 OCS2 时身体模式命令不会被确认，必须丢弃。
+        if (!ports_.ocs2_active || !ports_.ocs2_active())
+        {
+            body_pending_ = false;
+            body_expected_ = -1;
+            RCLCPP_INFO(node_->get_logger(),
+                        "🔘 已离开 OCS2：丢弃未确认的身体模式请求");
+            return false;
+        }
+
         const Eigen::Vector2d stick = ports_.stick_raw
             ? ports_.stick_raw(Side::Left)
             : Eigen::Vector2d::Zero();
         const bool centered = std::abs(stick.x()) <= kStickCenterThreshold &&
                               std::abs(stick.y()) <= kStickCenterThreshold;
-        const bool confirmed =
-            (ports_.ocs2_active && ports_.ocs2_active()) &&
-            static_cast<int>(view.body) == body_expected_;
+        const bool confirmed = static_cast<int>(view.body) == body_expected_;
 
         if (confirmed && centered)
         {
@@ -1321,10 +1341,13 @@ namespace arms_ros2_control::command::vr
 
     void VrSession::toggleYbSemantics()
     {
-        if (!enabled_ || !fullBody() || !ocs2())
+        // 语义锁存本身与 OCS2 无关：用户经常在进入 OCS2 之前就先把语义配好。
+        // 这里只要求「VR 已使能 + FULL_BODY」，命令下发与现役手臂的语义转换
+        // 推迟到 OCS2（控制器只在 OCS2 内消费 mode_command）。
+        if (!enabled_ || !fullBody())
         {
             RCLCPP_WARN(node_->get_logger(),
-                        "🔘 [case 16] 忽略：要求 VR 已使能、FULL_BODY、OCS2");
+                        "🔘 [case 16] 忽略：要求 VR 已使能且控制拓扑为 FULL_BODY");
             return;
         }
         if (requester_.toggleBusy() || ybConversionPending())
@@ -1343,8 +1366,30 @@ namespace arms_ros2_control::command::vr
 
         yb_pause_semantics_ = !yb_pause_semantics_;
         RCLCPP_INFO(node_->get_logger(),
-                    "🔘 [case 16] Y/B 语义切换为 %s",
-                    yb_pause_semantics_ ? "VR 暂停" : "WBC 单臂禁用");
+                    "🔘 [case 16] Y/B 语义切换为 %s（普通模式 Y/B = %s；"
+                    "全身模式 Y/B 始终是 WBC 单臂禁用）",
+                    yb_pause_semantics_ ? "VR 暂停" : "WBC 单臂禁用",
+                    yb_pause_semantics_ ? "暂停/恢复 VR 映射" : "控制器单臂使能");
+
+        if (!ocs2())
+        {
+            // 非 OCS2：只清掉与新语义冲突的 VR 暂停相位，不发控制器命令。
+            if (!yb_pause_semantics_)
+            {
+                for (Side side : {Side::Left, Side::Right})
+                {
+                    if (arm(side).paused)
+                    {
+                        arm(side).paused = false;
+                        handle(handleOf(side)).paused_pose = Pose{};
+                    }
+                }
+            }
+            RCLCPP_INFO(node_->get_logger(),
+                        "🔘 [case 16] 当前不在 OCS2：锁存已切换，"
+                        "进入 OCS2 后按新语义处理现役手臂");
+            return;
+        }
 
         const auto now = std::chrono::steady_clock::now();
         for (Side side : {Side::Left, Side::Right})

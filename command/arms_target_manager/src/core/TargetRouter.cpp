@@ -265,6 +265,30 @@ namespace arms_ros2_control::command
     }
 
     /**
+     * @brief 用实测位姿重置某通道的命令与发布缓存
+     *
+     * 先把实测位姿换算到控制系（与 submit 使用同一套换算），再交给 sink 重置。
+     * 失败时保持原状：宁可继续用旧目标，也不要把不可信位姿写进缓存。
+     */
+    bool TargetRouter::resetChannelToMeasured(
+        Channel channel, const geometry_msgs::msg::PoseStamped& measured)
+    {
+        auto& st = state(channel);
+        if (!st.sink.hasPublisher() || measured.header.frame_id.empty())
+        {
+            return false;
+        }
+        geometry_msgs::msg::Pose pose;
+        if (!transformBetween(measured.pose, measured.header.frame_id,
+                              config_.control_frame, pose))
+        {
+            return false;
+        }
+        st.sink.resetToPose(pose);
+        return true;
+    }
+
+    /**
      * @brief 双臂合成一条 Path 下发
      *
      * 左右臂任一目标缺失时直接失败；include_body 为真时把胸部目标一并写进去。

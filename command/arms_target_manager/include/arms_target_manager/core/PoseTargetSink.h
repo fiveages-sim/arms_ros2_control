@@ -67,6 +67,16 @@ namespace arms_ros2_control::command
         /** 只记录目标，不发送（预览模式）。 */
         void recordCommand(const geometry_msgs::msg::Pose& control_pose);
 
+        /**
+         * @brief 用给定控制系位姿重置命令缓存、回显与交接状态，并刷新显示
+         *
+         * 模式边界（例如进入 OCS2）调用：菜单「发送目标」与切换到连续发布都必须
+         * 从机器人当前位姿出发，不能复活上一轮遗留的拖动预览。
+         * 「最后发布值」在这里被清空而不是写成实测位姿：模式切换后它已经不可知，
+         * 留着会让下一次接管从旧位置开始做交接渐入。
+         */
+        void resetToPose(const geometry_msgs::msg::Pose& control_pose);
+
         /** 从当前位置开始一段平滑过渡（交还控制权时使用）。 */
         void startHandover(std::chrono::milliseconds duration);
 

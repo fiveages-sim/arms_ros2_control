@@ -160,6 +160,25 @@ namespace arms_ros2_control::command
     }
 
     /**
+     * @brief 把命令缓存、回显与交接状态都对齐到给定控制系位姿
+     *
+     * 与 recordCommand 的区别：这里同时丢弃控制器回显、未完成的交接过渡与
+     * “最后发布值”，因此下一次「发送目标」/「切换连续发布」/重新接管都不会
+     * 再引用旧目标。最后发布值故意留空（未知），这样下一次接管不会从上一轮
+     * 遗留的位姿开始做交接渐入——那会让 marker 与目标都先飞到旧位置。
+     * 只用于模式边界，不要拿来当“预览”使用。
+     */
+    void PoseTargetSink::resetToPose(const geometry_msgs::msg::Pose& control_pose)
+    {
+        last_command_ = control_pose;
+        last_published_.reset();
+        last_reported_.reset();
+        has_handover_ = false;
+        echo_hold_until_ = std::chrono::steady_clock::time_point{};
+        notifyView(control_pose);
+    }
+
+    /**
      * @brief 启动一次交接过渡
      *
      * 以“上一次实际发出的位置”为起点，在 duration 内渐变到新目标，

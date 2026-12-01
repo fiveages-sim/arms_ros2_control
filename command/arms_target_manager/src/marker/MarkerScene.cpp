@@ -557,8 +557,14 @@ namespace arms_ros2_control::command
             e.has_measured = true;
         }
 
-        // 可拖动时不要用实测位姿覆盖用户拖出来的位置。
-        if (!markerSpec(id).always_live && interactive(id, currentSnapshot()))
+        // 已经显示出来、并且正在被命令（或可被用户拖动）时，实测位姿不能覆盖它。
+        //
+        // 胸部与底盘是 always_live（任何状态都可拖），只按 always_live 判断会让实测
+        // 位姿每帧把命令值抹掉：腰部摇杆的增量累积在 marker 位姿上，被覆盖后每帧只剩
+        // 一帧的增量，`/body_target` 永远停在实测位姿附近（现象＝摇杆控不动腰）。
+        // 隐藏时仍然跟随实测位姿，这样重新显示时 marker 已经在机器人当前位置。
+        const Snapshot snapshot = currentSnapshot();
+        if (interactive(id, snapshot) && shouldShow(id, snapshot))
         {
             return;
         }

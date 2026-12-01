@@ -18,6 +18,7 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -84,6 +85,21 @@ namespace arms_ros2_control::command
          * @return true 表示已应用；false 表示底盘当前不接受位姿目标
          */
         bool setBaseMarkerPose(const geometry_msgs::msg::Pose& pose);
+
+        /**
+         * @brief 把所有可测通道的期望位姿对齐到机器人当前实测位姿
+         *
+         * 模式边界（进入 OCS2）调用一次。左右臂 / 胸 / 头的命令缓存、回显抑制与
+         * 未完成的交接过渡都会回到实测位姿，因此「发送目标」与「切换到连续发布」
+         * 都不会再复活上一轮遗留的拖动预览——RViz 手工操作与 VR 看到的是同一个
+         * 期望位姿。
+         *
+         * 放在门面而不是 `vr/` 或显示层：RViz 拖动与 VR 是两条输入路径，但共享
+         * 同一个目标汇聚器，复位只有写在共享层才能两边一致。
+         *
+         * @return 对齐成功的通道数（0 表示还没有任何实测位姿）
+         */
+        int resetTargetsToMeasured();
 
         void togglePublishMode();
 
@@ -200,6 +216,16 @@ namespace arms_ros2_control::command
             const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
             wbc_state_callback_;
         std::unique_ptr<MeasuredPoseBridge> measured_poses_;
+
+        /**
+         * 最近一帧实测位姿（按 MeasuredSource 索引）。
+         *
+         * 只用于模式边界把目标对齐到“机器人现在在哪”：订阅与分发仍然只有
+         * MeasuredPoseBridge 一处，这里不建新订阅。
+         */
+        std::array<std::optional<geometry_msgs::msg::PoseStamped>,
+                   kMeasuredSourceCount>
+            measured_{};
 
         // 目标汇聚：所有输入源都提交到 router_，由它决定谁在写、写什么、何时显示。
         std::unique_ptr<TargetRouter> router_;

@@ -100,6 +100,9 @@ namespace arms_ros2_control::command
         {12, 0, 0, Action::FsmBack},
         {13, 0, 0, Action::HandModeToggleLeft},
         {14, 0, 0, Action::HandModeToggleRight},
+        // 15 = 左 Y + 右 B（头显侧的「尺度对齐」事件，本节点从未实现）：
+        // 与 16 一样作为 Y/B 语义切换的入口，用户不必先按住两个握把才能切换。
+        {15, 0, 0, Action::YbSemanticsToggle},
         {16, 0, 0, Action::YbSemanticsToggle},
         {20, 0, 0, Action::ChassisToggle},
         {21, 0, 0, Action::BodyVertical},

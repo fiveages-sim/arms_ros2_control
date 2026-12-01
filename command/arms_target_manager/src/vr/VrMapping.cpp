@@ -1147,6 +1147,42 @@ namespace arms_ros2_control::command::vr
         head_ramp_.reset();
     }
 
+    void WholeBodyMapper::armRampFromMeasured(Side side)
+    {
+        arms_controller_common::PoseRamp& ramp =
+            side == Side::Left ? left_ramp_ : right_ramp_;
+        if (!deps_.options.pose_ramp_enable)
+        {
+            ramp.reset();
+            return;
+        }
+
+        Pose measured;
+        if (!deps_.robot_current_pose || !deps_.robot_current_pose(side, measured) ||
+            !measured.finite())
+        {
+            // 没有实测位姿时不要凭空选一个起点：退化为直通，由 sink 决定如何过渡。
+            ramp.reset();
+            return;
+        }
+
+        const std::string target_frame = controlFrame();
+        const std::string frame = deps_.ee_frame ? *deps_.ee_frame : std::string{};
+        if (frame.empty() || frame == target_frame)
+        {
+            ramp.armFrom(measured.position, measured.orientation);
+            return;
+        }
+
+        Pose transformed;
+        if (deps_.rebaser->transform("arm", measured, frame, target_frame, transformed))
+        {
+            ramp.armFrom(transformed.position, transformed.orientation);
+            return;
+        }
+        ramp.reset();
+    }
+
     bool WholeBodyMapper::bodyReady() const
     {
         return deps_.target_manager && deps_.session->fullBody() &&
@@ -1382,6 +1418,14 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
+        // 与胸/头/双臂一致：没有开启「全部跟踪」时不下发任何骨架目标。
+        // 全身模式进入时底盘会被切到 BASE_TRACKING，如果这里不看跟踪锁存，
+        // 底盘会仅仅因为 footprint 在发布就一直追着人走。
+        if (!deps_.session->absoluteTracking())
+        {
+            base_tracking_latched_ = false;
+            return;
+        }
         // 只有追踪（BASE_TRACKING）才写 base_target；锁定/随动没有显式位姿目标。
         if (!deps_.target_manager->isBaseTracking())
         {
@@ -1471,13 +1515,33 @@ namespace arms_ros2_control::command::vr
         }
 
         // WBC 单臂禁用/恢复：全身模式不依赖手柄位姿，直接用实测末端重建。
-        if (deps_.session->armSuppressed(side))
+        const bool suppressed = deps_.session->armSuppressed(side);
+        const bool was_suppressed = suppressed_[index(side)];
+        suppressed_[index(side)] = suppressed;
+        if (suppressed && !was_suppressed && deps_.submitter)
+        {
+            // 刚进入禁用：交还通道控制权并清掉交接缓存，
+            // 免得禁用期间 marker 还被上一轮的目标顶住。
+            deps_.submitter->release(side);
+        }
+        if (suppressed)
         {
             if (!deps_.session->prepareWholeBodyArm(side))
             {
-                return;
+                return; // 仍在禁用：本帧不下发
             }
-            (side == Side::Left ? left_ramp_ : right_ramp_).reset();
+            // prepare 成功 = 本帧刚恢复。骨架绝对映射没有相对增量，
+            // 不重布渐入就会从「禁用时的旧目标」一步跳到当前骨架手位姿；
+            // 这里以实测末端为起点，按限速移动到当前手柄/骨架位姿。
+            suppressed_[index(side)] = false;
+            armRampFromMeasured(side);
+            RCLCPP_INFO(node()->get_logger(),
+                        "🕹️🦴 %s臂已恢复：以实测末端为起点做接管渐入", sideName(side));
+        }
+        else if (was_suppressed)
+        {
+            // 抑制被别的路径解除（没有走 prepare）：同样要以实测为起点渐入。
+            armRampFromMeasured(side);
         }
 
         const Eigen::Vector3d hand_position = deps_.hub->joint(joint).position;
@@ -1606,6 +1670,7 @@ namespace arms_ros2_control::command::vr
         arm_ref_len_right_ = 0.0;
         has_last_body_ = false;
         last_head_target_.reset();
+        suppressed_ = {false, false};
         deps_.ledger->resetSmoothing();
         resetRamps();
 
@@ -1836,6 +1901,18 @@ namespace arms_ros2_control::command::vr
         if (!deps_.session->enabled() || !deps_.target_manager ||
             !deps_.session->bodyTrackingActive())
         {
+            // 已经要求了「跟随」却仍被挡下时，说明是 HEAD_FORWARD 把腰部抢走了：
+            // 那种模式下腰部由旧式头部耦合约束决定，显式位姿目标会被控制器忽略。
+            if (deps_.session->enabled() && deps_.session->ocs2() &&
+                deps_.session->wbc().bodyTracking() &&
+                deps_.session->wbc().head ==
+                    arms_ros2_control_msgs::msg::WbcCurrentState::HEAD_FORWARD)
+            {
+                RCLCPP_WARN_THROTTLE(
+                    deps_.node->get_logger(), *deps_.node->get_clock(), 5000,
+                    "🕹️ 头部处于 HEAD_FORWARD：腰部摇杆已停用"
+                    "（腰部姿态由头部耦合约束决定，改回 HEAD_TRACKING/DISABLED 才能摇杆控腰）");
+            }
             return;
         }
 

@@ -321,10 +321,18 @@ namespace arms_ros2_control::command
             measured_poses_->subscribe(MeasuredSource::ArmRight, "right_current_pose");
         }
         measured_poses_->subscribe(MeasuredSource::Body, "body_current_pose");
+        // 头部实测位姿只用于模式边界的期望位姿对齐（进入 OCS2 时把“期望”拉回实测）。
+        // VR 侧另有一条订阅喂 InputHub，两条互不影响：这里不参与任何映射计算。
+        measured_poses_->subscribe(MeasuredSource::Head, "head_current_pose");
         measured_poses_->addCallback(
             MeasuredSource::ArmLeft,
             [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
             {
+                if (msg)
+                {
+                    // 缓存一帧供模式边界对齐用（显示仍由 scene_ 负责，互不影响）。
+                    measured_[measuredIndex(MeasuredSource::ArmLeft)] = *msg;
+                }
                 if (scene_)
                 {
                     scene_->updateArmFromMeasured(true, msg);
@@ -336,6 +344,10 @@ namespace arms_ros2_control::command
                 MeasuredSource::ArmRight,
                 [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
                 {
+                    if (msg)
+                    {
+                        measured_[measuredIndex(MeasuredSource::ArmRight)] = *msg;
+                    }
                     if (scene_)
                     {
                         scene_->updateArmFromMeasured(false, msg);
@@ -346,9 +358,23 @@ namespace arms_ros2_control::command
             MeasuredSource::Body,
             [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
             {
+                if (msg)
+                {
+                    measured_[measuredIndex(MeasuredSource::Body)] = *msg;
+                }
                 if (scene_)
                 {
                     scene_->updateBodyFromMeasured(msg);
+                }
+            });
+        measured_poses_->addCallback(
+            MeasuredSource::Head,
+            [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
+            {
+                if (msg)
+                {
+                    // 只缓存，不改显示：头部 marker 的位姿由 sink 的回显/预览决定。
+                    measured_[measuredIndex(MeasuredSource::Head)] = *msg;
                 }
             });
 
@@ -839,10 +865,24 @@ namespace arms_ros2_control::command
      */
     void ArmsTargetManager::applyFsmState(FsmState state)
     {
+        const int32_t next = static_cast<int32_t>(state);
+        int32_t previous = next;
         {
             std::lock_guard<std::mutex> lock(state_update_mutex_);
+            previous = current_controller_state_;
             current_fsm_state_ = fsmStateName(state);
-            current_controller_state_ = static_cast<int32_t>(state);
+            current_controller_state_ = next;
+        }
+
+        // 进入 OCS2 是「期望位姿重新成为真值」的时刻：上一轮遗留的拖动预览、
+        // 最后一次发布值都作废，统一对齐到机器人当前实测位姿。
+        // 这样单次发送与切换到连续发布都不会再把 marker 甩回旧位置，RViz 手工
+        // 操作与 VR 看到的是同一个期望位姿。
+        if (state == FsmState::Ocs2 && previous != next)
+        {
+            const int synced = resetTargetsToMeasured();
+            RCLCPP_INFO(node_->get_logger(),
+                        "🎯 进入 OCS2：%d 条通道的期望位姿已对齐到实测位姿", synced);
         }
 
         // MOVEJ 下强制回到单次发布：连续发布会让关节目标被末端目标覆盖。
@@ -856,6 +896,43 @@ namespace arms_ros2_control::command
         {
             scene_->rebuild();
         }
+    }
+
+    int ArmsTargetManager::resetTargetsToMeasured()
+    {
+        if (!router_)
+        {
+            return 0;
+        }
+
+        int synced = 0;
+        const auto apply = [this, &synced](Channel channel, MeasuredSource source)
+        {
+            const auto& measured = measured_[measuredIndex(source)];
+            if (!measured)
+            {
+                return;
+            }
+            if (router_->resetChannelToMeasured(channel, *measured))
+            {
+                ++synced;
+            }
+        };
+        apply(Channel::ArmLeft, MeasuredSource::ArmLeft);
+        if (dual_arm_mode_)
+        {
+            apply(Channel::ArmRight, MeasuredSource::ArmRight);
+        }
+        apply(Channel::Body, MeasuredSource::Body);
+        apply(Channel::Head, MeasuredSource::Head);
+
+        if (synced == 0 && scene_)
+        {
+            // 没有可用实测位姿（例如话题还没起来）：退回显示层的实测缓存，
+            // 至少保证 marker 不会停在上一轮的拖定位姿上。
+            scene_->refreshArmsFromMeasured();
+        }
+        return synced;
     }
 
     void ArmsTargetManager::setCurrentPoseCallback(
@@ -905,6 +982,15 @@ namespace arms_ros2_control::command
     {
         if (!scene_ || !scene_->exists(MarkerId::Body) || !shouldShowBodyMarker())
         {
+            // 摇杆命令被静默丢弃最难排查，这里把缺失的那个前提打出来。
+            RCLCPP_WARN_THROTTLE(
+                node_->get_logger(), *node_->get_clock(), 5000,
+                "🕹️ 腰部摇杆被忽略：FSM=%s、身体状态=%d（需要 %d=跟随）、头部状态=%d"
+                "（%d=HEAD_FORWARD 时腰部由旧式头部耦合约束接管）",
+                current_fsm_state_.c_str(), body_state_,
+                arms_ros2_control_msgs::msg::WbcCurrentState::BODY_TRACKING,
+                head_state_,
+                arms_ros2_control_msgs::msg::WbcCurrentState::HEAD_FORWARD);
             return false;
         }
 

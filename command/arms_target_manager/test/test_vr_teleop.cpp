@@ -334,6 +334,7 @@ namespace
         [[nodiscard]] double gripperPercent() const { return gripper_percent_; }
 
         [[nodiscard]] VrTeleopHandler* controller() { return vr_.get(); }
+        [[nodiscard]] ArmsTargetManager* manager() { return manager_.get(); }
 
         /** 进入「已使能 + OCS2 + 更新态」这一常用起点（实测位姿先就位）。 */
         void enterNormalUpdate(double measured_x = 0.40, double measured_z = 0.50)
@@ -813,6 +814,47 @@ TEST(VrTeleop, FsmLeavingOcs2DropsUpdateMode)
 }
 
 /**
+ * 进入 OCS2 是「期望位姿重新成为真值」的时刻。
+ *
+ * 单次发送模式下 RViz 拖动只改预览、不发话题；如果退出再进入 OCS2 后这个预览
+ * 还留着，「发送目标」/「切换连续发布」就会把 marker 甩回拖动后的位置。
+ * 对齐之后两边都必须是机器人当前实测位姿。
+ */
+TEST(VrTeleop, EnteringOcs2AlignsExpectationToMeasured)
+{
+    using arms_ros2_control::command::Channel;
+    using arms_ros2_control::command::Intent;
+    using arms_ros2_control::command::Priority;
+    using arms_ros2_control::command::SourceId;
+
+    TeleopHarness harness;
+    harness.enterNormalUpdate(/*measured_x=*/0.40, /*measured_z=*/0.50);
+
+    // 模拟「单次发送模式下手动拖动 marker」：只记预览，不发话题。
+    Intent preview;
+    preview.channel = Channel::ArmLeft;
+    preview.source = SourceId::Rviz;
+    preview.priority = Priority::High;
+    preview.frame = "world";
+    preview.position = Eigen::Vector3d(0.90, 0.20, 0.80);
+    preview.publish = false;
+    ASSERT_TRUE(harness.manager()->router()->submit(preview).accepted);
+
+    // 退出再进入 OCS2：拖动预览必须作废。
+    harness.publishFsm(kFsmHold);
+    harness.publishFsm(kFsmOcs2);
+
+    const int before = harness.leftTargets();
+    ASSERT_TRUE(harness.manager()->router()->publishNow(Channel::ArmLeft, /*stamped=*/false));
+    ASSERT_TRUE(harness.waitFor([&] { return harness.leftTargets() > before; }));
+
+    const auto sent = harness.leftTarget();
+    EXPECT_NEAR(sent.position.x, 0.40, 1e-6);
+    EXPECT_NEAR(sent.position.y, 0.00, 1e-6);
+    EXPECT_NEAR(sent.position.z, 0.50, 1e-6);
+}
+
+/**
  * @brief 11 / 12 必须真的发到 fsm_command 上
  *
  * 回归用例：动作路由在构造时 FsmClient 还不存在，`attachFsmClient` 曾经漏了回填
@@ -919,6 +961,37 @@ TEST(VrTeleop, ResumedArmContinuesFromLastCommand)
 }
 
 // =============================================================================
+// 普通模式：腰部摇杆
+// =============================================================================
+
+/**
+ * 身体模式 = 跟随时，左摇杆必须驱动腰部。
+ *
+ * 关键点：`body_current_pose` 是持续发布的实测位姿。如果显示层每帧都用实测位姿
+ * 覆盖 marker 位姿，摇杆累积的增量会在下一帧被抹掉，`/body_target` 永远停在实测
+ * 位姿附近——表现就是「腰部摇杆失灵」。
+ */
+TEST(VrTeleop, BodyStickDrivesWaistWhileTracking)
+{
+    TeleopHarness harness;
+    harness.enterNormalUpdate();
+    harness.publishWbc([](WbcState& msg) { msg.body_state = WbcState::BODY_TRACKING; });
+    harness.sendMeasuredBody(0.0, 0.0, 1.20);
+    harness.spin(80);
+
+    const int before = harness.bodyTargets();
+    for (int i = 0; i < 6; ++i)
+    {
+        harness.sendSticks(/*lx=*/0.0, /*ly=*/0.6, 0.0, 0.0);
+        // 控制器仍在按 30 Hz 以上发实测位姿。
+        harness.sendMeasuredBody(0.0, 0.0, 1.20);
+    }
+    ASSERT_TRUE(harness.waitFor([&] { return harness.bodyTargets() > before; }));
+    EXPECT_GT(std::abs(harness.bodyTarget().position.x), 1e-3)
+        << "腰部目标没有随左摇杆移动";
+}
+
+// =============================================================================
 // 全身模式
 // =============================================================================
 
@@ -995,6 +1068,40 @@ TEST(VrTeleop, WholeBodyBaseToggleTracksAndDrivesBaseTarget)
     ASSERT_TRUE(harness.waitFor([&] { return harness.baseTargets() > before; }));
     EXPECT_NEAR(harness.baseTarget().position.x, 0.20, 1e-3);
     EXPECT_NEAR(harness.baseTarget().position.z, 0.0, 1e-9);
+}
+
+/**
+ * 底盘目标与胸/头/双臂同源：没有开「全部跟踪」时一律不下发。
+ *
+ * 全身模式进入时会把底盘切到 BASE_TRACKING，如果底盘目标只看底盘状态，
+ * 那么一个还没按「全部跟踪」的用户会看到底盘自己追着人体走。
+ */
+TEST(VrTeleop, WholeBodyBaseIgnoresFootprintWithoutTracking)
+{
+    TeleopHarness harness({"ocs2_wbc_controller"});
+    harness.sendMeasured(Side::Left, 0.40, 0.0, 0.50);
+    harness.sendMeasured(Side::Right, 0.40, 0.0, 0.50);
+    harness.sendHand(Side::Left, 0.0, 0.0, 0.0);
+    harness.publishFsm(kFsmOcs2);
+    harness.sendSkeleton();
+    harness.sendButton(kEvWholeBody);
+    ASSERT_TRUE(harness.controller()->wholeBodyActive());
+
+    harness.sendButton(kEvBase); // 底盘进追踪，但还没开「全部跟踪」
+    ASSERT_TRUE(harness.waitFor([&] { return harness.hasCommand("BASE_TRACK"); }));
+    EXPECT_FALSE(harness.controller()->absoluteTrackingActive());
+
+    const int before = harness.baseTargets();
+    harness.sendFootprint(/*x=*/0.30, /*yaw=*/0.0);
+    harness.sendSkeleton(0.30, /*footprint_x=*/0.30);
+    harness.spin(150);
+    EXPECT_EQ(harness.baseTargets(), before);
+
+    // 打开「全部跟踪」后才允许底盘跟随 footprint。
+    harness.sendButton(kEvUpdate);
+    ASSERT_TRUE(harness.controller()->absoluteTrackingActive());
+    harness.sendSkeleton(0.30, /*footprint_x=*/0.30);
+    ASSERT_TRUE(harness.waitFor([&] { return harness.baseTargets() > before; }));
 }
 
 TEST(VrTeleop, WholeBodyExitReleasesBaseTracking)

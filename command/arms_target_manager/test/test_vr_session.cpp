@@ -663,6 +663,53 @@ TEST(VrSession, YbConversionIsRejectedWhileWbcRequestPending)
     EXPECT_FALSE(harness.session_->ybPauseSemantics());
 }
 
+/**
+ * 语义锁存与 OCS2 无关：用户经常在进入 OCS2 之前就先配好。
+ *
+ * 之前的实现要求 OCS2，普通模式下按 16 会被静默拒绝，于是 Y/B 永远停在
+ * 默认的「WBC 单臂禁用」语义上——这就是「语义切换不起作用」的现象。
+ */
+TEST(VrSession, YbSemanticsTogglesOutsideOcs2)
+{
+    SessionHarness harness;
+    harness.topology_ = Topology::FullBody;
+    harness.session_->setEnabled(true);
+    harness.publishFsm(kHold);
+    harness.clearCommands();
+
+    ASSERT_FALSE(harness.session_->ybPauseSemantics());
+    harness.session_->toggleYbSemantics();
+    EXPECT_TRUE(harness.session_->ybPauseSemantics());
+
+    // 非 OCS2 时控制器不消费 mode_command：锁存切换不能顺手发命令。
+    harness.spin(30);
+    EXPECT_TRUE(harness.lastCommand().empty());
+
+    harness.session_->toggleYbSemantics();
+    EXPECT_FALSE(harness.session_->ybPauseSemantics());
+}
+
+/** 「VR 暂停」语义下，普通模式的 Y/B 不再碰控制器单臂使能。 */
+TEST(VrSession, YbPauseSemanticsMakesNormalModeTogglePauseVr)
+{
+    SessionHarness harness;
+    harness.topology_ = Topology::FullBody;
+    enterUpdateMode(harness);
+    harness.setMeasured(Side::Left, 0.40, 0.10, 0.60);
+
+    harness.session_->toggleYbSemantics();
+    ASSERT_TRUE(harness.session_->ybPauseSemantics());
+    harness.clearCommands();
+
+    harness.session_->toggleArm(Side::Left, "test");
+    EXPECT_TRUE(harness.session_->armPaused(Side::Left));
+    harness.spin(30);
+    EXPECT_TRUE(harness.lastCommand().empty());
+
+    harness.session_->toggleArm(Side::Left, "test");
+    EXPECT_FALSE(harness.session_->armPaused(Side::Left));
+}
+
 // =============================================================================
 // 全身会话
 // =============================================================================
