@@ -76,21 +76,16 @@ def launch_setup(context, *args, **kwargs):
     ft_controllers, ft_spawners = ocs2_common.setup_ft_broadcasters(ctx)
 
     body_spawners = []
-    joint_controller_names = ["ocs2_wbc_controller"]
     is_arm_controller_type = wbc_controller_type == "ocs2_arm_controller/Ocs2ArmController"
     if is_arm_controller_type:
         head_controllers, body_spawners = ocs2_common.setup_body_controllers(ctx, ["head"])
         if head_controllers:
-            joint_controller_names.extend(c["name"] for c in head_controllers)
             print(
                 f"[INFO] ARM type detected in full_body: spawning head controllers "
                 f"{[c['name'] for c in head_controllers]}"
             )
         else:
             print("[WARN] ARM type detected in full_body but no head controller found to spawn")
-
-    if hand_names:
-        joint_controller_names.extend(hand_names)
 
     info_file_name = extract_info_file_name_from_config(ctx.config, launch_mode="full_body")
     task_robot_name = planning_robot_name
@@ -156,13 +151,7 @@ def launch_setup(context, *args, **kwargs):
         except Exception as exc:
             print(f"[WARN] Failed to patch RViz Fixed Frame for ARM type: {exc}")
 
-    rviz_node = ocs2_common.build_rviz_node(
-        ctx,
-        rviz_config_path,
-        hand_names,
-        joint_controller_names,
-        extra_rviz_parameters=[{"wbc_available": wbc_available}],
-    )
+    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path)
 
     return ocs2_common.assemble_nodes(
         ctx,

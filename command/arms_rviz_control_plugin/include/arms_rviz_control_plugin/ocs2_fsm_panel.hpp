@@ -13,6 +13,7 @@
 #include <QComboBox>
 #include <QFrame>
 #include <QMetaObject>
+#include <QTimer>
 
 #include <rviz_common/panel.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -71,6 +72,9 @@ private:
 
   // WBC related methods
   bool wbc_available_ = false;
+  void pollWbcController();
+  void enableWbcControls();
+  std::unique_ptr<QTimer> wbc_poll_timer_;
   void publishModeCommand(const std::string& cmd);
   void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg);
   void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);

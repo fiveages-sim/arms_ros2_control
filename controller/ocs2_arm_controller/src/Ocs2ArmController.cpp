@@ -8,6 +8,7 @@
 #include "ocs2_arm_controller/FSM/StateOCS2.h"
 #include "ocs2_arm_controller/FSM/StateHold.h"
 #include "ocs2_arm_controller/FSM/StateMoveJ.h"
+#include <arms_controller_common/FSM/JointCategoryParameters.h>
 #include <arms_controller_common/utils/GravityCompensation.h>
 #include "arms_controller_common/utils/Kinematics.h"
 #include <ocs2_controller_common/mpc/MpcExecutionParams.hpp>
@@ -146,6 +147,11 @@ namespace ocs2::mobile_manipulator
             // Hardware parameters
             command_prefix_ = auto_declare<std::string>("command_prefix", command_prefix_);
             joint_names_ = auto_declare<std::vector<std::string>>("joints", joint_names_);
+            auto_declare<std::vector<std::string>>("head_joints", {});
+            auto_declare<std::vector<std::string>>("body_joints", {});
+            auto_declare<std::vector<std::string>>("left_joints", {});
+            auto_declare<std::vector<std::string>>("right_joints", {});
+            arms_controller_common::resolveJointCategoryParameters(*get_node(), joint_names_);
             command_interface_types_ =
                 auto_declare<std::vector<std::string>>("command_interfaces", command_interface_types_);
             state_interface_types_ =

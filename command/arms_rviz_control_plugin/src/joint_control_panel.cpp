@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cctype>
 #include <QSignalBlocker>
+#include <arms_controller_common/FSM/JointCategoryParameters.h>
 #include <arms_controller_common/utils/Interpolation.h>
 #include <arms_controller_common/utils/FSMStateTransitionValidator.h>
 
@@ -296,6 +297,101 @@ namespace arms_rviz_control_plugin
 
     JointControlPanel::~JointControlPanel() = default;
 
+    std::vector<std::string> JointControlPanel::discoverJointControllers() const
+    {
+        std::vector<std::string> names;
+        if (!node_)
+        {
+            return names;
+        }
+        const std::string suffix = "_controller";
+        for (const auto& full_name : node_->get_node_names())
+        {
+            const auto slash = full_name.find_last_of('/');
+            const std::string name =
+                slash == std::string::npos ? full_name : full_name.substr(slash + 1);
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (lower == "hand_controller" ||
+                lower.find("gripper") != std::string::npos ||
+                lower.size() <= suffix.size() ||
+                lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) != 0)
+            {
+                continue;
+            }
+            names.push_back(name);
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        return names;
+    }
+
+    void JointControlPanel::refreshDiscoveredControllers()
+    {
+        available_controllers_ = discoverJointControllers();
+        available_categories_.clear();
+        category_to_controller_.clear();
+
+        std::string wbc_controller;
+
+        for (const auto& controller : available_controllers_)
+        {
+            std::string controller_lower = controller;
+            std::transform(controller_lower.begin(), controller_lower.end(),
+                           controller_lower.begin(), ::tolower);
+
+            if (controller_lower.find("head") != std::string::npos)
+            {
+                available_categories_.insert("head");
+                category_to_controller_["head"] = controller;
+            }
+            else if (controller_lower == "left_hand_controller")
+            {
+                available_categories_.insert("left_hand");
+                category_to_controller_["left_hand"] = controller;
+            }
+            else if (controller_lower == "right_hand_controller")
+            {
+                available_categories_.insert("right_hand");
+                category_to_controller_["right_hand"] = controller;
+            }
+            else if (controller_lower.find("body") != std::string::npos &&
+                controller_lower.find("ocs2_wbc_controller") == std::string::npos &&
+                controller_lower.find("ocs2_arm_controller") == std::string::npos)
+            {
+                available_categories_.insert("body");
+                category_to_controller_["body"] = controller;
+            }
+            else if (controller_lower.find("ocs2_wbc_controller") != std::string::npos)
+            {
+                wbc_controller = controller;
+                if (available_categories_.find("body") == available_categories_.end())
+                {
+                    available_categories_.insert("body");
+                }
+                if (available_categories_.find("head") == available_categories_.end())
+                {
+                    available_categories_.insert("head");
+                }
+            }
+        }
+
+        if (!wbc_controller.empty())
+        {
+            if (category_to_controller_.find("body") == category_to_controller_.end())
+            {
+                category_to_controller_["body"] = wbc_controller;
+            }
+            if (category_to_controller_.find("head") == category_to_controller_.end())
+            {
+                category_to_controller_["head"] = wbc_controller;
+            }
+        }
+
+        updateCategoryOptions();
+    }
+
     void JointControlPanel::onInitialize()
     {
         // Use RViz display context to get the node instead of creating a new one
@@ -327,84 +423,7 @@ namespace arms_rviz_control_plugin
                 }
             });
 
-        // Declare parameter with empty default
-        // node_->declare_parameter("joint_controllers", std::vector<std::string>());
-        if (!node_->has_parameter("joint_controllers")) {
-            node_->declare_parameter<std::vector<std::string>>(
-                "joint_controllers", std::vector<std::string>{});
-        }
-        // Get joint controllers from parameters
-        available_controllers_ = node_->get_parameter("joint_controllers").as_string_array();
-
-        // Determine available categories and map to controllers
-        available_categories_.clear();
-        category_to_controller_.clear();
-
-        std::string wbc_controller; // ocs2_wbc_controller (body/head first; left/right after names)
-
-        for (const auto& controller : available_controllers_)
-        {
-            std::string controller_lower = controller;
-            std::transform(controller_lower.begin(), controller_lower.end(),
-                           controller_lower.begin(), ::tolower);
-
-            if (controller_lower.find("head") != std::string::npos)
-            {
-                available_categories_.insert("head");
-                category_to_controller_["head"] = controller;
-            }
-            else if (controller_lower == "left_hand_controller")
-            {
-                available_categories_.insert("left_hand");
-                category_to_controller_["left_hand"] = controller;
-            }
-            else if (controller_lower == "right_hand_controller")
-            {
-                available_categories_.insert("right_hand");
-                category_to_controller_["right_hand"] = controller;
-            }
-            else if (controller_lower.find("body") != std::string::npos &&
-                controller_lower.find("ocs2_wbc_controller") == std::string::npos &&
-                controller_lower.find("ocs2_arm_controller") == std::string::npos)
-            {
-                // Only map body to dedicated body controller if it's not a WBC/arm controller
-                available_categories_.insert("body");
-                category_to_controller_["body"] = controller;
-            }
-            else if (controller_lower.find("ocs2_wbc_controller") != std::string::npos)
-            {
-                // ocs2_wbc_controller may cover body/head/left/right.
-                // left/right need joint names; add in initializeJoints();
-                // register body/head here if no dedicated controller yet.
-                wbc_controller = controller;
-                if (available_categories_.find("body") == available_categories_.end())
-                {
-                    available_categories_.insert("body");
-                }
-                if (available_categories_.find("head") == available_categories_.end())
-                {
-                    available_categories_.insert("head");
-                }
-            }
-            // ocs2_arm_controller: defer left/right to initializeJoints()
-        }
-
-        // Map body/head to WBC controller when no dedicated controller already claimed them.
-        // left/right are mapped later in initializeJoints() from joint-name sides.
-        if (!wbc_controller.empty())
-        {
-            if (category_to_controller_.find("body") == category_to_controller_.end())
-            {
-                category_to_controller_["body"] = wbc_controller;
-            }
-            if (category_to_controller_.find("head") == category_to_controller_.end())
-            {
-                category_to_controller_["head"] = wbc_controller;
-            }
-        }
-
-        // Update category combo box options
-        updateCategoryOptions();
+        refreshDiscoveredControllers();
 
         // Create subscribers
         // Subscribe to FSM command (dedicated topic for state transitions)
@@ -550,8 +569,8 @@ namespace arms_rviz_control_plugin
             {"right_joints", "right"},
         };
 
-        const auto assign_joint = [this, &result](const std::string& joint, const std::string& category,
-                                                   bool exhaustive) {
+        std::set<std::string> queued;
+        const auto assign_joint = [this, &result](const std::string& joint, const std::string& category) {
             const auto existing = result.joints.find(joint);
             if (existing != result.joints.end() && existing->second != category)
             {
@@ -560,12 +579,16 @@ namespace arms_rviz_control_plugin
                             joint.c_str(), existing->second.c_str(), category.c_str(), category.c_str());
             }
             result.joints[joint] = category;
-            if (exhaustive)
+        };
+        const auto queue_joint = [&result, &queued](const std::string& joint) {
+            if (joint.empty() || result.joints.count(joint) == 0 || !queued.insert(joint).second)
             {
-                result.exhaustive_categories.insert(category);
+                return;
             }
+            result.ordered_joints.push_back(joint);
         };
 
+        bool pending = false;
         try
         {
             auto temp_node = std::make_shared<rclcpp::Node>("joint_category_param_checker");
@@ -575,36 +598,36 @@ namespace arms_rviz_control_plugin
                     temp_node, "/" + controller);
                 if (!param_client->wait_for_service(std::chrono::milliseconds(100)))
                 {
+                    pending = true;
+                    continue;
+                }
+                if (!param_client->has_parameter("joints"))
+                {
                     continue;
                 }
 
-                std::string controller_lower = controller;
-                std::transform(controller_lower.begin(), controller_lower.end(),
-                               controller_lower.begin(), ::tolower);
-                const bool is_wbc =
-                    controller_lower.find("ocs2_wbc_controller") != std::string::npos ||
-                    controller_lower.find("ocs2_arm_controller") != std::string::npos;
-
-                const char* joints_category = nullptr;
-                if (!is_wbc && controller_lower.find("head") != std::string::npos)
+                const auto controller_joints =
+                    param_client->get_parameter<std::vector<std::string>>("joints");
+                if (controller_joints.empty())
                 {
-                    joints_category = "head";
-                }
-                else if (!is_wbc && controller_lower.find("body") != std::string::npos)
-                {
-                    joints_category = "body";
+                    pending = true;
+                    continue;
                 }
 
-                if (joints_category != nullptr && param_client->has_parameter("joints"))
+                const std::string implicit =
+                    arms_controller_common::implicitCategoryForController(controller);
+                if (!implicit.empty())
                 {
-                    for (const auto& joint :
-                         param_client->get_parameter<std::vector<std::string>>("joints"))
+                    for (const auto& joint : controller_joints)
                     {
-                        if (!joint.empty())
+                        if (joint.empty())
                         {
-                            assign_joint(joint, joints_category, false);
+                            continue;
                         }
+                        assign_joint(joint, implicit);
+                        queue_joint(joint);
                     }
+                    continue;
                 }
 
                 for (const auto& [param_name, category] : list_params)
@@ -613,22 +636,35 @@ namespace arms_rviz_control_plugin
                     {
                         continue;
                     }
-                    const auto joints = param_client->get_parameter<std::vector<std::string>>(param_name);
-                    bool listed = false;
-                    for (const auto& joint : joints)
+                    for (const auto& joint :
+                         param_client->get_parameter<std::vector<std::string>>(param_name))
                     {
                         if (!joint.empty())
                         {
-                            assign_joint(joint, category, true);
-                            listed = true;
+                            assign_joint(joint, category);
                         }
                     }
-                    if (listed)
+                }
+
+                for (const auto& joint : controller_joints)
+                {
+                    if (joint.empty())
                     {
-                        result.exhaustive_categories.insert(category);
+                        continue;
                     }
+                    if (result.joints.count(joint) == 0)
+                    {
+                        const std::string category = classifyJoint(joint);
+                        if (category.empty())
+                        {
+                            continue;
+                        }
+                        assign_joint(joint, category);
+                    }
+                    queue_joint(joint);
                 }
             }
+            result.controllers_ready = !pending;
         }
         catch (const std::exception& e)
         {
@@ -636,37 +672,7 @@ namespace arms_rviz_control_plugin
                         "Failed to load joint category overrides: %s", e.what());
         }
 
-        if (!result.joints.empty())
-        {
-            RCLCPP_INFO(node_->get_logger(),
-                        "Loaded %zu joint category override(s) from controller params",
-                        result.joints.size());
-        }
         return result;
-    }
-
-    std::string JointControlPanel::resolveJointCategory(
-        const std::string& joint_name, const JointCategoryOverrides& overrides) const
-    {
-        const auto listed = overrides.joints.find(joint_name);
-        if (listed != overrides.joints.end())
-        {
-            return listed->second;
-        }
-
-        const std::string category = classifyJoint(joint_name);
-        if (overrides.exhaustive_categories.count(category) != 0)
-        {
-            if (node_)
-            {
-                RCLCPP_WARN(node_->get_logger(),
-                            "Joint '%s' matches category '%s' by name but is not in that category list; "
-                            "excluding it from the split topic",
-                            joint_name.c_str(), category.c_str());
-            }
-            return {};
-        }
-        return category;
     }
 
     std::string JointControlPanel::classifyJoint(const std::string& joint_name) const
@@ -1906,126 +1912,6 @@ namespace arms_rviz_control_plugin
         updateWaistControlsVisibility(shouldShowWaistControls());
     }
 
-    std::vector<std::string> JointControlPanel::getControllerJointOrderForCategory(
-        const std::string& category) const
-    {
-        // Panel may init before RViz ROS node.
-        // Without node, keep joint_states order.
-        if (!node_)
-        {
-            return {};
-        }
-
-        // Use mapped controllers only; else keep joint_states order.
-        const auto controller_it = category_to_controller_.find(category);
-        if (controller_it == category_to_controller_.end() || controller_it->second.empty())
-        {
-            return {};
-        }
-        const std::string& controller = controller_it->second;
-
-        try
-        {
-            // SyncParametersClient cannot reuse executor-owned RViz node_.
-            auto temp_node = std::make_shared<rclcpp::Node>("joint_order_param_checker");
-            auto param_client = std::make_shared<rclcpp::SyncParametersClient>(
-                temp_node, "/" + controller);
-
-            if (!param_client->wait_for_service(std::chrono::milliseconds(100)))
-            {
-                RCLCPP_DEBUG(node_->get_logger(),
-                             "Parameter service for %s is not available; joint order unavailable for %s",
-                             controller.c_str(), category.c_str());
-                return {};
-            }
-
-            if (!param_client->has_parameter("joints"))
-            {
-                RCLCPP_DEBUG(node_->get_logger(),
-                             "Controller %s has no joints parameter; joint order unavailable for %s",
-                             controller.c_str(), category.c_str());
-                return {};
-            }
-
-            return param_client->get_parameter<std::vector<std::string>>("joints");
-        }
-        catch (const std::exception& e)
-        {
-            RCLCPP_WARN(node_->get_logger(),
-                        "Failed to read %s/joints for %s ordering: %s",
-                        controller.c_str(), category.c_str(), e.what());
-            return {};
-        }
-    }
-
-    std::vector<std::string> JointControlPanel::reorderJointsByControllerOrder(
-        const std::vector<std::string>& old_order,
-        const std::map<std::string, std::string>& joint_to_category,
-        const std::map<std::string, std::vector<std::string>>& category_order) const
-    {
-        // result is final panel order for rebuilding category_to_joints_.
-        std::vector<std::string> result;
-        result.reserve(old_order.size());
-
-        // emitted avoids duplicating joints from controller + fallback order.
-        std::set<std::string> emitted;
-
-        // handled_categories: each controller-ordered category once.
-        std::set<std::string> handled_categories;
-
-        for (const auto& joint_name : old_order)
-        {
-            // Use init-time category snapshot for Body/Head/Left/Right.
-            const auto cat_it = joint_to_category.find(joint_name);
-            const std::string category =
-                (cat_it != joint_to_category.end()) ? cat_it->second : std::string();
-
-            // Only categories in category_order are reordered by controller.
-            const auto order_it = category_order.find(category);
-            if (order_it == category_order.end() || order_it->second.empty())
-            {
-                // Categories without controller order keep old_order.
-                if (emitted.insert(joint_name).second)
-                {
-                    result.push_back(joint_name);
-                }
-                continue;
-            }
-
-            if (handled_categories.insert(category).second)
-            {
-                // First append joints in controller joints-param order.
-                for (const auto& ordered_joint : order_it->second)
-                {
-                    // Only joints present in joint_states with matching category.
-                    const auto ordered_cat_it = joint_to_category.find(ordered_joint);
-                    if (ordered_cat_it != joint_to_category.end() &&
-                        ordered_cat_it->second == category &&
-                        emitted.insert(ordered_joint).second)
-                    {
-                        result.push_back(ordered_joint);
-                    }
-                }
-
-                // Then append category joints missing from controller joints param.
-                // Keeps UI joints even if yaml list is incomplete.
-                for (const auto& fallback_joint : old_order)
-                {
-                    const auto fallback_cat_it = joint_to_category.find(fallback_joint);
-                    if (fallback_cat_it != joint_to_category.end() &&
-                        fallback_cat_it->second == category &&
-                        emitted.insert(fallback_joint).second)
-                    {
-                        result.push_back(fallback_joint);
-                    }
-                }
-            }
-        }
-
-        // Return new joint_names_ order for caller to rebuild index maps.
-        return result;
-    }
-
     void JointControlPanel::refreshHeadCouplingParameters(bool send_after_refresh)
     {
         if (!node_) return;
@@ -3059,25 +2945,74 @@ namespace arms_rviz_control_plugin
             return;
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        if (last_joint_order_attempt_.time_since_epoch().count() != 0 &&
+            now - last_joint_order_attempt_ < std::chrono::milliseconds(500))
+        {
+            return;
+        }
+        last_joint_order_attempt_ = now;
+
+        const auto discovered = discoverJointControllers();
+        if (discovered.empty())
+        {
+            available_controllers_.clear();
+            if (status_label_)
+            {
+                status_label_->setText("等待控制器出现...");
+            }
+            return;
+        }
+        if (discovered != available_controllers_)
+        {
+            available_controllers_ = discovered;
+            refreshDiscoveredControllers();
+            if (status_label_)
+            {
+                status_label_->setText("等待控制器列表稳定...");
+            }
+            return;
+        }
+
+        const auto category_overrides = loadJointCategoryOverrides();
+        if (!category_overrides.controllers_ready)
+        {
+            if (status_label_)
+            {
+                status_label_->setText("等待控制器 joints 参数...");
+            }
+            return;
+        }
+
+        const std::set<std::string> reported_joints(
+            joint_names_source.begin(), joint_names_source.end());
+        for (const auto& joint_name : category_overrides.ordered_joints)
+        {
+            if (reported_joints.count(joint_name) == 0)
+            {
+                if (status_label_)
+                {
+                    status_label_->setText("等待控制器关节出现在关节状态中...");
+                }
+                return;
+            }
+        }
+
         joint_names_.clear();
         joint_positions_.clear();
         joint_name_to_index_.clear();
         joint_to_category_.clear();
         category_to_joints_.clear();
 
-        const auto category_overrides = loadJointCategoryOverrides();
-
-        // Filter and classify joints (empty category = gripper or excluded from an exhaustive list)
-        for (size_t i = 0; i < joint_names_source.size(); ++i)
+        for (const auto& joint_name : category_overrides.ordered_joints)
         {
-            const std::string& joint_name = joint_names_source[i];
-            const std::string category = resolveJointCategory(joint_name, category_overrides);
-            if (category.empty())
+            const auto listed = category_overrides.joints.find(joint_name);
+            if (listed == category_overrides.joints.end() || listed->second.empty())
             {
                 continue;
             }
-
-            size_t joint_index = joint_names_.size();
+            const std::string& category = listed->second;
+            const size_t joint_index = joint_names_.size();
             joint_names_.push_back(joint_name);
             joint_name_to_index_[joint_name] = joint_index;
             joint_to_category_[joint_name] = category;
@@ -3136,80 +3071,6 @@ namespace arms_rviz_control_plugin
             }
         }
 
-        // Category snapshot (incl. single-arm remap) for rebuild after reorder.
-        const auto joint_categories_snapshot = joint_to_category_;
-
-        // Body and hands use controller joints-param order.
-        std::map<std::string, std::vector<std::string>> controller_joint_order;
-        const bool has_body_joints = category_to_joints_.find("body") != category_to_joints_.end() &&
-            !category_to_joints_["body"].empty();
-        const auto now = std::chrono::steady_clock::now();
-        for (const std::string category : {"body", "left_hand", "right_hand"})
-        {
-            const auto joints_it = category_to_joints_.find(category);
-            if (joints_it == category_to_joints_.end() || joints_it->second.empty())
-            {
-                continue;
-            }
-            const auto controller_it = category_to_controller_.find(category);
-            if (category == "body" &&
-                (controller_it == category_to_controller_.end() || controller_it->second.empty()))
-            {
-                continue;
-            }
-            if (status_label_)
-            {
-                status_label_->setText(QString::fromStdString(
-                    "等待 " + category + " 控制器 joints 参数及匹配的关节状态..."));
-            }
-            if (last_joint_order_attempt_.time_since_epoch().count() != 0 &&
-                now - last_joint_order_attempt_ < std::chrono::milliseconds(500))
-            {
-                return;
-            }
-
-            const auto order = getControllerJointOrderForCategory(category);
-            bool ready = !order.empty();
-            if (category != "body")
-            {
-                // Float64MultiArray has no names: reject missing/dup/unknown joints.
-                std::set<std::string> discovered;
-                for (const auto index : joints_it->second)
-                {
-                    discovered.insert(joint_names_[index]);
-                }
-                const std::set<std::string> configured(order.begin(), order.end());
-                ready = ready && configured.size() == order.size() && configured == discovered;
-            }
-            if (!ready)
-            {
-                last_joint_order_attempt_ = now;
-                return;
-            }
-            controller_joint_order[category] = order;
-        }
-
-        joint_names_ = reorderJointsByControllerOrder(
-            joint_names_, joint_categories_snapshot, controller_joint_order);
-        joint_name_to_index_.clear();
-        joint_to_category_.clear();
-        category_to_joints_.clear();
-        for (size_t i = 0; i < joint_names_.size(); ++i)
-        {
-            const std::string& joint_name = joint_names_[i];
-            joint_name_to_index_[joint_name] = i;
-            const auto cat_it = joint_categories_snapshot.find(joint_name);
-            const std::string category = (cat_it != joint_categories_snapshot.end())
-                                             ? cat_it->second
-                                             : resolveJointCategory(joint_name, category_overrides);
-            if (category.empty())
-            {
-                continue;
-            }
-            joint_to_category_[joint_name] = category;
-            category_to_joints_[category].push_back(i);
-        }
-
         if (joint_names_.empty())
         {
             RCLCPP_WARN(node_->get_logger(), "初始化关节列表失败：未找到有效的关节名称");
@@ -3221,6 +3082,8 @@ namespace arms_rviz_control_plugin
             !category_to_joints_["left"].empty();
         bool has_right_joints = category_to_joints_.find("right") != category_to_joints_.end() &&
             !category_to_joints_["right"].empty();
+        bool has_body_joints = category_to_joints_.find("body") != category_to_joints_.end() &&
+            !category_to_joints_["body"].empty();
         bool is_dual_arm_mode = has_left_joints || has_right_joints;
 
         // Only advertise/subscribe right_current_target when the robot has a right arm.

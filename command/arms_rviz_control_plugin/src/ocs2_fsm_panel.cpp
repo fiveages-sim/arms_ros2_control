@@ -390,21 +390,10 @@ namespace arms_rviz_control_plugin
         // Use RViz display context to get the node
         node_ = this->getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
 
-        // Check if ocs2_wbc_controller is available
-        if (!node_->has_parameter("wbc_available")) {
-            node_->declare_parameter("wbc_available", false);
-        }
-        wbc_available_ = node_->get_parameter("wbc_available").as_bool();
-
-        if (!wbc_available_)
-        {
-            RCLCPP_INFO(node_->get_logger(), "ocs2_wbc_controller not found, WBC controls will be hidden");
-            // Hide WBC container if not available
-            if (wbc_container_)
-            {
-                wbc_container_->setVisible(false);
-            }
-        }
+        wbc_poll_timer_ = std::make_unique<QTimer>(this);
+        connect(wbc_poll_timer_.get(), &QTimer::timeout, this, [this]() { pollWbcController(); });
+        wbc_poll_timer_->start(500);
+        pollWbcController();
 
         // Create FSM command publisher
         fsm_command_publisher_ = node_->create_publisher<std_msgs::msg::Int32>(
@@ -415,26 +404,48 @@ namespace arms_rviz_control_plugin
             "/fsm_command", 10,
             std::bind(&OCS2FSMPanel::onFsmCommandReceived, this, std::placeholders::_1));
 
-        // Only create WBC related ROS2 interfaces if controller is available
-        if (wbc_available_)
-        {
-            // Create WBC mode command publisher
-            mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>(
-                "mode_command", 10);
-
-            // Create WBC subscribers
-            capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
-                "/ocs2_wbc_controller/wbc_capabilities",
-                rclcpp::QoS(1).transient_local(),
-                std::bind(&OCS2FSMPanel::onReceiveCapability, this, std::placeholders::_1));
-
-            state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
-                "/ocs2_wbc_controller/current_state",
-                10,
-                std::bind(&OCS2FSMPanel::onReceiveCurrentState, this, std::placeholders::_1));
+        RCLCPP_INFO(node_->get_logger(), "OCS2 FSM Panel initialized with /fsm_command topic");
     }
 
-    RCLCPP_INFO(node_->get_logger(), "OCS2 FSM Panel initialized with /fsm_command topic");
+    void OCS2FSMPanel::pollWbcController()
+    {
+        if (!node_ || wbc_available_)
+        {
+            return;
+        }
+        for (const auto& full_name : node_->get_node_names())
+        {
+            if (full_name.find("ocs2_wbc_controller") == std::string::npos)
+            {
+                continue;
+            }
+            enableWbcControls();
+            if (wbc_poll_timer_)
+            {
+                wbc_poll_timer_->stop();
+            }
+            return;
+        }
+    }
+
+    void OCS2FSMPanel::enableWbcControls()
+    {
+        if (wbc_available_)
+        {
+            return;
+        }
+        wbc_available_ = true;
+        mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>(
+            "mode_command", 10);
+        capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
+            "/ocs2_wbc_controller/wbc_capabilities",
+            rclcpp::QoS(1).transient_local(),
+            std::bind(&OCS2FSMPanel::onReceiveCapability, this, std::placeholders::_1));
+        state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
+            "/ocs2_wbc_controller/current_state",
+            10,
+            std::bind(&OCS2FSMPanel::onReceiveCurrentState, this, std::placeholders::_1));
+        RCLCPP_INFO(node_->get_logger(), "ocs2_wbc_controller detected, WBC controls enabled");
     }
 
     void OCS2FSMPanel::onHomeToHold()

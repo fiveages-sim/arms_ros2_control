@@ -2,6 +2,7 @@
 // Common StateMoveJ Implementation
 //
 #include "arms_controller_common/FSM/StateMoveJ.h"
+#include "arms_controller_common/FSM/JointCategoryParameters.h"
 #include "arms_controller_common/utils/SharedPublishers.h"
 #include <algorithm>
 #include <cmath>
@@ -106,10 +107,13 @@ namespace arms_controller_common
     void StateMoveJ::loadJointCategoryConfig()
     {
         configured_category_joints_.clear();
+        joint_category_override_.clear();
+        controller_category_.clear();
         if (!node_)
         {
             return;
         }
+        controller_category_ = implicitCategoryForController(node_->get_name());
 
         const std::pair<const char*, const char*> params[] = {
             {"head_joints", "head"},
@@ -132,10 +136,20 @@ namespace arms_controller_common
             auto& bucket = configured_category_joints_[category];
             for (const auto& joint : joints)
             {
-                if (!joint.empty())
+                if (joint.empty())
                 {
-                    bucket.insert(joint);
+                    continue;
                 }
+                bucket.insert(joint);
+                const auto existing = joint_category_override_.find(joint);
+                if (existing != joint_category_override_.end() && existing->second != category)
+                {
+                    RCLCPP_WARN(
+                        node_->get_logger(),
+                        "Joint '%s' is listed as both '%s' and '%s'; keeping '%s'",
+                        joint.c_str(), existing->second.c_str(), category, category);
+                }
+                joint_category_override_[joint] = category;
             }
             RCLCPP_INFO(node_->get_logger(),
                         "MOVEJ category '%s': %zu joints from %s",
@@ -145,24 +159,17 @@ namespace arms_controller_common
 
     bool StateMoveJ::isJointInCategory(const std::string& joint_name, const std::string& category) const
     {
-        const auto configured = configured_category_joints_.find(category);
-        if (configured != configured_category_joints_.end() && !configured->second.empty())
+        const auto listed = joint_category_override_.find(joint_name);
+        if (listed != joint_category_override_.end())
         {
-            return configured->second.count(joint_name) > 0;
+            return listed->second == category;
         }
-
-        if (category == "body")
+        if (controller_category_ == "left_hand" || controller_category_ == "right_hand" ||
+            controller_category_ == "head" || controller_category_ == "body")
         {
-            return joint_name == "lift_joint" ||
-                   joint_name.find("body") == 0 ||
-                   joint_name.find("waist") == 0;
+            return controller_category_ == category;
         }
-        if (category == "head")
-        {
-            return joint_name.find("head") == 0 ||
-                   joint_name.find("neck") == 0;
-        }
-        return joint_name.find(category) == 0;
+        return jointNameMatchesCategory(joint_name, category);
     }
 
     void StateMoveJ::loadHeadCouplingConfig()

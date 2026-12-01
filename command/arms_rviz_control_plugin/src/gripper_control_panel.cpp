@@ -12,6 +12,7 @@
 #include <QSizePolicy>
 #include <QDoubleSpinBox>
 #include <QString>
+#include <QTimer>
 #include <cmath>
 
 namespace arms_rviz_control_plugin
@@ -38,36 +39,72 @@ namespace arms_rviz_control_plugin
     {
         // Use RViz display context to get the node instead of creating a new one
         node_ = this->getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
+        gripper_poll_timer_ = std::make_unique<QTimer>(this);
+        connect(gripper_poll_timer_.get(), &QTimer::timeout, this,
+                [this]() { pollGripperControllers(); });
+        gripper_poll_timer_->start(500);
+        pollGripperControllers();
+    }
 
-        // Declare parameter with empty default
-        node_->declare_parameter("hand_controllers", std::vector<std::string>());
-        hand_controllers_ = node_->get_parameter("hand_controllers").as_string_array();
-
-        if (hand_controllers_.empty())
+    void GripperControlPanel::pollGripperControllers()
+    {
+        if (!node_ || !hand_controllers_.empty())
         {
-            RCLCPP_INFO(node_->get_logger(), "No gripper controllers detected");
-            is_dual_arm_mode_ = false;
-            updateButtonVisibility();
+            return;
         }
-        else
+
+        std::vector<std::string> found;
+        const std::string suffix = "_controller";
+        for (const auto& full_name : node_->get_node_names())
         {
-            determineControllerMapping();
-            is_dual_arm_mode_ = !left_controller_name_.empty() && !right_controller_name_.empty();
-            RCLCPP_INFO(node_->get_logger(), "Detected mode: %s (controllers=%zu)",
-                        is_dual_arm_mode_ ? "DUAL-ARM" : "SINGLE-SIDE",
-                        hand_controllers_.size());
-            updateButtonVisibility();
-
-            // Create target_command publishers
-            createTargetCommandPublishers();
-
-            // Create target_command subscriptions for state synchronization
-            createTargetCommandSubscriptions();
-            createToolControlUi();
-
-            RCLCPP_INFO(node_->get_logger(), "Gripper Control Panel initialized with %zu controllers",
-                        hand_controllers_.size());
+            const auto slash = full_name.find_last_of('/');
+            const std::string name =
+                slash == std::string::npos ? full_name : full_name.substr(slash + 1);
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            const bool is_gripper =
+                lower.find("gripper") != std::string::npos ||
+                lower == "hand_controller" ||
+                lower == "left_hand_controller" ||
+                lower == "right_hand_controller";
+            if (!is_gripper ||
+                lower.size() <= suffix.size() ||
+                lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) != 0)
+            {
+                continue;
+            }
+            found.push_back(name);
         }
+        std::sort(found.begin(), found.end());
+        found.erase(std::unique(found.begin(), found.end()), found.end());
+        if (found.empty())
+        {
+            observed_gripper_controllers_.clear();
+            return;
+        }
+        if (found != observed_gripper_controllers_)
+        {
+            observed_gripper_controllers_ = found;
+            return;
+        }
+
+        hand_controllers_ = found;
+        if (gripper_poll_timer_)
+        {
+            gripper_poll_timer_->stop();
+        }
+        determineControllerMapping();
+        is_dual_arm_mode_ = !left_controller_name_.empty() && !right_controller_name_.empty();
+        RCLCPP_INFO(node_->get_logger(), "Detected mode: %s (controllers=%zu)",
+                    is_dual_arm_mode_ ? "DUAL-ARM" : "SINGLE-SIDE",
+                    hand_controllers_.size());
+        updateButtonVisibility();
+        createTargetCommandPublishers();
+        createTargetCommandSubscriptions();
+        createToolControlUi();
+        RCLCPP_INFO(node_->get_logger(), "Gripper Control Panel initialized with %zu controllers",
+                    hand_controllers_.size());
     }
 
     void GripperControlPanel::load(const rviz_common::Config& config)

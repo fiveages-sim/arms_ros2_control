@@ -503,6 +503,8 @@ namespace arms_controller_common
         // indices of joints that belong to body/waist (determined from joint_names_)
         std::vector<size_t> body_joint_indices_;
         std::unordered_map<std::string, std::unordered_set<std::string>> configured_category_joints_;
+        std::unordered_map<std::string, std::string> joint_category_override_;
+        std::string controller_category_;
 
 
         // Waist lifting support

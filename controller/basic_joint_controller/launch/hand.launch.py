@@ -162,12 +162,7 @@ def launch_setup(context, *args, **kwargs):
         if not os.path.exists(rviz_full_config):
             print(f"[WARN] RViz config file not found: {rviz_full_config}, skipping RViz")
         else:
-            # 准备 RViz 参数
             rviz_parameters = [{'use_sim_time': use_sim_time}]
-
-            # Add joint_controllers parameter for JointControlPanel
-            # 设置默认的控制器名称，这样 joint_control_panel 就能正确找到 topic
-            rviz_parameters.append({'joint_controllers': ['hand_joint_controller']})
 
             rviz_node = Node(
                 package="rviz2",

@@ -102,13 +102,14 @@ namespace arms_rviz_control_plugin
         struct JointCategoryOverrides
         {
             std::map<std::string, std::string> joints;
-            std::set<std::string> exhaustive_categories;
+            std::vector<std::string> ordered_joints;
+            bool controllers_ready = false;
         };
 
         std::string classifyJoint(const std::string& joint_name) const;
+        std::vector<std::string> discoverJointControllers() const;
+        void refreshDiscoveredControllers();
         JointCategoryOverrides loadJointCategoryOverrides() const;
-        std::string resolveJointCategory(const std::string& joint_name,
-                                         const JointCategoryOverrides& overrides) const;
         void updateJointVisibility();
         std::string getControllerNameForCategory(const std::string& category);
         std::string getWaistControllerName() const;
@@ -193,16 +194,6 @@ namespace arms_rviz_control_plugin
         void onBodyCurrentTargetReceived(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
 
         void refreshWaistEnabledState();
-
-        // Read controller joints param for a UI category (display/send order).
-        std::vector<std::string> getControllerJointOrderForCategory(const std::string& category) const;
-
-        // Reorder joint_names_ by controller joint order;
-        // categories without controller order keep joint_states order.
-        std::vector<std::string> reorderJointsByControllerOrder(
-            const std::vector<std::string>& old_order,
-            const std::map<std::string, std::string>& joint_to_category,
-            const std::map<std::string, std::vector<std::string>>& category_order) const;
 
         // ROS2
         rclcpp::Node::SharedPtr node_;

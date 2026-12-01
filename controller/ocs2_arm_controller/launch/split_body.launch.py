@@ -62,10 +62,8 @@ def launch_setup(context, *args, **kwargs):
     enable_body = context.launch_configurations.get("enable_body", "true").lower() == "true"
     body_controllers = []
     body_spawners = []
-    joint_controller_names = ["ocs2_arm_controller"]
     if enable_body:
         body_controllers, body_spawners = ocs2_common.setup_body_controllers(ctx, ["body", "head"])
-        joint_controller_names.extend(c["name"] for c in body_controllers)
 
     info_file_name = extract_info_file_name_from_config(ctx.config, launch_mode="split_body")
     task_robot_name = planning_robot_name
@@ -85,8 +83,6 @@ def launch_setup(context, *args, **kwargs):
             print(f"[WARN] target_manager.yaml not found at: {candidate}")
 
     hand_names = [c["name"] for c in hand_controllers] if enable_gripper else []
-    if hand_names:
-        joint_controller_names.extend(hand_names)
     arms_target_manager = None
     arms_params = prepare_arms_target_manager_parameters(
         task_file_path=task_file_path,
@@ -116,13 +112,7 @@ def launch_setup(context, *args, **kwargs):
             tag=f"split_body_{ctx.robot_name}",
         )
 
-    rviz_node = ocs2_common.build_rviz_node(
-        ctx,
-        rviz_config_path,
-        hand_names,
-        joint_controller_names,
-        extra_rviz_parameters=[{"wbc_available": False}],
-    )
+    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path)
 
     # In split-body mode joint_state_broadcaster may publish before the separately
     # spawned body controller exists.  The RViz panel checks waist_lifting_enabled
