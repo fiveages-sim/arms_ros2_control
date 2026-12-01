@@ -443,6 +443,12 @@ namespace arms_ros2_control::command
 
     void VrTeleopHandler::onTriggers(double left_pull, double right_pull)
     {
+        // 与主分支 #145 对齐：只有使能且处于更新态（TELEOP ON）才允许 VR 扳机写夹爪。
+        // 存储态让出 hand_command，摇杆/键盘/RViz 面板可以自由接管夹爪。
+        if (!session_->enabled() || !session_->updateMode())
+        {
+            return;
+        }
         if (gripper_)
         {
             gripper_->onTriggerValues(left_pull, right_pull);
@@ -517,6 +523,17 @@ namespace arms_ros2_control::command
             RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 3000,
                                  "🔘 %s（事件 %d）在当前模式「%s」不可用",
                                  actionName(action), code, modeName(session_->mode()));
+            return;
+        }
+
+        // 夹爪“开关”事件与模拟扳机一样只在更新态生效（主分支 #145 语义）：
+        // 存储态不覆盖摇杆/键盘/面板下发的 hand_command；模式切换（13/14）不门控。
+        if ((action == Action::HandSwitchLeft || action == Action::HandSwitchRight) &&
+            !session_->updateMode())
+        {
+            RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 3000,
+                                 "🔘 %s（事件 %d）在存储态忽略：夹爪只接受更新态指令",
+                                 actionName(action), code);
             return;
         }
 

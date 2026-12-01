@@ -65,8 +65,6 @@ def launch_setup(context, *args, **kwargs):
         return []
 
     task_file_path = os.path.join(robot_pkg_path, "config", "ocs2", f"{info_file_name}.info")
-    print(f"[INFO] Using task file for ArmsTargetManager: {task_file_path}")
-
     arms_target_manager = None
     arms_params = prepare_arms_target_manager_parameters(
         task_file_path=task_file_path,

@@ -100,8 +100,6 @@ def launch_setup(context, *args, **kwargs):
         return []
 
     task_file_path = os.path.join(robot_pkg_path, "config", "ocs2", f"{info_file_name}.info")
-    print(f"[INFO] Using task file for ArmsTargetManager: {task_file_path}")
-
     _dual_arm, _control_base_frame, _auto_marker_frame = parse_task_info(task_file_path)
     if wbc_available:
         marker_fixed_frame = "world"

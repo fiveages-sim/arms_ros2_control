@@ -6,7 +6,16 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 
 ## 1. 遥操（Teleop）
 
-手柄 / 键盘遥操节点发布；可视化可订阅模式快照与增量输入。
+两套并行契约（本阶段不合并）：
+
+| 路径 | 修改（command） | 反馈（status） | 谁发反馈 |
+|------|-----------------|----------------|----------|
+| 手柄 / 键盘 | `control_input`（`Inputs`）等 | `teleop_mode`（`TeleopMode`） | `joystick_teleop` / `keyboard_teleop` |
+| 事件总线（VR / 脚踏 / 外骨骼） | `teleop/controller_state`（`Int32` 事件码） | `teleop/mode_state`（`TeleopModeState`） | `VrSession`（ATM） |
+
+**分工**：改模式发修改链路；看当前模式只订反馈链路。灵巧手 / UI **不要**把 `teleop/controller_state` 当模式源。修改与反馈均为**相对话题**，落在机器人 namespace下（如 `/robot_a/teleop/...`），同场景多机互不串扰。
+
+> 注意：ATM 的 VR/光学/镜像输入当前仍订阅根命名空间绝对话题 `/teleop/*`（见 `VrInput.cpp`、`VrRuntime.cpp`、`VrSession.cpp`）；`teleop/mode_state` 反馈为相对话题。多机命名空间部署时事件总线修改链路暂不会跨 ns 到达 ATM，统一命名空间留待后续任务。
 
 ### `Inputs`（msg）
 
@@ -21,7 +30,7 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 
 ### `TeleopMode`（msg）
 
-遥操模式快照（如 topic `teleop_mode`）。建议 QoS：`Reliable` + `TransientLocal`；启动发一次，激活状态 / 模式 / 镜像 / 速度切换时再发。目标臂不在此消息中，请读 `Inputs.target`。
+手柄 / 键盘遥操模式快照（topic `teleop_mode`）。建议 QoS：`Reliable` + `TransientLocal`；启动发一次，激活状态 / 模式 / 镜像 / 速度切换时再发。目标臂不在此消息中，请读 `Inputs.target`。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -32,11 +41,11 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 | `speed_level` | `int32` | 档位：keyboard `1~10`；joystick `0`=LOW / `1`=HIGH |
 | `speed_scale` | `float32` | 实际速度倍率 |
 
-**分工**：界面用 `TeleopMode` 看模式状态，用 `Inputs.target` 看当前目标臂。joystick 在底盘模式下可能暂停周期发 `Inputs`，界面应缓存最近一次 `target`。
+**分工**：界面用 `TeleopMode` 看手柄/键盘模式，用 `Inputs.target` 看当前目标臂。joystick 在底盘模式下可能暂停周期发 `Inputs`，界面应缓存最近一次 `target`。
 
 ### `TeleopModeState`（msg）
 
-事件总线遥操模式锁存（topic `teleop/mode_state`，由 `VRInputHandler` 发布）。
+事件总线遥操模式锁存（topic `teleop/mode_state`，由 ATM 的 `VrSession`（`ModeReporter`）发布）。
 VR 面键、脚踏板、外骨骼等只向同命名空间下的 `teleop/controller_state` 发修改事件；
 状态变化后由本消息反馈「当前处于怎样的遥操模式」，与谁按下无关。
 
@@ -216,7 +225,7 @@ VR 面键、脚踏板、外骨骼等只向同命名空间下的 `teleop/controll
 
 ## 依赖
 
-- `builtin_interfaces`（`TeleopMode.stamp`）
+- `builtin_interfaces`（`TeleopMode.stamp` / `TeleopModeState.stamp`）
 - `std_msgs`
 - `geometry_msgs`
 - `nav_msgs`

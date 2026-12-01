@@ -1171,12 +1171,32 @@ TEST(VrTeleop, ChassisTeleopStopsWhenToggledOff)
         }));
 }
 
-TEST(VrTeleop, GripperPercentFollowsTriggerAfterTakeover)
+TEST(VrTeleop, GripperIgnoredInStorageUntilUpdate)
 {
     TeleopHarness harness;
     harness.sendHand(Side::Left, 0.0, 0.0, 0.0);
 
-    // 比例模式：先松手完成接管，再扣到 0.5。
+    // 存储态：VR 扳机不得覆盖摇杆/键盘/面板的 hand_command。
+    harness.sendTriggers(/*left_pull=*/0.0, /*right_pull=*/0.0);
+    harness.sendTriggers(/*left_pull=*/0.5, /*right_pull=*/0.0);
+    harness.spin(300);
+    EXPECT_EQ(harness.gripperPercentCount(), 0);
+
+    // 进入更新态后才允许 VR 扳机控制夹爪。
+    harness.publishFsm(kFsmOcs2);
+    harness.sendButton(kEvUpdate);
+    harness.sendTriggers(/*left_pull=*/0.0, /*right_pull=*/0.0);
+    harness.sendTriggers(/*left_pull=*/0.5, /*right_pull=*/0.0);
+    ASSERT_TRUE(harness.waitFor([&] { return harness.gripperPercentCount() > 0; }));
+    EXPECT_NEAR(harness.gripperPercent(), 0.5, 1e-6);
+}
+
+TEST(VrTeleop, GripperPercentFollowsTriggerAfterTakeover)
+{
+    TeleopHarness harness;
+    harness.enterNormalUpdate();
+
+    // 比例模式：先松手完成接管，再扣到 0.5（仅更新态下发）。
     harness.sendTriggers(/*left_pull=*/0.0, /*right_pull=*/0.0);
     harness.sendTriggers(/*left_pull=*/0.5, /*right_pull=*/0.0);
 
