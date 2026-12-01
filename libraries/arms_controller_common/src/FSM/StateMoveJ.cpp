@@ -151,8 +151,8 @@ namespace arms_controller_common
                 }
                 joint_category_override_[joint] = category;
             }
-            RCLCPP_INFO(node_->get_logger(),
-                        "MOVEJ category '%s': %zu joints from %s",
+                        RCLCPP_DEBUG(node_->get_logger(),
+                                    "MOVEJ category '%s': %zu joints from %s",
                         category, bucket.size(), param_name);
         }
     }
@@ -190,8 +190,8 @@ namespace arms_controller_common
         read("enabled", c.enabled);
         head_joint_indices_ = findHeadJointIndices(c, joint_names_);
         if (c.enabled)
-            RCLCPP_INFO(node_->get_logger(),
-                "Head coupling enabled for direct doubles/linear/tanh position targets");
+                RCLCPP_DEBUG(node_->get_logger(),
+                            "Head coupling enabled for direct doubles/linear/tanh position targets");
     }
 
     void StateMoveJ::validateHeadCouplingSetup() const
@@ -2408,8 +2408,8 @@ namespace arms_controller_common
         if (parsed_count > 0)
         {
             joint_limit_checker_ = joint_limits_manager_->createLimitChecker();
-            RCLCPP_INFO(node_->get_logger(),
-                        "Joint limits updated from URDF: %zu joints with limits", parsed_count);
+                        RCLCPP_DEBUG(node_->get_logger(),
+                                    "Joint limits updated from URDF: %zu joints with limits", parsed_count);
         }
     }
 
@@ -2418,7 +2418,7 @@ namespace arms_controller_common
         joint_limit_checker_ = limit_checker;
         if (limit_checker)
         {
-            RCLCPP_INFO(node_->get_logger(), "Joint limit checker enabled (custom)");
+            RCLCPP_DEBUG(node_->get_logger(), "Joint limit checker enabled (custom)");
         }
         else
         {
@@ -2791,8 +2791,8 @@ namespace arms_controller_common
         waist_absolute_tf_buffer_ = tf_buffer;
         waist_absolute_source_frame_ = source_frame.empty() ? "base_footprint" : source_frame;
         waist_absolute_target_frame_ = target_frame.empty() ? "body_base" : target_frame;
-        RCLCPP_INFO(node_->get_logger(),
-                    "Waist absolute transform configured: %s -> %s",
+                    RCLCPP_DEBUG(node_->get_logger(),
+                                "Waist absolute transform configured: %s -> %s",
                     waist_absolute_source_frame_.c_str(),
                     waist_absolute_target_frame_.c_str());
     }

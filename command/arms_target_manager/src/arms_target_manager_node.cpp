@@ -49,62 +49,22 @@ int main(int argc, char** argv)
 
     bool auto_detected_dual_arm = hand_controllers.size() > 1;
 
-    if (!hand_controllers.empty())
+    if (!hand_controllers.empty() && dual_arm_mode != auto_detected_dual_arm)
     {
         std::string controllers_list;
-        for (size_t i = 0; i < hand_controllers.size(); ++i) {
-            if (i > 0) controllers_list += ", ";
+        for (size_t i = 0; i < hand_controllers.size(); ++i)
+        {
+            if (i > 0)
+            {
+                controllers_list += ", ";
+            }
             controllers_list += hand_controllers[i];
         }
-
-        if (dual_arm_mode != auto_detected_dual_arm)
-        {
-            RCLCPP_WARN(node->get_logger(),
-                        "⚠️  Dual arm mode mismatch: parameter=%s, auto-detected=%s (from %zu hand controllers)",
-                        dual_arm_mode ? "true" : "false",
-                        auto_detected_dual_arm ? "true" : "false",
-                        hand_controllers.size());
-            RCLCPP_WARN(node->get_logger(),
-                        "⚠️  Detected hand controllers: %s",
-                        controllers_list.c_str());
-        }
-        else
-        {
-            RCLCPP_INFO(node->get_logger(),
-                        "✅ Hand controllers detected: %zu controller(s) - %s mode",
-                        hand_controllers.size(),
-                        auto_detected_dual_arm ? "DUAL-ARM" : "SINGLE-ARM");
-            RCLCPP_INFO(node->get_logger(), "   Controllers: %s", controllers_list.c_str());
-        }
-    }
-
-    RCLCPP_INFO(node->get_logger(),
-                "Starting ArmsTargetManager with dual_arm_mode: %s, control_base_frame: %s, marker_fixed_frame: %s, body_controller: %s",
-                dual_arm_mode ? "true" : "false",
-                control_base_frame.c_str(),
-                marker_fixed_frame.c_str(),
-                body_controller_name.c_str());
-    RCLCPP_INFO(node->get_logger(),
-                "Joystick/keyboard scales: linear=%.3f, angular=%.3f (deadzone handled at input source)",
-                linear_scale, angular_scale);
-
-    RCLCPP_INFO(node->get_logger(),
-            "VR control: enabled=%s",
-            enable_vr ? "true" : "false");
-    if (enable_vr)
-    {
-        RCLCPP_INFO(node->get_logger(),
-                    "VR thumbstick uses joystick velocity scales: linear=%.3f m/s, angular=%.3f rad/s",
-                    linear_scale, angular_scale);
-        RCLCPP_INFO(node->get_logger(),
-                    "VR pose scale: left=1.0, right=1.0 (fixed, not configurable)");
-        RCLCPP_INFO(node->get_logger(),
-                    "VR reference_link: %s (from target_manager.yaml, default=head_link2)",
-                    reference_link.c_str());
-        RCLCPP_INFO(
-            node->get_logger(),
-            "VR follow frame: %s (used by VR target mapping)",
-            vr_follow_frame.c_str());
+        RCLCPP_WARN(node->get_logger(),
+                    "dual_arm_mode=%s does not match %zu hand controllers: %s",
+                    dual_arm_mode ? "true" : "false",
+                    hand_controllers.size(),
+                    controllers_list.c_str());
     }
 
     try
@@ -131,10 +91,6 @@ int main(int argc, char** argv)
                 node->create_publisher<nav_msgs::msg::Path>("dual_target/stamped", 1);
         }
 
-        RCLCPP_INFO(node->get_logger(),
-                    "✅ Created unified target publishers (dual_arm=%s)",
-                    dual_arm_mode ? "true" : "false");
-
         const bool movej_cartesian_markers =
 #ifdef HAS_LINA_PLANNING
             enable_movej_cartesian_markers;
@@ -153,10 +109,6 @@ int main(int argc, char** argv)
         {
             disable_auto_update_states.push_back(4);
         }
-        RCLCPP_INFO(
-            node->get_logger(),
-            "Interactive arm markers: OCS2%s",
-            movej_cartesian_markers ? "+MOVEJ (IK MoveL)" : " only");
 
         auto target_manager = std::make_unique<ArmsTargetManager>(
             node, dual_arm_mode, control_base_frame, marker_fixed_frame,
@@ -252,13 +204,30 @@ int main(int argc, char** argv)
             }
         }
 
-        RCLCPP_INFO(node->get_logger(), "ArmsTargetManager is ready!");
-        RCLCPP_INFO(node->get_logger(), "Use RViz to interact with the markers.");
-        RCLCPP_INFO(node->get_logger(), "Control input handler is ready for joystick/keyboard control!");
-        if (enable_vr)
+        std::string hands;
+        for (size_t i = 0; i < hand_controllers.size(); ++i)
         {
-            RCLCPP_INFO(node->get_logger(), "VR input handler is ready for VR control!");
+            if (i > 0)
+            {
+                hands += ", ";
+            }
+            hands += hand_controllers[i];
         }
+        RCLCPP_INFO(
+            node->get_logger(),
+            enable_vr
+                ? "Ready: %s base=%s marker=%s body=%s hands=%s linear=%.3f angular=%.3f markers=%s vr=true ref=%s follow=%s"
+                : "Ready: %s base=%s marker=%s body=%s hands=%s linear=%.3f angular=%.3f markers=%s vr=false",
+            dual_arm_mode ? "dual_arm" : "single_arm",
+            control_base_frame.c_str(),
+            marker_fixed_frame.c_str(),
+            body_controller_name.c_str(),
+            hands.empty() ? "none" : hands.c_str(),
+            linear_scale,
+            angular_scale,
+            movej_cartesian_markers ? "OCS2+MOVEJ" : "OCS2",
+            enable_vr ? reference_link.c_str() : "",
+            enable_vr ? vr_follow_frame.c_str() : "");
 
         rclcpp::spin(node);
     }

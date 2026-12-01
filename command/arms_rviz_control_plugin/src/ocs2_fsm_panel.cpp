@@ -403,8 +403,6 @@ namespace arms_rviz_control_plugin
         fsm_command_subscriber_ = node_->create_subscription<std_msgs::msg::Int32>(
             "/fsm_command", 10,
             std::bind(&OCS2FSMPanel::onFsmCommandReceived, this, std::placeholders::_1));
-
-        RCLCPP_INFO(node_->get_logger(), "OCS2 FSM Panel initialized with /fsm_command topic");
     }
 
     void OCS2FSMPanel::pollWbcController()
@@ -445,7 +443,6 @@ namespace arms_rviz_control_plugin
             "/ocs2_wbc_controller/current_state",
             10,
             std::bind(&OCS2FSMPanel::onReceiveCurrentState, this, std::placeholders::_1));
-        RCLCPP_INFO(node_->get_logger(), "ocs2_wbc_controller detected, WBC controls enabled");
     }
 
     void OCS2FSMPanel::onHomeToHold()

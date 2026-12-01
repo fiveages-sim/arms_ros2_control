@@ -95,7 +95,6 @@ namespace basic_joint_controller
 
             // Get update frequency
             get_node()->get_parameter("update_rate", ctrl_interfaces_.frequency_);
-            RCLCPP_INFO(get_node()->get_logger(), "Controller Manager Update Rate: %d Hz", ctrl_interfaces_.frequency_);
 
             // Hardware parameters
             command_prefix_ = auto_declare<std::string>("command_prefix", command_prefix_);
@@ -152,7 +151,7 @@ namespace basic_joint_controller
 
             if (target_command_enabled_)
             {
-                RCLCPP_INFO(get_node()->get_logger(),
+                RCLCPP_DEBUG(get_node()->get_logger(),
                             "Target command enabled: close_config=%d, open_config=%d",
                             target_command_close_config_, target_command_open_config_);
                 if (!target_command_hold_joint_names_.empty())

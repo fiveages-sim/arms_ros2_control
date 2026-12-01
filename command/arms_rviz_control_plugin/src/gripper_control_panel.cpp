@@ -96,15 +96,10 @@ namespace arms_rviz_control_plugin
         }
         determineControllerMapping();
         is_dual_arm_mode_ = !left_controller_name_.empty() && !right_controller_name_.empty();
-        RCLCPP_INFO(node_->get_logger(), "Detected mode: %s (controllers=%zu)",
-                    is_dual_arm_mode_ ? "DUAL-ARM" : "SINGLE-SIDE",
-                    hand_controllers_.size());
         updateButtonVisibility();
         createTargetCommandPublishers();
         createTargetCommandSubscriptions();
         createToolControlUi();
-        RCLCPP_INFO(node_->get_logger(), "Gripper Control Panel initialized with %zu controllers",
-                    hand_controllers_.size());
     }
 
     void GripperControlPanel::load(const rviz_common::Config& config)
@@ -319,11 +314,6 @@ namespace arms_rviz_control_plugin
                 }
             }
         }
-
-        RCLCPP_INFO(node_->get_logger(),
-                    "Controller mapping - Left: %s (%s), Right: %s (%s)",
-                    left_controller_name_.c_str(), left_display_name_.c_str(),
-                    right_controller_name_.c_str(), right_display_name_.c_str());
     }
 
     void GripperControlPanel::createTargetCommandPublishers()
@@ -342,10 +332,6 @@ namespace arms_rviz_control_plugin
             target_command_publishers_[controller_name] = publisher;
             target_percent_publishers_[controller_name] = node_->create_publisher<std_msgs::msg::Float64>(
                 "/" + controller_name + "/target_percent", rclcpp::QoS(10));
-
-            RCLCPP_INFO(node_->get_logger(),
-                        "Created target_command publisher: %s",
-                        topic_name.c_str());
         }
     }
 
@@ -368,10 +354,6 @@ namespace arms_rviz_control_plugin
                 });
 
             target_command_subscriptions_[controller_name] = subscription;
-
-            RCLCPP_INFO(node_->get_logger(),
-                        "Created target_command subscription: %s (QoS: KeepLast(10))",
-                        topic_name.c_str());
         }
     }
 

@@ -41,10 +41,6 @@ def launch_setup(context, *args, **kwargs):
             wbc_controller_cfg = cm_params.get("ocs2_wbc_controller", {})
             wbc_controller_type = wbc_controller_cfg.get("type", "")
             wbc_available = wbc_controller_type == "ocs2_wbc_controller/Ocs2WbcController"
-            print(
-                f"[INFO] ocs2_wbc_controller.type = {wbc_controller_type}, "
-                f"wbc_available = {wbc_available}"
-            )
         except Exception as exc:
             print(f"[WARN] Failed to parse ocs2_wbc_controller.type from config: {exc}")
 
@@ -102,10 +98,6 @@ def launch_setup(context, *args, **kwargs):
         marker_fixed_frame = _auto_marker_frame
     else:
         marker_fixed_frame = _control_base_frame
-    print(
-        f"[INFO] marker_fixed_frame={marker_fixed_frame} "
-        f"(wbc={wbc_available}, control_base_frame={_control_base_frame})"
-    )
 
     arms_target_manager = None
     arms_params = prepare_arms_target_manager_parameters(

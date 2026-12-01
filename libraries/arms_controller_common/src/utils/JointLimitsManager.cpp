@@ -77,7 +77,7 @@ namespace arms_controller_common
 
         if (log_summary)
         {
-            RCLCPP_INFO(logger_,
+            RCLCPP_DEBUG(logger_,
                         "Loaded joint metadata for %zu/%zu joints; %zu have position limits",
                         type_count, joint_names.size(), limits_count);
         }

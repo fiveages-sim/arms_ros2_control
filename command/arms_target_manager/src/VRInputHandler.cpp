@@ -84,7 +84,6 @@ namespace arms_ros2_control::command
             };
             sub_left_gripper_state_ = node_->create_subscription<std_msgs::msg::Int32>(
                 left_topic, 10, leftGripperStateCallback);
-            RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ Subscribed to left gripper state: %s", left_topic.c_str());
         }
 
         if (!right_gripper_controller_name_.empty())
@@ -96,7 +95,6 @@ namespace arms_ros2_control::command
             };
             sub_right_gripper_state_ = node_->create_subscription<std_msgs::msg::Int32>(
                 right_topic, 10, rightGripperStateCallback);
-            RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ Subscribed to right gripper state: %s", right_topic.c_str());
         }
 
         auto vrLeftCallback = [this](const geometry_msgs::msg::Pose::SharedPtr msg)
@@ -149,11 +147,6 @@ namespace arms_ros2_control::command
         optical_handshake_timer_ = node_->create_wall_timer(
             std::chrono::milliseconds(100),
             [this]() { this->superviseOpticalHandshake(); });
-        RCLCPP_INFO(
-            node_->get_logger(),
-            "🕹️ Optional optical R0 handshake "
-            "(teleop/optical_r0_caps|_request ↔ teleop/optical_r0_ready; "
-            "else main topic R0)");
 
         auto thumbstickAxesCallback = [this](const geometry_msgs::msg::Twist::SharedPtr msg)
         {
@@ -192,50 +185,6 @@ namespace arms_ros2_control::command
                 {
                     this->wbcCapabilityCallback(msg);
                 });
-
-
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ VRInputHandler created");
-        RCLCPP_INFO(
-            node_->get_logger(),
-            "🕹️ VR frames: reference_link=%s, full_body_follow_frame=%s",
-            reference_link_.c_str(),
-            vr_follow_frame_.c_str());
-        RCLCPP_INFO(node_->get_logger(),
-                    "🕹️🕶️🕹️ Chassis mode (case 20 = L+R thumbstick): L.stick→chassis XY, R.stick→waist lift/turn");
-        RCLCPP_INFO(
-            node_->get_logger(),
-            "🕹️ FULL_BODY directions: "
-            "left grip + left stick cases 21-24; "
-            "right grip + right stick cases 25-26, 28 (27 unused)");
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ Subscribed to button event topic: teleop/controller_state (Int32)");
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ Subscribed to thumbstick axes topic: teleop/thumbstick_axes");
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ Subscribed to trigger values topic: teleop/trigger_values (linear.x=left, angular.x=right)");
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ Trigger hand mode: percent control by default; press left Y + right B together to toggle percent/switch mode");
-        RCLCPP_INFO(node_->get_logger(),
-                    "🕹️🕶️🕹️ Thumbstick scales: linear=%.3f m/s, angular=%.3f rad/s",
-                    linear_scale_, angular_scale_);
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ VR pose scale: left=%.3f, right=%.3f",
-                    vr_pose_scale_, vr_pose_scale_);
-        RCLCPP_INFO(node_->get_logger(),
-                    "🕹️🕶️🕹️ Grip short-press toggles thumbstick mode: XY-translation ↔ Z-height + Yaw-rotation");
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ VR control is DISABLED by default.");
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ Right thumbstick toggles between STORAGE and UPDATE modes.");
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ STORAGE mode: Store VR and robot base poses (no marker update)");
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ UPDATE mode: Calculate pose differences and update markers");
-        RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ MIRROR mode: Synced from xr_target_node (left thumbstick toggles)");
-        
-        if (!left_gripper_controller_name_.empty())
-        {
-            RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ Left gripper controller: %s", left_gripper_controller_name_.c_str());
-        }
-        if (!right_gripper_controller_name_.empty())
-        {
-            RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ Right gripper controller: %s", right_gripper_controller_name_.c_str());
-        }
-        if (left_gripper_controller_name_.empty() && right_gripper_controller_name_.empty())
-        {
-            RCLCPP_INFO(node_->get_logger(), "🕹️🕶️🕹️ No gripper controllers detected - gripper control disabled");
-        }
     }
 
     void VRInputHandler::detectGripperControllers(const std::vector<std::string>& hand_controllers)
@@ -1481,8 +1430,8 @@ namespace arms_ros2_control::command
             has_robot_current_right_pose_.store(false);
             ee_frame_id_ = msg->header.frame_id;
             ee_frame_id_initialized_ = true;
-            RCLCPP_INFO(node_->get_logger(),
-                        "🕹️🕶️🕹️ EE frame_id initialized from left_current_pose: %s",
+            RCLCPP_DEBUG(node_->get_logger(),
+                        "EE frame_id from left_current_pose: %s",
                         ee_frame_id_.c_str());
         }
 
@@ -1502,8 +1451,8 @@ namespace arms_ros2_control::command
             has_robot_current_right_pose_.store(false);
             ee_frame_id_ = msg->header.frame_id;
             ee_frame_id_initialized_ = true;
-            RCLCPP_INFO(node_->get_logger(),
-                        "🕹️🕶️🕹️ EE frame_id initialized from right_current_pose: %s",
+            RCLCPP_DEBUG(node_->get_logger(),
+                        "EE frame_id from right_current_pose: %s",
                         ee_frame_id_.c_str());
         }
 
@@ -4267,9 +4216,6 @@ namespace arms_ros2_control::command
                         RCLCPP_INFO(
                             node_->get_logger(),
                             "VR control topology changed to %s", name);
-                        RCLCPP_INFO(
-                            node_->get_logger(),
-                            "🕹️ Control topology changed; VR frame caches invalidated");
                     }
 
                     if (next != ControlTopology::UNKNOWN)

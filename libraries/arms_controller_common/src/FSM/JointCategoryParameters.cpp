@@ -119,6 +119,7 @@ void resolveJointCategoryParameters(
         return;
     }
 
+    std::string summary;
     auto fill_unclaimed = [&](const CategoryParameter& spec, bool require_name_match) {
         if (explicit_list[&spec - kCategoryParameters])
         {
@@ -143,10 +144,13 @@ void resolveJointCategoryParameters(
             return;
         }
         node.set_parameter(rclcpp::Parameter(spec.name, filled));
-        RCLCPP_INFO(
-            node.get_logger(),
-            "Filled %s with %zu joints",
-            spec.name, filled.size());
+        if (!summary.empty())
+        {
+            summary += ", ";
+        }
+        summary += spec.name;
+        summary += "=";
+        summary += std::to_string(filled.size());
     };
 
     if (implicit == "head" || implicit == "body")
@@ -158,12 +162,17 @@ void resolveJointCategoryParameters(
                 fill_unclaimed(spec, false);
             }
         }
-        return;
     }
-
-    for (const auto& spec : kCategoryParameters)
+    else
     {
-        fill_unclaimed(spec, true);
+        for (const auto& spec : kCategoryParameters)
+        {
+            fill_unclaimed(spec, true);
+        }
+    }
+    if (!summary.empty())
+    {
+        RCLCPP_INFO(node.get_logger(), "Filled %s", summary.c_str());
     }
 }
 

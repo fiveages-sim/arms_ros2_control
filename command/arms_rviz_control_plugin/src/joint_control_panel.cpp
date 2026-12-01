@@ -459,19 +459,6 @@ namespace arms_rviz_control_plugin
 
         // Initialize visibility based on default state (command = 2, not enabled)
         updatePanelVisibility();
-
-        RCLCPP_INFO(node_->get_logger(), "Joint Control Panel initialized with %zu controllers",
-                    available_controllers_.size());
-        if (!available_categories_.empty())
-        {
-            std::string categories_str;
-            for (const auto& cat : available_categories_)
-            {
-                if (!categories_str.empty()) categories_str += ", ";
-                categories_str += cat;
-            }
-            RCLCPP_INFO(node_->get_logger(), "Available categories: %s", categories_str.c_str());
-        }
     }
 
     void JointControlPanel::onBodyCurrentTargetReceived(
@@ -1212,13 +1199,15 @@ namespace arms_rviz_control_plugin
                 std::string topic_name = getControllerNameForCategory(current_category_);
                 if (topic_name.empty())
                 {
-                    RCLCPP_WARN(node_->get_logger(),
-                                "No joint-position topic for category '%s'", current_category_.c_str());
+                    if (!available_controllers_.empty())
+                    {
+                        RCLCPP_WARN(node_->get_logger(),
+                                    "No joint-position topic for category '%s'", current_category_.c_str());
+                    }
                     return;
                 }
                 joint_position_publisher_ = node_->create_publisher<std_msgs::msg::Float64MultiArray>(
                     topic_name, 10);
-                RCLCPP_INFO(node_->get_logger(), "Updated publisher to topic: %s", topic_name.c_str());
             }
         }
         else if (current_category_ == "right")
@@ -1238,13 +1227,15 @@ namespace arms_rviz_control_plugin
                 std::string topic_name = getControllerNameForCategory(current_category_);
                 if (topic_name.empty())
                 {
-                    RCLCPP_WARN(node_->get_logger(),
-                                "No joint-position topic for category '%s'", current_category_.c_str());
+                    if (!available_controllers_.empty())
+                    {
+                        RCLCPP_WARN(node_->get_logger(),
+                                    "No joint-position topic for category '%s'", current_category_.c_str());
+                    }
                     return;
                 }
                 joint_position_publisher_ = node_->create_publisher<std_msgs::msg::Float64MultiArray>(
                     topic_name, 10);
-                RCLCPP_INFO(node_->get_logger(), "Updated publisher to topic: %s", topic_name.c_str());
             }
         }
         else if (current_category_ == "body" && isBodyTrackingPoseMode())
@@ -1262,13 +1253,15 @@ namespace arms_rviz_control_plugin
             std::string topic_name = getControllerNameForCategory(current_category_);
             if (topic_name.empty())
             {
-                RCLCPP_WARN(node_->get_logger(),
-                            "No joint-position topic for category '%s'", current_category_.c_str());
+                if (!available_controllers_.empty())
+                {
+                    RCLCPP_WARN(node_->get_logger(),
+                                "No joint-position topic for category '%s'", current_category_.c_str());
+                }
                 return;
             }
             joint_position_publisher_ = node_->create_publisher<std_msgs::msg::Float64MultiArray>(
                 topic_name, 10);
-            RCLCPP_INFO(node_->get_logger(), "Updated publisher to topic: %s", topic_name.c_str());
         }
     }
 
@@ -2932,9 +2925,6 @@ namespace arms_rviz_control_plugin
             setJointSpinboxFromSiValue(i, joint_positions_[i]);
         }
         updatePanelVisibility();
-        RCLCPP_INFO(node_->get_logger(),
-                    "Joint types and limits loaded for %zu joints",
-                    joint_names_.size());
         return true;
     }
 
@@ -3094,8 +3084,6 @@ namespace arms_rviz_control_plugin
                 right_current_target_subscriber_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
                     "right_current_target", 10,
                     std::bind(&JointControlPanel::onRightCurrentTargetReceived, this, std::placeholders::_1));
-                RCLCPP_INFO(node_->get_logger(),
-                            "Subscribed to right_current_target (right arm joints detected)");
             }
         }
         else
@@ -3241,12 +3229,6 @@ namespace arms_rviz_control_plugin
 
         if (!pose_arm_controller.empty() && (has_left_joints || has_right_joints))
         {
-            RCLCPP_INFO(node_->get_logger(),
-                        "Arm categories: left=%s right=%s single_arm=%s controller=%s",
-                        has_left_joints ? "yes" : "no",
-                        has_right_joints ? "yes" : "no",
-                        single_arm_mode_ ? "yes" : "no",
-                        pose_arm_controller.c_str());
             if (has_left_joints)
             {
                 available_categories_.insert("left");
@@ -3280,12 +3262,7 @@ namespace arms_rviz_control_plugin
 
         updateJointVisibility();
 
-        // Log classification results
-        RCLCPP_INFO(node_->get_logger(), "Initialized %zu joints for control", joint_names_.size());
-        for (const auto& [category, indices] : category_to_joints_)
-        {
-            RCLCPP_INFO(node_->get_logger(), "  %s: %zu joints", category.c_str(), indices.size());
-        }
+        RCLCPP_INFO(node_->get_logger(), "Initialized %zu joints", joint_names_.size());
     }
 
     void JointControlPanel::load(const rviz_common::Config& config)

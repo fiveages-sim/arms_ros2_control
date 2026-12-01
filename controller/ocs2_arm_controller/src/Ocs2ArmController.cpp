@@ -142,7 +142,6 @@ namespace ocs2::mobile_manipulator
 
             // Get update frequency
             get_node()->get_parameter("update_rate", ctrl_interfaces_.frequency_);
-            RCLCPP_INFO(get_node()->get_logger(), "Controller Manager Update Rate: %d Hz", ctrl_interfaces_.frequency_);
 
             // Hardware parameters
             command_prefix_ = auto_declare<std::string>("command_prefix", command_prefix_);
