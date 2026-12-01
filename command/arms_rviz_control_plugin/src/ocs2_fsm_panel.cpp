@@ -404,6 +404,7 @@ namespace arms_rviz_control_plugin
             {
                 wbc_container_->setVisible(false);
             }
+            setupSplitHomeControls();
         }
 
         // Create FSM command publisher
@@ -415,24 +416,22 @@ namespace arms_rviz_control_plugin
             "/fsm_command", 10,
             std::bind(&OCS2FSMPanel::onFsmCommandReceived, this, std::placeholders::_1));
 
-        // Only create WBC related ROS2 interfaces if controller is available
-        if (wbc_available_)
+        // HOME commands are shared by WBC and the arm controller.
+        mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>("mode_command", 10);
+
+        const std::string controller = wbc_available_ ? "ocs2_wbc_controller" : "ocs2_arm_controller";
+        capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
+            controller + "/wbc_capabilities", rclcpp::QoS(1).transient_local(),
+            std::bind(&OCS2FSMPanel::onReceiveCapability, this, std::placeholders::_1));
+        state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
+            controller + "/current_state", rclcpp::QoS(1).transient_local(),
+            std::bind(&OCS2FSMPanel::onReceiveCurrentState, this, std::placeholders::_1));
+        if (!wbc_available_)
         {
-            // Create WBC mode command publisher
-            mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>(
-                "mode_command", 10);
-
-            // Create WBC subscribers
-            capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
-                "/ocs2_wbc_controller/wbc_capabilities",
-                rclcpp::QoS(1).transient_local(),
-                std::bind(&OCS2FSMPanel::onReceiveCapability, this, std::placeholders::_1));
-
-            state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
-                "/ocs2_wbc_controller/current_state",
-                10,
-                std::bind(&OCS2FSMPanel::onReceiveCurrentState, this, std::placeholders::_1));
-    }
+            fsm_state_subscriber_ = node_->create_subscription<std_msgs::msg::Int32>(
+                "fsm_state", rclcpp::QoS(1).transient_local(),
+                std::bind(&OCS2FSMPanel::onReceiveFsmState, this, std::placeholders::_1));
+        }
 
     RCLCPP_INFO(node_->get_logger(), "OCS2 FSM Panel initialized with /fsm_command topic");
     }
@@ -564,8 +563,8 @@ namespace arms_rviz_control_plugin
             }
             else
             {
-                // 非WBC模式：仍显示原按钮组，但只保留 OCS2 -> HOLD 按钮
-                button_group_->setVisible(true);
+                // Split OCS2 uses one compact section for HOME reference and HOLD.
+                button_group_->setVisible(!split_home_container_);
 
                 home_to_hold_btn_->setVisible(false);
                 switch_pose_btn_->setVisible(false);
@@ -627,6 +626,7 @@ namespace arms_rviz_control_plugin
             layout()->invalidate();
             layout()->activate();
         }
+        refreshSplitHomeUi();
     }
 
     void OCS2FSMPanel::setCurrentState(const std::string& state)
@@ -659,39 +659,109 @@ namespace arms_rviz_control_plugin
         }
     }
 
+    void OCS2FSMPanel::setupSplitHomeControls()
+    {
+        split_home_container_ = std::make_unique<QWidget>(this);
+        split_home_container_->setFixedSize(wbc_container_->size());
+        auto* section = new QVBoxLayout(split_home_container_.get());
+        section->setContentsMargins(0, scaled(8), 0, 0);
+        section->setSpacing(scaled(4));
+        auto* separator = new QFrame(split_home_container_.get());
+        separator->setFrameShape(QFrame::HLine);
+        separator->setFrameShadow(QFrame::Sunken);
+        section->addWidget(separator);
+
+        auto* row = new QHBoxLayout();
+        row->setSpacing(scaled(8));
+        row->addStretch();
+        // Reparent the existing HOME controls out of the hidden WBC grid.
+        row->addWidget(home_pose_label_.get());
+        row->addWidget(home_pose_switch_.get());
+        row->addStretch();
+        section->addLayout(row);
+        auto* hold_button = new QPushButton("HOLD", split_home_container_.get());
+        hold_button->setStyleSheet(buttonStyle("#FF9800"));
+        hold_button->setFixedHeight(scaled(28));
+        hold_button->setFixedWidth(hold_to_home_btn_->width());
+        connect(hold_button, &QPushButton::clicked, this, &OCS2FSMPanel::onOCS2ToHold);
+        section->addWidget(hold_button, 0, Qt::AlignHCenter);
+
+        // Use the same dimensions and centering as the full-body control section.
+        auto* main_layout = static_cast<QVBoxLayout*>(layout());
+        main_layout->addWidget(split_home_container_.get(), 0, Qt::AlignHCenter);
+        refreshSplitHomeUi();
+    }
+
+    void OCS2FSMPanel::refreshSplitHomeUi()
+    {
+        if (wbc_available_ || !split_home_container_) return;
+        split_home_container_->setVisible(current_state_ == "OCS2");
+        const bool available = capability_state_.has_home_joint_reference && split_home_state_received_;
+        updateSwitchVisualState(home_pose_switch_.get(), available,
+                                current_wbc_state_.home_joint_reference_enabled);
+        home_pose_switch_->setClickable(available && current_state_ == "OCS2");
+        home_pose_switch_->setToolTip(QString::fromUtf8(
+            "仅在 OCS2 中可切换；退出并重新进入后恢复配置默认值。"));
+    }
+
+    void OCS2FSMPanel::onReceiveFsmState(const std_msgs::msg::Int32::SharedPtr msg)
+    {
+        if (!msg) return;
+        QMetaObject::invokeMethod(this, [this, msg]() {
+            switch (msg->data)
+            {
+            case 1: setCurrentState("HOME"); break;
+            case 2: setCurrentState("HOLD"); break;
+            case 3: setCurrentState("OCS2"); break;
+            case 4: setCurrentState("MOVEJ"); break;
+            default: setCurrentState("INACTIVE"); break;
+            }
+        }, Qt::QueuedConnection);
+    }
+
     // ==================== WBC Control Methods ====================
 
     void OCS2FSMPanel::onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg)
     {
         if (!msg) return;
 
-        capability_state_.has_mobile_base = msg->has_mobile_base;
-        capability_state_.has_body_relative_constraint = msg->has_body_relative_constraint;
-        capability_state_.has_waist_lock = msg->has_waist_lock;
-        capability_state_.has_head_coupling = msg->has_head_coupling;
-        capability_state_.has_custom_joint_lock = msg->has_custom_joint_lock;
-        capability_state_.has_bimanual_coupling = msg->has_bimanual_coupling;
-        capability_state_.body_tracking_ee_enabled = msg->body_tracking_ee_enabled;
-        capability_state_.head_tracking_ee_enabled = msg->head_tracking_ee_enabled;
-        capability_state_.head_midpoint_gaze_enabled = msg->head_midpoint_gaze_enabled;
-        capability_state_.has_home_joint_reference = msg->has_home_joint_reference;
-
-        QMetaObject::invokeMethod(this, [this]() { refreshWbcUi(); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, [this, msg]() {
+            if (wbc_available_)
+            {
+                capability_state_.has_mobile_base = msg->has_mobile_base;
+                capability_state_.has_body_relative_constraint = msg->has_body_relative_constraint;
+                capability_state_.has_waist_lock = msg->has_waist_lock;
+                capability_state_.has_head_coupling = msg->has_head_coupling;
+                capability_state_.has_custom_joint_lock = msg->has_custom_joint_lock;
+                capability_state_.has_bimanual_coupling = msg->has_bimanual_coupling;
+                capability_state_.body_tracking_ee_enabled = msg->body_tracking_ee_enabled;
+                capability_state_.head_tracking_ee_enabled = msg->head_tracking_ee_enabled;
+                capability_state_.head_midpoint_gaze_enabled = msg->head_midpoint_gaze_enabled;
+            }
+            capability_state_.has_home_joint_reference = msg->has_home_joint_reference;
+            refreshWbcUi();
+            refreshSplitHomeUi();
+        }, Qt::QueuedConnection);
     }
 
     void OCS2FSMPanel::onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg)
     {
         if (!msg) return;
-
-        current_wbc_state_.base_state = msg->base_state;
-        current_wbc_state_.body_state = msg->body_state;
-        current_wbc_state_.head_state = msg->head_state;
-        current_wbc_state_.bimanual_state = msg->bimanual_state;
-        current_wbc_state_.left_arm_state = msg->left_arm_state;
-        current_wbc_state_.right_arm_state = msg->right_arm_state;
-        current_wbc_state_.home_joint_reference_enabled = msg->home_joint_reference_enabled;
-
-        QMetaObject::invokeMethod(this, [this]() { refreshWbcUi(); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, [this, msg]() {
+            if (wbc_available_)
+            {
+                current_wbc_state_.base_state = msg->base_state;
+                current_wbc_state_.body_state = msg->body_state;
+                current_wbc_state_.head_state = msg->head_state;
+                current_wbc_state_.bimanual_state = msg->bimanual_state;
+                current_wbc_state_.left_arm_state = msg->left_arm_state;
+                current_wbc_state_.right_arm_state = msg->right_arm_state;
+            }
+            current_wbc_state_.home_joint_reference_enabled = msg->home_joint_reference_enabled;
+            split_home_state_received_ = true;
+            refreshWbcUi();
+            refreshSplitHomeUi();
+        }, Qt::QueuedConnection);
     }
 
     bool OCS2FSMPanel::isBaseLocked() const
@@ -974,6 +1044,7 @@ namespace arms_rviz_control_plugin
     void OCS2FSMPanel::onHomePoseTrackingToggled()
     {
         if (!capability_state_.has_home_joint_reference) return;
+        if (!wbc_available_ && (!split_home_state_received_ || current_state_ != "OCS2")) return;
         publishModeCommand(current_wbc_state_.home_joint_reference_enabled
                                ? "HOME_JOINT_OFF"
                                : "HOME_JOINT_ON");

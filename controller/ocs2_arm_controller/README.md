@@ -69,6 +69,48 @@ source ~/ros2_ws/install/setup.bash
 ros2 launch ocs2_arm_controller demo.launch.py hardware:=isaac type:=AG2F90-C
 ```
 
+### Runtime HOME joint reference switch
+
+The arm controller subscribes to the relative `mode_command` topic (`std_msgs/msg/String`),
+which resolves to `/mode_command` without a robot namespace. It accepts only
+`HOME_JOINT_ON` and `HOME_JOINT_OFF`; WBC body/head/base/arm mode commands are ignored.
+
+```bash
+ros2 topic pub --once /mode_command std_msgs/msg/String "{data: 'HOME_JOINT_OFF'}"
+ros2 topic pub --once /mode_command std_msgs/msg/String "{data: 'HOME_JOINT_ON'}"
+```
+
+Like WBC, commands are queued and applied in order on the next control update in
+any active FSM state, including HOLD, HOME, MOVEJ, and OCS2. Inactive controllers
+reject commands and clear pending requests on lifecycle changes. The queue holds
+32 requests and drops the oldest on overflow. ON validates the applied HOME vector against
+the controller's joint count and URDF limits; `.info` must have
+`homeJointReference.activate=true`. OFF keeps the reference vector and disables
+only its soft cost, without changing FSM, motor enable, or end-effector targets.
+Application and rejection results are logged by the controller.
+
+RViz's FSM panel also shows a `参考关节` switch in split/arm mode. The controller
+reuses WBC's messages on two private topics:
+
+| Topic (without robot namespace) | Message | Defined field in split mode |
+|---|---|---|
+| `/ocs2_arm_controller/wbc_capabilities` | `arms_ros2_control_msgs/msg/WbcCapability` | `has_home_joint_reference`: configured soft-constraint capability |
+| `/ocs2_arm_controller/current_state` | `arms_ros2_control_msgs/msg/WbcCurrentState` | `home_joint_reference_enabled`: actual enable flag |
+
+All other WBC fields remain at their default values and have no defined meaning
+in split mode; consumers must not infer arm, body, head, or base state from them.
+Both topics use reliable transient-local QoS and publish initially and when their
+HOME field changes, so late RViz subscribers receive the current values. FSM
+feedback stays on the existing `fsm_state` topic (0 inactive/invalid, 1 HOME,
+2 HOLD, 3 OCS2, 4 MOVEJ). The button follows actual feedback and is shown only
+in OCS2; the backend also accepts CLI requests in other active FSM states, like WBC.
+
+Changing `home_joint_reference` or `home_joint_reference_id` preserves the current
+enable state. On exit the reference resets to `home_1` and enable resets to
+`activateDefault`; on re-entry the reference parameters are re-read and the same
+default enable applies. Thus an OFF command is temporary, and a configuration with
+`activateDefault=true` enables the soft reference again on the next session.
+
 ### Configuration
 
 Plugin type: `ocs2_arm_controller/Ocs2ArmController`.
@@ -90,7 +132,7 @@ Package-specific parameters:
 | Parameter | Default | When | Notes |
 |---|---|---|---|
 | `home_1` … `home_N` | — | Startup only | FSM HOME targets (require at least `home_1`). Loaded by `StateHome::init()`. |
-| `home_joint_reference` | (empty) | Runtime | Explicit soft HOME joint vector (same order as `joints`). Highest priority when non-empty. Param change applies live if already in OCS2; otherwise on next enter. On exit `q_home` resets to `home_1` (param unchanged). Requires `.info` `homeJointReference.activate=true`. Values outside URDF joint limits are rejected and the constraint stays disabled. No ON/OFF toggle (unlike WBC). |
+| `home_joint_reference` | (empty) | Runtime | Explicit soft HOME joint vector (same order as `joints`). Highest priority when non-empty. Param change applies live if already in OCS2; otherwise on next enter. On exit `q_home` resets to `home_1` (param unchanged). Requires `.info` `homeJointReference.activate=true`. Values outside URDF joint limits are rejected. Runtime ON/OFF is available through `mode_command`; changing the reference preserves the current enable state. |
 | `home_joint_reference_id` | `0` | Runtime | 1-based home index (`2` → `home_2`). Used when vector is empty; `0` → `home_1`. Param change applies live in OCS2 / on next enter from HOLD. Selected `home_N` must also pass joint-limit checks or the reference is not enabled. |
 | `robot_name` | `"cr5"` | Startup only | OCS2 files come from `{robot_name}_description` (there is no `robot_pkg` parameter) |
 | `default_gains` | (empty) | Startup only | HOME / HOLD impedance `[kp, kd]` when MIX interfaces are present |

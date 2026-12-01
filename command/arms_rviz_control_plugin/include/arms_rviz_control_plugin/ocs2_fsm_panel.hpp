@@ -74,6 +74,10 @@ private:
   void publishModeCommand(const std::string& cmd);
   void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg);
   void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);
+  void setupSplitHomeControls();
+  void refreshSplitHomeUi();
+  void onReceiveFsmState(const std_msgs::msg::Int32::SharedPtr msg);
+  bool split_home_state_received_ = false;
 
   void refreshWbcUi();
   void updateBodyComboBox();
@@ -138,6 +142,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mode_command_pub_;
   rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr capability_sub_;
   rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr state_sub_;
+  rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_state_subscriber_;
 
   // FSM UI Elements
   std::unique_ptr<QGroupBox> button_group_;
@@ -152,6 +157,7 @@ private:
 
   // WBC UI Elements
   std::unique_ptr<QWidget> wbc_container_;  // Container that shows/hides based on mode
+  std::unique_ptr<QWidget> split_home_container_;
   std::unique_ptr<QVBoxLayout> wbc_layout_;
   std::unique_ptr<QGridLayout> upper_button_layout_;
   std::unique_ptr<QHBoxLayout> body_control_layout_;

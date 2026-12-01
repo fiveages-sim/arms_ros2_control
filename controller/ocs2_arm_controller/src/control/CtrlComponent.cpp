@@ -13,6 +13,7 @@
 #include <ocs2_mpc/MPC_MRT_Interface.h>
 #include <ocs2_ros_interfaces/common/RosMsgConversions.h>
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
+#include <ocs2_mobile_manipulator/reference/HomeJointReferenceSource.h>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
@@ -821,6 +822,39 @@ namespace ocs2::mobile_manipulator
         RCLCPP_ERROR(node_->get_logger(),
                      "HOME joint reference disabled: %s",
                      reason != nullptr ? reason : "invalid home");
+    }
+
+    void CtrlComponent::setHomeJointReferenceEnabled(bool enabled)
+    {
+        if (!interface_ || !interface_->hasHomeJointReference())
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                "HOME joint reference command rejected: homeJointReference.activate is false");
+            return;
+        }
+        if (enabled)
+        {
+            const auto source = std::dynamic_pointer_cast<HomeJointReferenceSource>(
+                interface_->getReferenceManagerPtr());
+            if (!source)
+            {
+                disableHomeJointReference("HOME_JOINT_ON rejected: reference source unavailable");
+                return;
+            }
+            const auto& q_home = source->getHomeJointReference();
+            std::vector<double> joints(q_home.size());
+            for (Eigen::Index i = 0; i < q_home.size(); ++i)
+            {
+                joints[static_cast<size_t>(i)] = q_home(i);
+            }
+            if (!home_joint_ref_manager_.validateAgainstJointLimits(joints, joint_names_, node_->get_logger()))
+            {
+                disableHomeJointReference("HOME_JOINT_ON rejected: invalid current HOME reference");
+                return;
+            }
+        }
+        interface_->setHomeJointReferenceEnabled(enabled);
+        RCLCPP_INFO(node_->get_logger(), "HOME joint reference %s", enabled ? "ON" : "OFF");
     }
 
     void CtrlComponent::setHomeJointReferenceJoints(const std::vector<double>& home_joints)

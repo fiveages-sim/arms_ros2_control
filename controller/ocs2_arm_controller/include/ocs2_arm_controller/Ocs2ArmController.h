@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <deque>
+#include <mutex>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -14,6 +17,7 @@
 #include <hardware_interface/loaned_state_interface.hpp>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #include "ocs2_arm_controller/control/CtrlComponent.h"
 
@@ -21,6 +25,8 @@
 #include <arms_controller_common/FSM/FSMState.h>
 #include <arms_controller_common/CtrlInterfaces.h>
 #include "arms_ros2_control_msgs/srv/kinematics_service.hpp"
+#include "arms_ros2_control_msgs/msg/wbc_capability.hpp"
+#include "arms_ros2_control_msgs/msg/wbc_current_state.hpp"
 #include "arms_controller_common/utils/Kinematics.h"
 namespace ocs2::mobile_manipulator
 {
@@ -68,7 +74,9 @@ namespace ocs2::mobile_manipulator
 
     private:
         std::shared_ptr<FSMState> getNextState(FSMStateName stateName) const;
-        void publishCurrentFsmState() const;
+        void publishCurrentFsmState(bool active = true) const;
+        void publishHomeJointReferenceState();
+        void setHomeCommandsActive(bool active);
         void syncPoseTargetAcceptance() const;
 
         // Hardware parameters
@@ -112,6 +120,14 @@ namespace ocs2::mobile_manipulator
 
         // ROS subscriptions
         rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_command_subscription_;
+        rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mode_command_subscription_;
+        std::mutex home_command_mutex_;
+        std::deque<bool> home_commands_;
+        bool home_commands_active_{false};  // guarded by home_command_mutex_
+        rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr home_capability_publisher_;
+        rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr home_state_publisher_;
+        std::optional<bool> last_home_capability_;
+        std::optional<bool> last_home_enabled_;
         rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr fsm_state_publisher_;
         rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_subscription_;
         rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr waist_lifting_command_subscription_;

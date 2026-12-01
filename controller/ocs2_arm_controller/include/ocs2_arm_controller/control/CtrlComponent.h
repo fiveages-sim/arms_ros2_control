@@ -261,6 +261,9 @@ namespace ocs2::mobile_manipulator
         /** Exit OCS2: q_home ← home_1, enable ← activateDefault (params themselves unchanged). */
         void resetHomeJointReferenceToHome();
 
+        /** Runtime toggle; enable validates the currently applied HOME reference first. */
+        void setHomeJointReferenceEnabled(bool enabled);
+
         /** Sync URDF joint limits used to gate HOME joint soft-reference enable. */
         void updateHomeJointReferenceLimitsFromURDF(const std::string& robot_description);
 
