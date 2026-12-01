@@ -292,6 +292,7 @@ namespace arms_rviz_control_plugin
         // Avoid wait_for_service in high-rate /joint_states callbacks
         std::chrono::steady_clock::time_point last_joint_order_attempt_{};
         std::chrono::steady_clock::time_point controller_set_stable_since_{};
+        std::string last_pose_publisher_log_;
         std::string current_category_ = "all";
 
         // Control state

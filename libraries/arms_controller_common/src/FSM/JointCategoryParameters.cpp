@@ -49,13 +49,11 @@ bool jointNameMatchesCategory(const std::string& joint_name, const std::string& 
     if (category == "body")
     {
         return joint_name == "lift_joint" ||
-               joint_name.find("body") == 0 ||
-               joint_name.find("waist") == 0;
+               joint_name.find("body") == 0;
     }
     if (category == "head")
     {
-        return joint_name.find("head") == 0 ||
-               joint_name.find("neck") == 0;
+        return joint_name.find("head") == 0;
     }
     return joint_name.find(category) == 0;
 }

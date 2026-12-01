@@ -89,7 +89,7 @@ source install/setup.bash
 
 根据控制器与关节名自动出现：`全部` / `Body` / `Head` / `Left` / `Right` / `Left Hand` / `Right Hand`。  
 
-面板从当前 ROS 图里发现已经运行、名字以 `_controller` 结尾的节点，不读取 launch 传入的控制器名单，也不解析控制器 yaml。名字里带 `gripper` 的控制器，以及自适应夹爪 `hand_controller`，不在这里处理。控制器名已经对应单一类别时，它的 `joints` 全部归入该类别：`left_hand_controller` 下的关节都是左手，不再按关节名判断。头、身体、右手控制器同样处理。只有 `ocs2_wbc_controller` 和 `ocs2_arm_controller` 才读 `head_joints` / `body_joints` / `left_joints` / `right_joints`，名单里没有的关节再按名字规则分类。  
+面板从当前 ROS 图里发现已经运行、名字以 `_controller` 结尾的节点。夹爪控制器由夹爪面板处理。控制器名已经对应单一类别时，它的 `joints` 全部归入该类别：`left_hand_controller` 归左手，`right_hand_controller` 归右手，头控制器归头部，身体控制器归身体。`ocs2_wbc_controller` 和 `ocs2_arm_controller` 使用 `head_joints` / `body_joints` / `left_joints` / `right_joints`；名单之外的关节按名字规则分类：`head` 归头部，`body` / `lift_joint` 归身体，`left` / `right` 前缀归左右臂。  
 `ocs2_wbc_controller` 可覆盖 body/head/left/right；单臂无 left/right 前缀时归到 **Left**，对接 `left_target`。
 
 ### 3.2 显示单位

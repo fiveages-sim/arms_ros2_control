@@ -668,8 +668,7 @@ namespace arms_rviz_control_plugin
         std::transform(joint_name_lower.begin(), joint_name_lower.end(),
                        joint_name_lower.begin(), ::tolower);
 
-        if (joint_name_lower.find("head") != std::string::npos ||
-            joint_name_lower.find("neck") != std::string::npos)
+        if (joint_name_lower.find("head") != std::string::npos)
         {
             return "head";
         }
@@ -752,6 +751,12 @@ namespace arms_rviz_control_plugin
         if (is_right)
         {
             return "right";
+        }
+
+        if (joint_name_lower.rfind("waist", 0) == 0 ||
+            joint_name_lower.rfind("neck", 0) == 0)
+        {
+            return "";
         }
 
         // Default body; single-arm without side prefix remapped to left in initializeJoints().
@@ -1179,6 +1184,15 @@ namespace arms_rviz_control_plugin
         right_relative_publisher_.reset();
         body_relative_publisher_.reset();
 
+        const auto log_pose_publishers = [this](const std::string& message) {
+            if (message == last_pose_publisher_log_)
+            {
+                return;
+            }
+            last_pose_publisher_log_ = message;
+            RCLCPP_INFO(node_->get_logger(), "%s", message.c_str());
+        };
+
         // For left/right/body category:
         // - OCS2 mode (command == 3): use PoseStamped / relative publishers
         // - MOVEJ mode (command == 4): use joint position publisher
@@ -1191,8 +1205,7 @@ namespace arms_rviz_control_plugin
                 left_relative_publisher_ = node_->create_publisher<geometry_msgs::msg::TwistStamped>(
                     "left_target/relative", 10);
                 refreshOcs2FrameParams();
-                RCLCPP_INFO(node_->get_logger(),
-                            "Updated publishers: left_target/stamped + left_target/relative");
+                log_pose_publishers("Updated publishers: left_target/stamped + left_target/relative");
             }
             else
             {
@@ -1219,8 +1232,7 @@ namespace arms_rviz_control_plugin
                 right_relative_publisher_ = node_->create_publisher<geometry_msgs::msg::TwistStamped>(
                     "right_target/relative", 10);
                 refreshOcs2FrameParams();
-                RCLCPP_INFO(node_->get_logger(),
-                            "Updated publishers: right_target/stamped + right_target/relative");
+                log_pose_publishers("Updated publishers: right_target/stamped + right_target/relative");
             }
             else
             {
@@ -1245,8 +1257,7 @@ namespace arms_rviz_control_plugin
             body_relative_publisher_ = node_->create_publisher<geometry_msgs::msg::TwistStamped>(
                 "body_target/relative", 10);
             refreshOcs2FrameParams();
-            RCLCPP_INFO(node_->get_logger(),
-                        "Updated publishers: body_target/stamped + body_target/relative");
+            log_pose_publishers("Updated publishers: body_target/stamped + body_target/relative");
         }
         else
         {
@@ -1267,49 +1278,61 @@ namespace arms_rviz_control_plugin
 
     void JointControlPanel::updateCategoryOptions()
     {
-        category_combo_->clear();
+        const QString previous = category_combo_->currentData().toString();
+        {
+            QSignalBlocker blocker(category_combo_.get());
+            category_combo_->clear();
 
-        // Always add "" option
-        category_combo_->addItem("全部", "all");
+            category_combo_->addItem("全部", "all");
 
-        // Add available categories
-        if (available_categories_.find("body") != available_categories_.end())
-        {
-            category_combo_->addItem("Body", "body");
-        }
-        if (available_categories_.find("head") != available_categories_.end())
-        {
-            category_combo_->addItem("Head", "head");
-        }
-        if (available_categories_.find("left") != available_categories_.end())
-        {
-            category_combo_->addItem("Left", "left");
-        }
-        if (available_categories_.find("right") != available_categories_.end())
-        {
-            category_combo_->addItem("Right", "right");
-        }
-        // Add left hand and right hand categories if they exist in category_to_joints_
-        if (category_to_joints_.find("left_hand") != category_to_joints_.end() &&
-            !category_to_joints_["left_hand"].empty())
-        {
-            category_combo_->addItem("Left Hand", "left_hand");
-            available_categories_.insert("left_hand");
-        }
-        if (category_to_joints_.find("right_hand") != category_to_joints_.end() &&
-            !category_to_joints_["right_hand"].empty())
-        {
-            category_combo_->addItem("Right Hand", "right_hand");
-            available_categories_.insert("right_hand");
-        }
+            if (available_categories_.find("body") != available_categories_.end())
+            {
+                category_combo_->addItem("Body", "body");
+            }
+            if (available_categories_.find("head") != available_categories_.end())
+            {
+                category_combo_->addItem("Head", "head");
+            }
+            if (available_categories_.find("left") != available_categories_.end())
+            {
+                category_combo_->addItem("Left", "left");
+            }
+            if (available_categories_.find("right") != available_categories_.end())
+            {
+                category_combo_->addItem("Right", "right");
+            }
+            if (category_to_joints_.find("left_hand") != category_to_joints_.end() &&
+                !category_to_joints_["left_hand"].empty())
+            {
+                category_combo_->addItem("Left Hand", "left_hand");
+                available_categories_.insert("left_hand");
+            }
+            if (category_to_joints_.find("right_hand") != category_to_joints_.end() &&
+                !category_to_joints_["right_hand"].empty())
+            {
+                category_combo_->addItem("Right Hand", "right_hand");
+                available_categories_.insert("right_hand");
+            }
 
-        // Set default to first item
-        if (category_combo_->count() > 0)
-        {
-            category_combo_->setCurrentIndex(0);
-            current_category_ = category_combo_->currentData().toString().toStdString();
+            int index = 0;
+            if (!previous.isEmpty())
+            {
+                for (int i = 0; i < category_combo_->count(); ++i)
+                {
+                    if (category_combo_->itemData(i).toString() == previous)
+                    {
+                        index = i;
+                        break;
+                    }
+                }
+            }
+            if (category_combo_->count() > 0)
+            {
+                category_combo_->setCurrentIndex(index);
+                current_category_ = category_combo_->currentData().toString().toStdString();
+            }
+        }
         refreshHeadCouplingParameters();
-        }
     }
 
     bool JointControlPanel::hasControllerForCategory(const std::string& category)
@@ -2692,6 +2715,10 @@ namespace arms_rviz_control_plugin
                 return;
             }
             std::lock_guard<std::mutex> lock(frame_id_mutex_);
+            const std::string previous_base = ocs2_base_frame_;
+            const std::string previous_left = left_ee_frame_;
+            const std::string previous_right = right_ee_frame_;
+            const std::string previous_body = body_frame_;
             if (param_client->has_parameter("base_frame"))
             {
                 ocs2_base_frame_ = param_client->get_parameter<std::string>("base_frame");
@@ -2707,6 +2734,11 @@ namespace arms_rviz_control_plugin
             if (param_client->has_parameter("body_frame"))
             {
                 body_frame_ = param_client->get_parameter<std::string>("body_frame");
+            }
+            if (previous_base == ocs2_base_frame_ && previous_left == left_ee_frame_ &&
+                previous_right == right_ee_frame_ && previous_body == body_frame_)
+            {
+                return;
             }
             RCLCPP_INFO(node_->get_logger(),
                         "OCS2 frames from %s: base='%s' left_ee='%s' right_ee='%s' body='%s'",
@@ -3263,7 +3295,6 @@ namespace arms_rviz_control_plugin
                     {
                         category_combo_->setCurrentIndex(i);
                         current_category_ = "left";
-                        updatePublisher();
                         break;
                     }
                 }
