@@ -1,7 +1,6 @@
 #pragma once
 
 #include <memory>
-#include <array>
 #include <QLabel>
 #include <QHBoxLayout>
 #include <QGroupBox>
@@ -29,7 +28,6 @@
 #include <std_msgs/msg/string.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
-#include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <arms_ros2_control_msgs/msg/wbc_current_state.hpp>
 #include <arms_controller_common/utils/JointLimitsManager.h>
@@ -101,7 +99,16 @@ namespace arms_rviz_control_plugin
         void updatePanelVisibility();
         void publishJointPositions();
         void updateJointValuesFromState();
-        std::string classifyJoint(const std::string& joint_name);
+        struct JointCategoryOverrides
+        {
+            std::map<std::string, std::string> joints;
+            std::set<std::string> exhaustive_categories;
+        };
+
+        std::string classifyJoint(const std::string& joint_name) const;
+        JointCategoryOverrides loadJointCategoryOverrides() const;
+        std::string resolveJointCategory(const std::string& joint_name,
+                                         const JointCategoryOverrides& overrides) const;
         void updateJointVisibility();
         std::string getControllerNameForCategory(const std::string& category);
         std::string getWaistControllerName() const;
@@ -126,8 +133,8 @@ namespace arms_rviz_control_plugin
         void publishWaistTurning(double value);
         void publishWaistPhi(double value);
 
-        // UI 单位成对：米+弧度 / 厘米+角度；内部与 ROS 始终为 m、rad
-        // 末端位姿 XYZ/RPY 继续使用下列换算；普通关节使用类型感知接口
+        // UI pairs: m+rad / cm+deg; internal+ROS stay m, rad
+        // EE XYZ/RPY use the converters below; joints use type-aware APIs
         double toDisplayAngle(double radians) const;
         double fromDisplayAngle(double display_value) const;
         double toDisplayLength(double meters) const;
@@ -140,12 +147,12 @@ namespace arms_rviz_control_plugin
         double getJointSpinboxSiValue(size_t index) const;
         void applyDisplayUnitToJointSpinboxes();
         bool isPoseTargetCommand() const;
-        /** OCS2 + Body + BODY_TRACKING：显示身体笛卡尔位姿 UI */
+        /** Show body Cartesian pose UI for OCS2 Body + BODY_TRACKING */
         bool isBodyTrackingPoseMode() const;
         void applyDisplayUnitToPoseSpinboxes(
             std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes);
 
-        // 绝对：米/弧度 → xyz+四元数；厘米/角度 → xyz+RPY（OrientZYX）；相对始终 xyz+RPY
+        // Absolute m/rad -> xyz+quat; cm/deg -> xyz+RPY (OrientZYX); relative always xyz+RPY
         bool useAbsoluteRpyUi() const { return !use_relative_pose_ && use_cm_deg_; }
         void setArmPoseSpinboxesFromPose(
             std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes,
@@ -182,16 +189,16 @@ namespace arms_rviz_control_plugin
 
         void updateWaistControlsVisibility(bool visible);
 
-        /** MOVEJ / 腰部关节目标回填（Float64MultiArray current_target_joint） */
+        /** MOVEJ / waist joint target fill-back (Float64MultiArray current_target_joint) */
         void onBodyCurrentTargetReceived(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
 
         void refreshWaistEnabledState();
 
-        // 读取指定 UI 分类对应控制器的 joints 参数，用作该分类的显示/发送顺序。
+        // Read controller joints param for a UI category (display/send order).
         std::vector<std::string> getControllerJointOrderForCategory(const std::string& category) const;
 
-        // 按控制器提供的关节顺序重排面板内部 joint_names_；
-        // 没有控制器顺序的分类保持原来的 joint_states 顺序。
+        // Reorder joint_names_ by controller joint order;
+        // categories without controller order keep joint_states order.
         std::vector<std::string> reorderJointsByControllerOrder(
             const std::vector<std::string>& old_order,
             const std::map<std::string, std::string>& joint_to_category,
@@ -252,7 +259,7 @@ namespace arms_rviz_control_plugin
         std::unique_ptr<QHBoxLayout> category_layout_;
         std::unique_ptr<QComboBox> category_combo_;
         std::unique_ptr<QComboBox> display_unit_combo_;
-        // OCS2 位姿类型 / 发送后保持：放在发送按钮上方
+        // OCS2 pose mode / hold-after-send: above send button
         std::unique_ptr<QVBoxLayout> ocs2_pose_send_layout_;
         std::unique_ptr<QHBoxLayout> pose_mode_row_layout_;
         std::unique_ptr<QLabel> pose_mode_label_;
@@ -264,14 +271,14 @@ namespace arms_rviz_control_plugin
         std::vector<std::unique_ptr<QLabel>> joint_labels_;
         std::vector<std::unique_ptr<QDoubleSpinBox>> joint_spinboxes_;
 
-        // OCS2 末端：绝对米/弧度 xyz+qx/qy/qz/qw（7）；绝对厘米/角度与相对复用前 6 为 xyz+rpy，隐藏 qw
+        // OCS2 EE: abs m/rad xyz+quat (7); abs cm/deg and relative reuse first 6 as xyz+rpy, hide qw
         std::vector<std::unique_ptr<QVBoxLayout>> left_arm_row_layouts_;
         std::vector<std::unique_ptr<QLabel>> left_arm_labels_;
         std::vector<std::unique_ptr<QDoubleSpinBox>> left_arm_spinboxes_;
         std::vector<std::unique_ptr<QVBoxLayout>> right_arm_row_layouts_;
         std::vector<std::unique_ptr<QLabel>> right_arm_labels_;
         std::vector<std::unique_ptr<QDoubleSpinBox>> right_arm_spinboxes_;
-        // BODY_TRACKING 下身体笛卡尔位姿（同构）
+        // Body Cartesian pose under BODY_TRACKING (same layout)
         std::vector<std::unique_ptr<QVBoxLayout>> body_pose_row_layouts_;
         std::vector<std::unique_ptr<QLabel>> body_pose_labels_;
         std::vector<std::unique_ptr<QDoubleSpinBox>> body_pose_spinboxes_;
@@ -283,15 +290,15 @@ namespace arms_rviz_control_plugin
         std::map<std::string, std::string> joint_to_category_; // joint_name -> category
         std::map<std::string, std::vector<size_t>> category_to_joints_; // category -> joint indices
         bool joints_initialized_ = false;
-        // 无 left/right 前缀的单臂：归到 left，走 left_target
+        // Single-arm without left/right prefix -> left / left_target
         bool single_arm_mode_ = false;
-        // true = 厘米+角度；false = 米+弧度
+        // true = cm+deg; false = m+rad
         bool use_cm_deg_ = false;
         // absolute | relative_base | relative_ee
         std::string pose_mode_ = "absolute";
         bool use_relative_pose_ = false;  // true if pose_mode_ starts with relative_
         bool relative_keep_input_ = false;  // false = clear after send (default)
-        // 避免在 /joint_states 高频回调中反复 wait_for_service 卡住 RViz
+        // Avoid wait_for_service in high-rate /joint_states callbacks
         std::chrono::steady_clock::time_point last_joint_order_attempt_{};
         std::string current_category_ = "all";
 

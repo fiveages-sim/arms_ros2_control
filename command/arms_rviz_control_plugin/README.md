@@ -88,6 +88,8 @@ source install/setup.bash
 ### 3.1 分类
 
 根据控制器与关节名自动出现：`全部` / `Body` / `Head` / `Left` / `Right` / `Left Hand` / `Right Hand`。  
+
+**优先读** `ros2_controllers.yaml` 里控制器参数：`head_joints` / `body_joints` / `left_joints` / `right_joints`（以及独立的 `head_*` / `body_*` 控制器的 `joints`）。某一类名单非空时，该类只包含名单中的关节；名字对上但没进名单的关节会告警并排除出该类分体话题，不会再落到 Body。名单未配置时回退名字启发式：`head`/`neck` → Head，`waist`/`body` → Body，`left`/`right` → 臂。  
 `ocs2_wbc_controller` 可覆盖 body/head/left/right；单臂无 left/right 前缀时归到 **Left**，对接 `left_target`。
 
 ### 3.2 显示单位
