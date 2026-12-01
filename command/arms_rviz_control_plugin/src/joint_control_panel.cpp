@@ -2947,16 +2947,30 @@ namespace arms_rviz_control_plugin
         if (discovered.empty())
         {
             available_controllers_.clear();
+            controller_set_stable_since_ = {};
             if (status_label_)
             {
                 status_label_->setText("等待控制器出现...");
             }
             return;
         }
-        if (discovered != available_controllers_)
+        if (discovered != available_controllers_ ||
+            controller_set_stable_since_.time_since_epoch().count() == 0)
         {
-            available_controllers_ = discovered;
-            refreshDiscoveredControllers();
+            if (discovered != available_controllers_)
+            {
+                available_controllers_ = discovered;
+                refreshDiscoveredControllers();
+            }
+            controller_set_stable_since_ = now;
+            if (status_label_)
+            {
+                status_label_->setText("等待控制器列表稳定...");
+            }
+            return;
+        }
+        if (now - controller_set_stable_since_ < std::chrono::seconds(8))
+        {
             if (status_label_)
             {
                 status_label_->setText("等待控制器列表稳定...");

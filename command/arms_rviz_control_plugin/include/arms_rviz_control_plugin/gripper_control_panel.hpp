@@ -8,6 +8,8 @@
 #include <QDoubleSpinBox>
 #include <QTimer>
 
+#include <chrono>
+
 #include <string>
 #include <vector>
 #include <map>
@@ -84,6 +86,8 @@ namespace arms_rviz_control_plugin
         std::vector<std::string> hand_controllers_;
         std::vector<std::string> observed_gripper_controllers_;
         std::unique_ptr<QTimer> gripper_poll_timer_;
+        std::chrono::steady_clock::time_point gripper_poll_started_{};
+        std::chrono::steady_clock::time_point gripper_one_side_since_{};
 
         bool left_gripper_open_ = false;
         bool right_gripper_open_ = false; // Right arm gripper state

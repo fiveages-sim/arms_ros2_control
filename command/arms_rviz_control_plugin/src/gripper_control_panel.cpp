@@ -43,18 +43,29 @@ namespace arms_rviz_control_plugin
         connect(gripper_poll_timer_.get(), &QTimer::timeout, this,
                 [this]() { pollGripperControllers(); });
         gripper_poll_timer_->start(500);
+        gripper_poll_started_ = std::chrono::steady_clock::now();
         pollGripperControllers();
     }
 
     void GripperControlPanel::pollGripperControllers()
     {
-        if (!node_ || !hand_controllers_.empty())
+        if (!node_)
         {
             return;
         }
 
+        const auto stop_poll = [this]() {
+            if (gripper_poll_timer_)
+            {
+                gripper_poll_timer_->stop();
+            }
+        };
+        const auto now = std::chrono::steady_clock::now();
+
         std::vector<std::string> found;
         const std::string suffix = "_controller";
+        bool has_left = false;
+        bool has_right = false;
         for (const auto& full_name : node_->get_node_names())
         {
             const auto slash = full_name.find_last_of('/');
@@ -75,12 +86,19 @@ namespace arms_rviz_control_plugin
                 continue;
             }
             found.push_back(name);
+            has_left = has_left || lower.find("left") != std::string::npos;
+            has_right = has_right || lower.find("right") != std::string::npos;
         }
         std::sort(found.begin(), found.end());
         found.erase(std::unique(found.begin(), found.end()), found.end());
+
         if (found.empty())
         {
             observed_gripper_controllers_.clear();
+            if (now - gripper_poll_started_ > std::chrono::seconds(30))
+            {
+                stop_poll();
+            }
             return;
         }
         if (found != observed_gripper_controllers_)
@@ -88,18 +106,32 @@ namespace arms_rviz_control_plugin
             observed_gripper_controllers_ = found;
             return;
         }
+        if (found == hand_controllers_)
+        {
+            const bool both_sides = has_left && has_right;
+            const bool single_named = !has_left && !has_right;
+            if (both_sides || single_named ||
+                (gripper_one_side_since_.time_since_epoch().count() != 0 &&
+                 now - gripper_one_side_since_ > std::chrono::seconds(8)))
+            {
+                stop_poll();
+            }
+            return;
+        }
 
         hand_controllers_ = found;
-        if (gripper_poll_timer_)
-        {
-            gripper_poll_timer_->stop();
-        }
         determineControllerMapping();
         is_dual_arm_mode_ = !left_controller_name_.empty() && !right_controller_name_.empty();
         updateButtonVisibility();
         createTargetCommandPublishers();
         createTargetCommandSubscriptions();
         createToolControlUi();
+        if ((has_left && has_right) || (!has_left && !has_right))
+        {
+            stop_poll();
+            return;
+        }
+        gripper_one_side_since_ = now;
     }
 
     void GripperControlPanel::load(const rviz_common::Config& config)

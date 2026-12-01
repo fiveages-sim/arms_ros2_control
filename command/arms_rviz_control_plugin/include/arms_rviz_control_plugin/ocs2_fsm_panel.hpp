@@ -14,6 +14,7 @@
 #include <QFrame>
 #include <QMetaObject>
 #include <QTimer>
+#include <chrono>
 
 #include <rviz_common/panel.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -75,6 +76,7 @@ private:
   void pollWbcController();
   void enableWbcControls();
   std::unique_ptr<QTimer> wbc_poll_timer_;
+  std::chrono::steady_clock::time_point wbc_poll_started_{};
   void publishModeCommand(const std::string& cmd);
   void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg);
   void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);

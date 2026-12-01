@@ -393,6 +393,7 @@ namespace arms_rviz_control_plugin
         wbc_poll_timer_ = std::make_unique<QTimer>(this);
         connect(wbc_poll_timer_.get(), &QTimer::timeout, this, [this]() { pollWbcController(); });
         wbc_poll_timer_->start(500);
+        wbc_poll_started_ = std::chrono::steady_clock::now();
         pollWbcController();
 
         // Create FSM command publisher
@@ -409,6 +410,18 @@ namespace arms_rviz_control_plugin
     {
         if (!node_ || wbc_available_)
         {
+            if (wbc_poll_timer_)
+            {
+                wbc_poll_timer_->stop();
+            }
+            return;
+        }
+        if (std::chrono::steady_clock::now() - wbc_poll_started_ > std::chrono::seconds(30))
+        {
+            if (wbc_poll_timer_)
+            {
+                wbc_poll_timer_->stop();
+            }
             return;
         }
         for (const auto& full_name : node_->get_node_names())
