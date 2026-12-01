@@ -20,7 +20,7 @@
 | 控制权仲裁 | 同一通道同一时刻只允许一个来源写；RViz 拖动优先，松手自动交还 |
 | 摇杆/键盘 | `control_input` 速度流，按 `linear_scale` / `angular_scale` 放大 |
 | VR 遥操作 | 普通模式相对映射 + 全身模式骨架绝对映射，共用一份状态 |
-| 状态上报 | `/teleop/mode_state`（`Reliable` + `TransientLocal`），供 HUD / 灵巧手读取 |
+| 状态上报 | `teleop/mode_state`（`Reliable` + `TransientLocal`），供 HUD / 灵巧手读取 |
 
 ## 目标话题
 
@@ -34,6 +34,8 @@
 | 双臂合成 | — | `dual_target/stamped`（`nav_msgs/Path`） |
 
 全部为相对名，靠节点命名空间隔离多机器人。
+
+VR/光学/镜像输入（如 `teleop/left_ee_pose`、`teleop/controller_state`、`teleop/optical_r0_*`、`teleop/mirror_mode`）同样使用相对名，跟随 ATM 节点命名空间。
 
 ## 构建与测试
 

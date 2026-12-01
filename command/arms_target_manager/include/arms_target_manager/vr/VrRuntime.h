@@ -6,7 +6,7 @@
 //   Rebaser          唯一的 TF 换算入口与机器人锚点建立入口；
 //   OpticalHandshake 可选的光学 R0 协议（请求位 → 合同帧），只回答“什么时候可以对齐”。
 //
-// 输入：TF、目标台账、手臂状态、/teleop/optical_r0_* 三个话题。
+// 输入：TF、目标台账、手臂状态、teleop/optical_r0_* 三个话题。
 // 输出：锚点、平滑后的目标位姿、合同帧事件回调。
 // 注意：
 //   * 这三个类都不持有模式锁存——模式迁移只在 Session 里发生；
@@ -190,9 +190,9 @@ namespace arms_ros2_control::command::vr
      * @brief 可选的光学 R0 握手协议。
      *
      * 协议（与头显侧 fa-py 约定）：
-     *   `/teleop/optical_r0_caps`    对端能力位（bit0 = 支持本协议），transient_local；
-     *   `/teleop/optical_r0_request` 本节点请求位（bit0 = 左手柄、bit1 = 右手柄、3 = 两侧）；
-     *   `/teleop/optical_r0_ready`   对端就绪位，每请求一帧、消费即失效。
+     *   `teleop/optical_r0_caps`    对端能力位（bit0 = 支持本协议），transient_local；
+     *   `teleop/optical_r0_request` 本节点请求位（bit0 = 左手柄、bit1 = 右手柄、3 = 两侧）；
+     *   `teleop/optical_r0_ready`   对端就绪位，每请求一帧、消费即失效。
      *
      * 本类只做三件事：维护请求位、判定合同帧/超时、把结果回调出去。
      * 它**不碰**任何模式锁存或手臂状态——对齐动作由 Session 执行。

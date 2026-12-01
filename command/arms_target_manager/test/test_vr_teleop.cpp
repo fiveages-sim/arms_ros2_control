@@ -38,6 +38,7 @@
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/string.hpp>
 
+#include <arms_ros2_control_msgs/msg/teleop_mode_state.hpp>
 #include <arms_ros2_control_msgs/msg/wbc_capability.hpp>
 #include <arms_ros2_control_msgs/msg/wbc_current_state.hpp>
 
@@ -120,11 +121,12 @@ namespace
          *        （ocs2_arm_controller = 分体双臂，ocs2_wbc_controller = 全身）
          */
         explicit TeleopHarness(std::vector<std::string> active_controllers =
-                                   {"ocs2_arm_controller"})
+                                   {"ocs2_arm_controller"},
+                               const std::string& node_namespace = "/")
             : executor_(makeExecutor())
         {
-            sut_ = rclcpp::Node::make_shared("vr_teleop_sut");
-            io_ = rclcpp::Node::make_shared("vr_teleop_io");
+            sut_ = rclcpp::Node::make_shared("vr_teleop_sut", node_namespace);
+            io_ = rclcpp::Node::make_shared("vr_teleop_io", node_namespace);
             executor_->add_node(sut_);
             executor_->add_node(io_);
 
@@ -332,6 +334,9 @@ namespace
         [[nodiscard]] geometry_msgs::msg::Pose baseTarget() const { return base_target_; }
         [[nodiscard]] geometry_msgs::msg::Twist cmdVel() const { return cmd_vel_; }
         [[nodiscard]] double gripperPercent() const { return gripper_percent_; }
+        [[nodiscard]] bool modeStateReceived() const { return mode_state_received_; }
+        [[nodiscard]] bool modeStateEnabled() const { return mode_state_enabled_; }
+        [[nodiscard]] bool modeStateUpdate() const { return mode_state_update_; }
 
         [[nodiscard]] VrTeleopHandler* controller() { return vr_.get(); }
         [[nodiscard]] ArmsTargetManager* manager() { return manager_.get(); }
@@ -418,32 +423,32 @@ namespace
         void buildFakeDevices()
         {
             left_hand_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/left_ee_pose", 10);
+                "teleop/left_ee_pose", 10);
             right_hand_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/right_ee_pose", 10);
+                "teleop/right_ee_pose", 10);
             sticks_pub_ = io_->create_publisher<geometry_msgs::msg::Twist>(
-                "/teleop/thumbstick_axes", 10);
+                "teleop/thumbstick_axes", 10);
             triggers_pub_ = io_->create_publisher<geometry_msgs::msg::Twist>(
-                "/teleop/trigger_values", 10);
+                "teleop/trigger_values", 10);
             button_pub_ = io_->create_publisher<std_msgs::msg::Int32>(
-                "/teleop/controller_state", 10);
+                "teleop/controller_state", 10);
 
             pelvis_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/body_pelvis_pose", 10);
+                "teleop/body_pelvis_pose", 10);
             spine3_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/body_spine3_pose", 10);
+                "teleop/body_spine3_pose", 10);
             body_head_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/body_head_pose", 10);
+                "teleop/body_head_pose", 10);
             left_shoulder_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/body_left_shoulder_pose", 10);
+                "teleop/body_left_shoulder_pose", 10);
             right_shoulder_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/body_right_shoulder_pose", 10);
+                "teleop/body_right_shoulder_pose", 10);
             left_body_hand_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/body_left_hand_pose", 10);
+                "teleop/body_left_hand_pose", 10);
             right_body_hand_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/body_right_hand_pose", 10);
+                "teleop/body_right_hand_pose", 10);
             footprint_pub_ = io_->create_publisher<geometry_msgs::msg::Pose>(
-                "/teleop/human_footprint_pose", 10);
+                "teleop/human_footprint_pose", 10);
 
             left_measured_pub_ = io_->create_publisher<geometry_msgs::msg::PoseStamped>(
                 "left_current_pose", 10);
@@ -451,6 +456,16 @@ namespace
                 "right_current_pose", 10);
             body_measured_pub_ = io_->create_publisher<geometry_msgs::msg::PoseStamped>(
                 "body_current_pose", 10);
+
+            // 模式锁存反馈（相对名）：验证 ATM 的所有遥操话题都跟随节点命名空间。
+            mode_state_sub_ = io_->create_subscription<arms_ros2_control_msgs::msg::TeleopModeState>(
+                "teleop/mode_state", rclcpp::QoS(1).reliable().transient_local(),
+                [this](const arms_ros2_control_msgs::msg::TeleopModeState::ConstSharedPtr& msg)
+                {
+                    mode_state_received_ = true;
+                    mode_state_enabled_ = msg->enabled;
+                    mode_state_update_ = msg->update_mode;
+                });
         }
 
         void buildFakeController(std::vector<std::string> active_controllers)
@@ -694,6 +709,7 @@ namespace
         rclcpp::Subscription<geometry_msgs::msg::Pose>::SharedPtr base_target_sub_;
         rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
         rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr gripper_percent_sub_;
+        rclcpp::Subscription<arms_ros2_control_msgs::msg::TeleopModeState>::SharedPtr mode_state_sub_;
 
         geometry_msgs::msg::Pose left_target_;
         geometry_msgs::msg::Pose right_target_;
@@ -708,6 +724,9 @@ namespace
         int base_count_{0};
         int cmd_vel_count_{0};
         int gripper_count_{0};
+        bool mode_state_received_{false};
+        bool mode_state_enabled_{false};
+        bool mode_state_update_{false};
     };
 } // namespace
 
@@ -739,6 +758,27 @@ TEST(VrTeleop, LeftHandAutoEnablesButStorageSendsNoTarget)
     harness.sendHand(Side::Left, 0.25, 0.0, 0.0);
     harness.spin(120);
     EXPECT_EQ(harness.leftTargets(), 0);
+}
+
+// =============================================================================
+// 命名空间：所有遥操话题都必须是相对名
+// =============================================================================
+
+TEST(VrTeleop, TeleopTopicsFollowNodeNamespace)
+{
+    // 两个节点都放进 /robot_a：假设备只发相对话题，ATM 也只用相对话题订阅，
+    // 如果还残留绝对 /teleop/*，手柄位姿收不到、模式锁存不会变成 enabled。
+    TeleopHarness harness({"ocs2_arm_controller"}, "/robot_a");
+
+    harness.sendMeasured(Side::Left, 0.40, 0.0, 0.50);
+    harness.sendMeasured(Side::Right, 0.40, 0.0, 0.50);
+    harness.sendHand(Side::Left, 0.0, 0.0, 0.0);
+    ASSERT_TRUE(harness.waitFor([&] { return harness.modeStateEnabled(); }));
+
+    // 事件总线（controller_state）同样走相对名：/robot_a 下更新态切换必须闭环。
+    harness.publishFsm(kFsmOcs2);
+    harness.sendButton(kEvUpdate);
+    ASSERT_TRUE(harness.waitFor([&] { return harness.modeStateUpdate(); }));
 }
 
 // =============================================================================

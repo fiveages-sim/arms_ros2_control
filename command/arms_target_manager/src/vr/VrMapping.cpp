@@ -699,7 +699,7 @@ namespace arms_ros2_control::command::vr
         head_src_to_ee_ = rotationFromRpyDeg(deps_.options.head_src_to_ee_rpy_deg);
 
         RCLCPP_INFO(node()->get_logger(),
-                    "🕹️🦴 全身映射已就绪：/teleop/body_* + /teleop/human_footprint_pose；"
+                    "🕹️🦴 全身映射已就绪：teleop/body_* + teleop/human_footprint_pose；"
                     "末端源=body_%s，尺度[身长/肩宽/臂长]=%.2f/%.2f/%.2f",
                     deps_.options.ee_source.c_str(),
                     deps_.options.body_length_scale,
@@ -714,7 +714,7 @@ namespace arms_ros2_control::command::vr
         {
             RCLCPP_WARN_THROTTLE(
                 node()->get_logger(), *node()->get_clock(), 3000,
-                "🕹️🦴 等待 /teleop/human_footprint_pose"
+                "🕹️🦴 等待 teleop/human_footprint_pose"
                 "（确认全身追踪已开启、骨盆/双踝/双足数据齐备）");
             return false;
         }

@@ -15,7 +15,7 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 
 **分工**：改模式发修改链路；看当前模式只订反馈链路。灵巧手 / UI **不要**把 `teleop/controller_state` 当模式源。修改与反馈均为**相对话题**，落在机器人 namespace下（如 `/robot_a/teleop/...`），同场景多机互不串扰。
 
-> 注意：ATM 的 VR/光学/镜像输入当前仍订阅根命名空间绝对话题 `/teleop/*`（见 `VrInput.cpp`、`VrRuntime.cpp`、`VrSession.cpp`）；`teleop/mode_state` 反馈为相对话题。多机命名空间部署时事件总线修改链路暂不会跨 ns 到达 ATM，统一命名空间留待后续任务。
+> ATM 内所有遥操话题（VR 设备、光学 R0、镜像锁存、`teleop/mode_state` 反馈）均为**相对名**，跟随节点命名空间；多机部署时各机器人各自一个 ns 即可互不串扰。
 
 ### `Inputs`（msg）
 

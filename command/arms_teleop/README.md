@@ -143,7 +143,7 @@ ros2 run arms_teleop keyboard_teleop --ros-args -p discrete_key_stale_ms:=350
 
 ## 5. 脚踏板遥操
 
-`foot_pedal_teleop` 读取一个 Linux evdev 键盘设备，向相对话题 `teleop/controller_state` 发布与 VR 面键相同的 `std_msgs/Int32` 事件流（**修改链路**）。须与目标机器人的 ATM **同命名空间**（如 `--ros-args -r __ns:=/robot_a`），多机同场景互不串扰。FSM / 遥操开关由 ATM 的 `VrTeleopHandler` 统一处理；本节点**不**发布模式快照，也**不**发 `fsm_command`。目前 ATM 对 VR 事件仍订阅根命名空间绝对话题 `/teleop/controller_state`，多机命名空间统一留待后续任务。
+`foot_pedal_teleop` 读取一个 Linux evdev 键盘设备，向相对话题 `teleop/controller_state` 发布与 VR 面键相同的 `std_msgs/Int32` 事件流（**修改链路**）。须与目标机器人的 ATM **同命名空间**（如 `--ros-args -r __ns:=/robot_a`），多机同场景互不串扰。FSM / 遥操开关由 ATM 的 `VrTeleopHandler` 统一处理；本节点**不**发布模式快照，也**不**发 `fsm_command`。
 
 踩踏改镜像 / UPDATE / 单臂 pause 后，当前语义从同命名空间下 ATM 反馈话题 `teleop/mode_state`（`TeleopModeState`，`Reliable` + `TransientLocal`）读取（**反馈链路**）。与 VR 面键、未来外骨骼共用同一对链路；勿在脚踏节点旁路再发一份模式状态。
 

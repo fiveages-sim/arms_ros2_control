@@ -708,7 +708,7 @@ namespace arms_ros2_control::command::vr
               }})
     {
         mirror_latch_ = node_->create_publisher<std_msgs::msg::Bool>(
-            "/teleop/mirror_mode", rclcpp::QoS(1).transient_local());
+            "teleop/mirror_mode", rclcpp::QoS(1).transient_local());
     }
 
     void VrSession::bind(Deps deps)
@@ -1443,8 +1443,8 @@ namespace arms_ros2_control::command::vr
         {
             RCLCPP_WARN(node_->get_logger(),
                         "🔘 [case 30] 拒绝进入全身遥操作：缺少骨架数据（%s）。"
-                        "请在头显中开启全身追踪，确认 /teleop/body_* 与 "
-                        "/teleop/human_footprint_pose 稳定发布后重试",
+                        "请在头显中开启全身追踪，确认 teleop/body_* 与 "
+                        "teleop/human_footprint_pose 稳定发布后重试",
                         joinNames(missing).c_str());
             return;
         }

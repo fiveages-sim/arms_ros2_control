@@ -75,16 +75,16 @@ namespace arms_ros2_control::command::vr
         using Int32Msg = std_msgs::msg::Int32;
 
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/left_ee_pose", 10,
+            "teleop/left_ee_pose", 10,
             [this](const PoseMsg::SharedPtr msg) { handleHand(Side::Left, msg); }));
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/right_ee_pose", 10,
+            "teleop/right_ee_pose", 10,
             [this](const PoseMsg::SharedPtr msg) { handleHand(Side::Right, msg); }));
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/head_pose", 10,
+            "teleop/head_pose", 10,
             [this](const PoseMsg::SharedPtr msg) { handleHead(msg); }));
         subscriptions_.push_back(node_->create_subscription<Int32Msg>(
-            "/teleop/controller_state", 10,
+            "teleop/controller_state", 10,
             [this](const Int32Msg::SharedPtr msg)
             {
                 if (callbacks_.on_button && msg)
@@ -93,10 +93,10 @@ namespace arms_ros2_control::command::vr
                 }
             }));
         subscriptions_.push_back(node_->create_subscription<TwistMsg>(
-            "/teleop/thumbstick_axes", 10,
+            "teleop/thumbstick_axes", 10,
             [this](const TwistMsg::SharedPtr msg) { handleSticks(msg); }));
         subscriptions_.push_back(node_->create_subscription<TwistMsg>(
-            "/teleop/trigger_values", 10,
+            "teleop/trigger_values", 10,
             [this](const TwistMsg::SharedPtr msg) { handleTriggers(msg); }));
         subscriptions_.push_back(node_->create_subscription<PoseStampedMsg>(
             "head_current_pose", 10,
@@ -110,10 +110,10 @@ namespace arms_ros2_control::command::vr
 
         // 骨架：骨盆/双肩只落库，不转发（映射只按需读 InputHub）。
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/body_pelvis_pose", 10,
+            "teleop/body_pelvis_pose", 10,
             [this](const PoseMsg::SharedPtr msg) { handleJoint(Joint::Pelvis, msg); }));
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/body_spine3_pose", 10,
+            "teleop/body_spine3_pose", 10,
             [this](const PoseMsg::SharedPtr msg)
             {
                 handleJoint(Joint::Spine3, msg);
@@ -123,7 +123,7 @@ namespace arms_ros2_control::command::vr
                 }
             }));
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/body_head_pose", 10,
+            "teleop/body_head_pose", 10,
             [this](const PoseMsg::SharedPtr msg)
             {
                 handleJoint(Joint::Head, msg);
@@ -133,15 +133,15 @@ namespace arms_ros2_control::command::vr
                 }
             }));
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/body_left_shoulder_pose", 10,
+            "teleop/body_left_shoulder_pose", 10,
             [this](const PoseMsg::SharedPtr msg) { handleJoint(Joint::ShoulderLeft, msg); }));
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/body_right_shoulder_pose", 10,
+            "teleop/body_right_shoulder_pose", 10,
             [this](const PoseMsg::SharedPtr msg) { handleJoint(Joint::ShoulderRight, msg); }));
 
         const std::string suffix = ee_source_ == "wrist" ? "wrist" : "hand";
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/body_left_" + suffix + "_pose", 10,
+            "teleop/body_left_" + suffix + "_pose", 10,
             [this](const PoseMsg::SharedPtr msg)
             {
                 handleJoint(Joint::HandLeft, msg);
@@ -151,7 +151,7 @@ namespace arms_ros2_control::command::vr
                 }
             }));
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/body_right_" + suffix + "_pose", 10,
+            "teleop/body_right_" + suffix + "_pose", 10,
             [this](const PoseMsg::SharedPtr msg)
             {
                 handleJoint(Joint::HandRight, msg);
@@ -161,7 +161,7 @@ namespace arms_ros2_control::command::vr
                 }
             }));
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
-            "/teleop/human_footprint_pose", 10,
+            "teleop/human_footprint_pose", 10,
             [this](const PoseMsg::SharedPtr msg) { handleFootprint(msg); }));
 
         RCLCPP_INFO(node_->get_logger(),

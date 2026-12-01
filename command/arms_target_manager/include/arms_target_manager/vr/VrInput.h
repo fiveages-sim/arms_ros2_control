@@ -2,13 +2,13 @@
 // VrInput.h - VR 设备输入层：订阅采集、动作路由、夹爪控制。
 //
 // 角色：
-//   DeviceInput  把 /teleop/* 全部设备话题收进来，写 InputHub（唯一输入真值），
+//   DeviceInput  把 teleop/* 全部设备话题收进来，写 InputHub（唯一输入真值），
 //                再按需转发给上层；上层只看到值，不看到消息类型。
 //   ActionRouter 把「动作」变成一次状态变更。编号→动作的翻译在 core/Action.h，
 //                模式允许性在 VrSession::allows，这里只负责执行。
 //   Gripper      夹爪/灵巧手命令出口（比例与开关两种模式 + 接管点逻辑）。
 //
-// 输入：/teleop/{left,right}_ee_pose、head_pose、controller_state、thumbstick_axes、
+// 输入：teleop/{left,right}_ee_pose、head_pose、controller_state、thumbstick_axes、
 //       trigger_values、body_*、human_footprint_pose、head_current_pose。
 // 输出：InputHub、HandCommandBus（由 Gripper 持有）。
 // 注意：这里不做任何模式判断。新增按键 = Action + 模式允许集合 + 本文件一个分支。

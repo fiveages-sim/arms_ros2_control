@@ -482,7 +482,7 @@ namespace arms_ros2_control::command
 
     void VrTeleopHandler::onButton(int32_t code)
     {
-        // /teleop/controller_state 每帧都发 0（无事件）。
+        // teleop/controller_state 每帧都发 0（无事件）。
         if (code == 0)
         {
             return;

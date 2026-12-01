@@ -7,8 +7,8 @@
 //   ③ 把设备回调转发到对应模块（不做业务判断）；
 //   ④ 维护 100 ms 的 HUD 上报与超时推进。
 //
-// 输入：/teleop/* 设备话题、TF、FSM 与 WBC 统一入口、ArmsTargetManager 的实测位姿转发。
-// 输出：全部目标经 TargetRouter；夹爪经 HandCommandBus；模式经 /teleop/mode_state。
+// 输入：teleop/*（相对名，跟随节点命名空间） 设备话题、TF、FSM 与 WBC 统一入口、ArmsTargetManager 的实测位姿转发。
+// 输出：全部目标经 TargetRouter；夹爪经 HandCommandBus；模式经 teleop/mode_state。
 // 注意：本类不允许新增业务分支。需要新行为时加在 Session（状态）或 Mapping（目标）。
 //
 #pragma once

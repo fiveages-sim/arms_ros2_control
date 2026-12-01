@@ -329,19 +329,19 @@ namespace arms_ros2_control::command::vr
     void OpticalHandshake::start()
     {
         request_pub_ = node_->create_publisher<std_msgs::msg::Int32>(
-            "/teleop/optical_r0_request", 10);
+            "teleop/optical_r0_request", 10);
         caps_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
-            "/teleop/optical_r0_caps", rclcpp::QoS(1).transient_local(),
+            "teleop/optical_r0_caps", rclcpp::QoS(1).transient_local(),
             [this](const std_msgs::msg::Int32::SharedPtr msg) { onCaps(msg); });
         ready_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
-            "/teleop/optical_r0_ready", 10,
+            "teleop/optical_r0_ready", 10,
             [this](const std_msgs::msg::Int32::SharedPtr msg) { onReady(msg); });
         timer_ = node_->create_wall_timer(
             std::chrono::milliseconds(100), [this]() { tick(); });
 
         RCLCPP_INFO(node_->get_logger(),
-                    "🕹️ 光学 R0 握手（可选）：/teleop/optical_r0_caps|_request ↔ "
-                    "/teleop/optical_r0_ready；对端不支持时全程使用主话题 R0");
+                    "🕹️ 光学 R0 握手（可选）：teleop/optical_r0_caps|_request ↔ "
+                    "teleop/optical_r0_ready；对端不支持时全程使用主话题 R0");
     }
 
     bool OpticalHandshake::supported() const

@@ -6,7 +6,7 @@
 //       光学握手、WBC 回读、FSM 变化只负责“何时调用”，不复制状态迁移。
 // 输入：HumanoidModeClient（WBC 回读 + 命令出口）、FsmClient（OCS2 判定）、
 //       TopologyWatcher（主控制器拓扑）、OpticalHandshake（合同帧事件）。
-// 输出：模式锁存、/teleop/mirror_mode、/teleop/mode_state、mode_command。
+// 输出：模式锁存、teleop/mirror_mode、teleop/mode_state、mode_command。
 // 注意：
 //   * 新增按键 = Action 枚举 + kModeRules 的允许集合 + ActionRouter 的一个分支；
 //   * 新增模式 = ModeId 一项 + kModeRules 一项 + mode() 判定；
@@ -238,7 +238,7 @@ namespace arms_ros2_control::command::vr
     // ModeReporter
     // =========================================================================
 
-    /** @brief 把模式快照发到 /teleop/mode_state；内容不变不重复发。 */
+    /** @brief 把模式快照发到 teleop/mode_state；内容不变不重复发。 */
     class ModeReporter
     {
     public:
