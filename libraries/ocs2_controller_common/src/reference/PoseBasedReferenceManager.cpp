@@ -223,9 +223,8 @@ namespace ocs2::controller_common
             tf_static_topic, rclcpp::QoS(rclcpp::KeepLast(100)).transient_local().reliable(),
             [this](const tf2_msgs::msg::TFMessage::SharedPtr msg) { tfMsgCallback(msg, true); });
 
-        RCLCPP_INFO(logger_,
-                    "PoseBasedReferenceManager TF buffer on relative topics '%s' + '%s' "
-                    "(multi-robot: resolves under node namespace, not absolute /tf)",
+        RCLCPP_DEBUG(logger_,
+                    "PoseBasedReferenceManager TF buffer on relative topics '%s' + '%s'",
                     tf_topic.c_str(), tf_static_topic.c_str());
     }
 

@@ -438,27 +438,16 @@ def patch_rviz_fixed_frame(
 def build_rviz_node(
     ctx: Ocs2ControlContext,
     rviz_config_path: str,
-    hand_controller_names: List[str],
-    joint_controller_names: List[str],
-    *,
-    extra_rviz_parameters: Optional[List[dict]] = None,
 ) -> Optional[Node]:
     if not ctx.use_rviz:
         return None
-
-    rviz_parameters: List[dict] = [{"use_sim_time": ctx.use_sim_time}]
-    if hand_controller_names:
-        rviz_parameters.append({"hand_controllers": hand_controller_names})
-    rviz_parameters.append({"joint_controllers": joint_controller_names})
-    if extra_rviz_parameters:
-        rviz_parameters.extend(extra_rviz_parameters)
 
     return Node(
         package="rviz2",
         executable="rviz2",
         output="log",
         arguments=["-d", rviz_config_path],
-        parameters=rviz_parameters,
+        parameters=[{"use_sim_time": ctx.use_sim_time}],
     )
 
 

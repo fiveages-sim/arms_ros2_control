@@ -13,6 +13,7 @@
 #include <QSizePolicy>
 #include <QDoubleSpinBox>
 #include <QString>
+#include <QTimer>
 #include <cmath>
 
 namespace arms_rviz_control_plugin
@@ -39,36 +40,99 @@ namespace arms_rviz_control_plugin
     {
         // Use RViz display context to get the node instead of creating a new one
         node_ = this->getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
+        gripper_poll_timer_ = std::make_unique<QTimer>(this);
+        connect(gripper_poll_timer_.get(), &QTimer::timeout, this,
+                [this]() { pollGripperControllers(); });
+        gripper_poll_timer_->start(500);
+        gripper_poll_started_ = std::chrono::steady_clock::now();
+        pollGripperControllers();
+    }
 
-        // Declare parameter with empty default
-        node_->declare_parameter("hand_controllers", std::vector<std::string>());
-        hand_controllers_ = node_->get_parameter("hand_controllers").as_string_array();
-
-        if (hand_controllers_.empty())
+    void GripperControlPanel::pollGripperControllers()
+    {
+        if (!node_)
         {
-            RCLCPP_INFO(node_->get_logger(), "No gripper controllers detected");
-            is_dual_arm_mode_ = false;
-            updateButtonVisibility();
+            return;
         }
-        else
+
+        const auto stop_poll = [this]() {
+            if (gripper_poll_timer_)
+            {
+                gripper_poll_timer_->stop();
+            }
+        };
+        const auto now = std::chrono::steady_clock::now();
+
+        std::vector<std::string> found;
+        const std::string suffix = "_controller";
+        bool has_left = false;
+        bool has_right = false;
+        for (const auto& full_name : node_->get_node_names())
         {
-            determineControllerMapping();
-            is_dual_arm_mode_ = !left_controller_name_.empty() && !right_controller_name_.empty();
-            RCLCPP_INFO(node_->get_logger(), "Detected mode: %s (controllers=%zu)",
-                        is_dual_arm_mode_ ? "DUAL-ARM" : "SINGLE-SIDE",
-                        hand_controllers_.size());
-            updateButtonVisibility();
-
-            // Create target_command publishers
-            createTargetCommandPublishers();
-
-            // Create target_command subscriptions for state synchronization
-            createTargetCommandSubscriptions();
-            createToolControlUi();
-
-            RCLCPP_INFO(node_->get_logger(), "Gripper Control Panel initialized with %zu controllers",
-                        hand_controllers_.size());
+            const auto slash = full_name.find_last_of('/');
+            const std::string name =
+                slash == std::string::npos ? full_name : full_name.substr(slash + 1);
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            const bool is_gripper =
+                lower.find("gripper") != std::string::npos ||
+                lower == "hand_controller" ||
+                lower == "left_hand_controller" ||
+                lower == "right_hand_controller";
+            if (!is_gripper ||
+                lower.size() <= suffix.size() ||
+                lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) != 0)
+            {
+                continue;
+            }
+            found.push_back(name);
+            has_left = has_left || lower.find("left") != std::string::npos;
+            has_right = has_right || lower.find("right") != std::string::npos;
         }
+        std::sort(found.begin(), found.end());
+        found.erase(std::unique(found.begin(), found.end()), found.end());
+
+        if (found.empty())
+        {
+            observed_gripper_controllers_.clear();
+            if (now - gripper_poll_started_ > std::chrono::seconds(30))
+            {
+                stop_poll();
+            }
+            return;
+        }
+        if (found != observed_gripper_controllers_)
+        {
+            observed_gripper_controllers_ = found;
+            return;
+        }
+        if (found == hand_controllers_)
+        {
+            const bool both_sides = has_left && has_right;
+            const bool single_named = !has_left && !has_right;
+            if (both_sides || single_named ||
+                (gripper_one_side_since_.time_since_epoch().count() != 0 &&
+                 now - gripper_one_side_since_ > std::chrono::seconds(8)))
+            {
+                stop_poll();
+            }
+            return;
+        }
+
+        hand_controllers_ = found;
+        determineControllerMapping();
+        is_dual_arm_mode_ = !left_controller_name_.empty() && !right_controller_name_.empty();
+        updateButtonVisibility();
+        createTargetCommandPublishers();
+        createTargetCommandSubscriptions();
+        createToolControlUi();
+        if ((has_left && has_right) || (!has_left && !has_right))
+        {
+            stop_poll();
+            return;
+        }
+        gripper_one_side_since_ = now;
     }
 
     void GripperControlPanel::load(const rviz_common::Config& config)
@@ -285,11 +349,6 @@ namespace arms_rviz_control_plugin
                 }
             }
         }
-
-        RCLCPP_INFO(node_->get_logger(),
-                    "Controller mapping - Left: %s (%s), Right: %s (%s)",
-                    left_controller_name_.c_str(), left_display_name_.c_str(),
-                    right_controller_name_.c_str(), right_display_name_.c_str());
     }
 
     void GripperControlPanel::createTargetCommandPublishers()
@@ -308,10 +367,6 @@ namespace arms_rviz_control_plugin
             target_command_publishers_[controller_name] = publisher;
             target_percent_publishers_[controller_name] = node_->create_publisher<std_msgs::msg::Float64>(
                 "/" + controller_name + "/target_percent", rclcpp::QoS(10));
-
-            RCLCPP_INFO(node_->get_logger(),
-                        "Created target_command publisher: %s",
-                        topic_name.c_str());
         }
     }
 
@@ -334,10 +389,6 @@ namespace arms_rviz_control_plugin
                 });
 
             target_command_subscriptions_[controller_name] = subscription;
-
-            RCLCPP_INFO(node_->get_logger(),
-                        "Created target_command subscription: %s (QoS: KeepLast(10))",
-                        topic_name.c_str());
         }
     }
 

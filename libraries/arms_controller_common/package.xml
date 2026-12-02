@@ -11,8 +11,8 @@
 
     <depend>hardware_interface</depend>
     <depend>rclcpp</depend>
-    <depend>rclcpp_action</depend>
     <depend>rclcpp_lifecycle</depend>
+    <depend>rclcpp_action</depend>
     <depend>pinocchio</depend>
     <depend>urdf</depend>
     <depend>ament_index_cpp</depend>

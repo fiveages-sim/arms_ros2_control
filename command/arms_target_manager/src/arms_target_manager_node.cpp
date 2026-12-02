@@ -203,20 +203,33 @@ int main(int argc, char** argv)
 
         const TargetPublishers publishers =
             createTargetPublishers(node, params.manager.dual_arm_mode);
-        RCLCPP_INFO(node->get_logger(),
-                    "✅ Created unified target pose publishers (queue_size=%d, dual_arm=%s)",
-                    kTargetQueueSize, params.manager.dual_arm_mode ? "true" : "false");
 
         Assembly assembly = buildAssembly(node, params, publishers);
 
-        RCLCPP_INFO(node->get_logger(), "ArmsTargetManager is ready!");
-        RCLCPP_INFO(node->get_logger(), "Use RViz to interact with the markers.");
-        RCLCPP_INFO(node->get_logger(),
-                    "Control input handler is ready for joystick/keyboard control!");
-        if (assembly.vr_handler)
+        std::string hands;
+        for (size_t i = 0; i < params.manager.hand_controllers.size(); ++i)
         {
-            RCLCPP_INFO(node->get_logger(), "VR input handler is ready for VR control!");
+            if (i > 0)
+            {
+                hands += ", ";
+            }
+            hands += params.manager.hand_controllers[i];
         }
+        RCLCPP_INFO(
+            node->get_logger(),
+            params.vr.enable_vr
+                ? "Ready: %s base=%s marker=%s body=%s hands=%s linear=%.3f angular=%.3f markers=%s vr=true ref=%s follow=%s"
+                : "Ready: %s base=%s marker=%s body=%s hands=%s linear=%.3f angular=%.3f markers=%s vr=false",
+            params.manager.dual_arm_mode ? "dual_arm" : "single_arm",
+            params.manager.control_base_frame.c_str(),
+            params.manager.marker_fixed_frame.c_str(),
+            params.manager.body_controller_name.c_str(),
+            hands.empty() ? "none" : hands.c_str(),
+            params.manager.linear_scale,
+            params.manager.angular_scale,
+            params.enable_movej_cartesian_markers ? "OCS2+MOVEJ" : "OCS2",
+            params.vr.enable_vr ? params.vr.reference_link.c_str() : "",
+            params.vr.enable_vr ? params.vr.vr_follow_frame.c_str() : "");
 
         rclcpp::spin(node);
     }

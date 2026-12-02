@@ -189,18 +189,10 @@ namespace arms_ros2_control::command
 
     void logNodeParams(const rclcpp::Node::SharedPtr& node, const NodeParams& params)
     {
-        RCLCPP_INFO(node->get_logger(),
-                    "Starting ArmsTargetManager with dual_arm_mode: %s, control_base_frame: %s, marker_fixed_frame: %s, body_controller: %s",
-                    params.manager.dual_arm_mode ? "true" : "false",
-                    params.manager.control_base_frame.c_str(),
-                    params.manager.marker_fixed_frame.c_str(),
-                    params.manager.body_controller_name.c_str());
-        RCLCPP_INFO(node->get_logger(),
-                    "Joystick/keyboard scales: linear=%.3f, angular=%.3f (deadzone handled at input source)",
-                    params.manager.linear_scale, params.manager.angular_scale);
-
+        // 合并自 main 的启动日志收敛：只在配置不一致时告警，其余摘要由入口的 Ready 行输出。
         const bool auto_detected_dual_arm = params.manager.hand_controllers.size() > 1;
-        if (!params.manager.hand_controllers.empty())
+        if (!params.manager.hand_controllers.empty() &&
+            params.manager.dual_arm_mode != auto_detected_dual_arm)
         {
             std::string controllers_list;
             for (size_t i = 0; i < params.manager.hand_controllers.size(); ++i)
@@ -211,52 +203,11 @@ namespace arms_ros2_control::command
                 }
                 controllers_list += params.manager.hand_controllers[i];
             }
-
-            if (params.manager.dual_arm_mode != auto_detected_dual_arm)
-            {
-                RCLCPP_WARN(node->get_logger(),
-                            "⚠️  Dual arm mode mismatch: parameter=%s, auto-detected=%s (from %zu hand controllers)",
-                            params.manager.dual_arm_mode ? "true" : "false",
-                            auto_detected_dual_arm ? "true" : "false",
-                            params.manager.hand_controllers.size());
-                RCLCPP_WARN(node->get_logger(),
-                            "⚠️  Detected hand controllers: %s",
-                            controllers_list.c_str());
-            }
-            else
-            {
-                RCLCPP_INFO(node->get_logger(),
-                            "✅ Hand controllers detected: %zu controller(s) - %s mode",
-                            params.manager.hand_controllers.size(),
-                            auto_detected_dual_arm ? "DUAL-ARM" : "SINGLE-ARM");
-                RCLCPP_INFO(node->get_logger(), "   Controllers: %s", controllers_list.c_str());
-            }
+            RCLCPP_WARN(node->get_logger(),
+                        "dual_arm_mode=%s does not match %zu hand controllers: %s",
+                        params.manager.dual_arm_mode ? "true" : "false",
+                        params.manager.hand_controllers.size(),
+                        controllers_list.c_str());
         }
-
-        RCLCPP_INFO(node->get_logger(),
-                    "VR control: enabled=%s",
-                    params.vr.enable_vr ? "true" : "false");
-        if (params.vr.enable_vr)
-        {
-            RCLCPP_INFO(node->get_logger(),
-                        "VR thumbstick scales: linear=%.3f, angular=%.3f (from target_manager.yaml)",
-                        params.vr.thumbstick_linear_scale,
-                        params.vr.thumbstick_angular_scale);
-            RCLCPP_INFO(node->get_logger(),
-                        "VR pose scale: %.3f",
-                        params.vr.pose_scale);
-            RCLCPP_INFO(node->get_logger(),
-                        "VR reference_link: %s (from target_manager.yaml, default=head_link2)",
-                        params.vr.reference_link.c_str());
-            RCLCPP_INFO(node->get_logger(),
-                        "VR follow frame: %s (used by VR target mapping)",
-                        params.vr.vr_follow_frame.c_str());
-        }
-
-        RCLCPP_INFO(node->get_logger(),
-                    "Interactive arm markers: OCS2%s",
-                    params.enable_movej_cartesian_markers && kHasLinaPlanning
-                        ? "+MOVEJ (IK MoveL)"
-                        : " only");
     }
 } // namespace arms_ros2_control::command

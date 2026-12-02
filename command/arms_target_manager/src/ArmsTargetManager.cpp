@@ -282,10 +282,10 @@ namespace arms_ros2_control::command
                     tf_buffer_->setTransform(t, "isaac_tf_authority", true);
                 }
             });
-        RCLCPP_INFO(node_->get_logger(),
-                    "ATM TF buffer on relative '%s'+'%s' (ns=%s)",
-                    tf_topic.c_str(), tf_static_topic.c_str(),
-                    node_->get_namespace());
+        RCLCPP_DEBUG(node_->get_logger(),
+                     "TF buffer topics %s %s ns=%s",
+                     tf_topic.c_str(), tf_static_topic.c_str(),
+                     node_->get_namespace());
 
         // 目标汇聚器：只有它会发布 left_target / right_target / head_target / body_target。
         TargetRouter::Config router_config;
@@ -426,20 +426,6 @@ namespace arms_ros2_control::command
         }
 
         createPublishersAndSubscribers();
-
-        RCLCPP_INFO(node_->get_logger(),
-                    "ArmsTargetManager initialized. Mode: %s, Control Base Frame: %s, Marker Fixed Frame: %s, Publish Rate: %.1f Hz",
-                    dual_arm_mode_ ? "dual_arm" : "single_arm",
-                    control_base_frame_.c_str(),
-                    marker_fixed_frame_.c_str(),
-                    publish_rate_);
-        RCLCPP_INFO(node_->get_logger(),
-                    "📍 Markers will be created in frame: %s | "
-                    "🔄 Received current_pose will be transformed to marker frame: %s | "
-                    "📤 Published target poses will be transformed to control base frame: %s",
-                    marker_fixed_frame_.c_str(),
-                    marker_fixed_frame_.c_str(),
-                    control_base_frame_.c_str());
     }
 
     /**

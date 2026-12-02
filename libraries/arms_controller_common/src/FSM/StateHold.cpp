@@ -35,8 +35,8 @@ namespace arms_controller_common
             hold_positions_[i] = ctrl_interfaces_.last_sent_joint_positions_[i];
         }
         
-        RCLCPP_INFO(node_->get_logger(),
-                   "HOLD state entered, using last sent joint positions for %zu joints (avoids jumps)", 
+                   RCLCPP_DEBUG(node_->get_logger(),
+                               "HOLD state entered, using last sent joint positions for %zu joints (avoids jumps)",
                    hold_positions_.size());
     }
 
@@ -91,7 +91,7 @@ namespace arms_controller_common
                 else if (!exceeds_first_check_threshold)
                 {
                     first_threshold_check_passed_ = true;
-                    RCLCPP_INFO(node_->get_logger(),
+                    RCLCPP_DEBUG(node_->get_logger(),
                                "HOLD state: first threshold check passed (max diff: %.4f rad <= first check threshold: %.4f rad). "
                                "Automatic adjustment %s.",
                                max_diff, first_check_position_threshold_,
