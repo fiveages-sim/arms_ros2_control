@@ -53,8 +53,6 @@ namespace arms_ros2_control::command
 
         node_->declare_parameter<std::string>("head_link_name", "head_link2");
         head_link_name_ = node_->get_parameter("head_link_name").as_string();
-        RCLCPP_INFO(node_->get_logger(),
-                    "头部marker所在的link名称: %s", head_link_name_.c_str());
 
         current_target_subscription_ =
             node_->create_subscription<geometry_msgs::msg::PoseStamped>(

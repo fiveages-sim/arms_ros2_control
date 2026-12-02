@@ -130,12 +130,7 @@ def launch_setup(context, *args, **kwargs):
         if not os.path.exists(rviz_full_config):
             print(f"[WARN] RViz config file not found: {rviz_full_config}, skipping RViz")
         else:
-            # 准备 RViz 参数，包括 GripperControlPanel 需要的 hand_controllers 参数
-            # 根据 changingtek_description 的配置，控制器名称是 hand_controller
             rviz_parameters = [{'use_sim_time': use_sim_time}]
-            
-            # 添加 hand_controllers 参数供 GripperControlPanel 使用
-            rviz_parameters.append({'hand_controllers': ['hand_controller']})
             
             rviz_node = Node(
                 package="rviz2",

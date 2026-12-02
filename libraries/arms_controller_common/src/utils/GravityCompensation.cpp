@@ -33,7 +33,7 @@ namespace arms_controller_common
         // Create data from the provided model
         data_ = pinocchio::Data(model_);
         
-        RCLCPP_INFO(rclcpp::get_logger("GravityCompensation"),
+        RCLCPP_DEBUG(rclcpp::get_logger("GravityCompensation"),
                    "Initialized gravity compensation from existing Pinocchio model: %d joints",
                    model_.nq);
     }

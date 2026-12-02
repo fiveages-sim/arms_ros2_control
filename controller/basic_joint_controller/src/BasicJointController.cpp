@@ -6,6 +6,7 @@
 #include "basic_joint_controller/FSM/StateHold.h"
 #include "basic_joint_controller/FSM/StateMoveJ.h"
 #include <eigen3/Eigen/Dense>
+#include <arms_controller_common/FSM/JointCategoryParameters.h>
 #include <arms_controller_common/FSM/StateHome.h>
 
 #include <std_msgs/msg/float64_multi_array.hpp>
@@ -94,11 +95,15 @@ namespace basic_joint_controller
 
             // Get update frequency
             get_node()->get_parameter("update_rate", ctrl_interfaces_.frequency_);
-            RCLCPP_INFO(get_node()->get_logger(), "Controller Manager Update Rate: %d Hz", ctrl_interfaces_.frequency_);
 
             // Hardware parameters
             command_prefix_ = auto_declare<std::string>("command_prefix", command_prefix_);
             joint_names_ = auto_declare<std::vector<std::string>>("joints", joint_names_);
+            auto_declare<std::vector<std::string>>("head_joints", {});
+            auto_declare<std::vector<std::string>>("body_joints", {});
+            auto_declare<std::vector<std::string>>("left_joints", {});
+            auto_declare<std::vector<std::string>>("right_joints", {});
+            arms_controller_common::resolveJointCategoryParameters(*get_node(), joint_names_);
             command_interface_types_ =
                 auto_declare<std::vector<std::string>>("command_interfaces", command_interface_types_);
             state_interface_types_ =
@@ -146,7 +151,7 @@ namespace basic_joint_controller
 
             if (target_command_enabled_)
             {
-                RCLCPP_INFO(get_node()->get_logger(),
+                RCLCPP_DEBUG(get_node()->get_logger(),
                             "Target command enabled: close_config=%d, open_config=%d",
                             target_command_close_config_, target_command_open_config_);
                 if (!target_command_hold_joint_names_.empty())

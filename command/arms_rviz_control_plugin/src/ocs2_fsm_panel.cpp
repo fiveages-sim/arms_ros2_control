@@ -390,23 +390,6 @@ namespace arms_rviz_control_plugin
         // Use RViz display context to get the node
         node_ = this->getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
 
-        // Check if ocs2_wbc_controller is available
-        if (!node_->has_parameter("wbc_available")) {
-            node_->declare_parameter("wbc_available", false);
-        }
-        wbc_available_ = node_->get_parameter("wbc_available").as_bool();
-
-        if (!wbc_available_)
-        {
-            RCLCPP_INFO(node_->get_logger(), "ocs2_wbc_controller not found, WBC controls will be hidden");
-            // Hide WBC container if not available
-            if (wbc_container_)
-            {
-                wbc_container_->setVisible(false);
-            }
-            setupSplitHomeControls();
-        }
-
         // Create FSM command publisher
         fsm_command_publisher_ = node_->create_publisher<std_msgs::msg::Int32>(
             "/fsm_command", 10);
@@ -415,25 +398,84 @@ namespace arms_rviz_control_plugin
         fsm_command_subscriber_ = node_->create_subscription<std_msgs::msg::Int32>(
             "/fsm_command", 10,
             std::bind(&OCS2FSMPanel::onFsmCommandReceived, this, std::placeholders::_1));
-
-        // HOME commands are shared by WBC and the arm controller.
         mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>("mode_command", 10);
-
-        const std::string controller = wbc_available_ ? "ocs2_wbc_controller" : "ocs2_arm_controller";
         capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
-            controller + "/wbc_capabilities", rclcpp::QoS(1).transient_local(),
-            std::bind(&OCS2FSMPanel::onReceiveCapability, this, std::placeholders::_1));
+            "ocs2_arm_controller/wbc_capabilities", rclcpp::QoS(1).transient_local(),
+            [this](arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg) {
+                onReceiveCapability(msg, true);
+            });
         state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
-            controller + "/current_state", rclcpp::QoS(1).transient_local(),
-            std::bind(&OCS2FSMPanel::onReceiveCurrentState, this, std::placeholders::_1));
-        if (!wbc_available_)
-        {
-            fsm_state_subscriber_ = node_->create_subscription<std_msgs::msg::Int32>(
-                "fsm_state", rclcpp::QoS(1).transient_local(),
-                std::bind(&OCS2FSMPanel::onReceiveFsmState, this, std::placeholders::_1));
-        }
+            "ocs2_arm_controller/current_state", rclcpp::QoS(1).transient_local(),
+            [this](arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg) {
+                onReceiveCurrentState(msg, true);
+            });
+        wbc_poll_timer_ = std::make_unique<QTimer>(this);
+        connect(wbc_poll_timer_.get(), &QTimer::timeout, this, [this]() { pollWbcController(); });
+        wbc_poll_timer_->start(500);
+        wbc_poll_started_ = std::chrono::steady_clock::now();
+        pollWbcController();
+    }
 
-    RCLCPP_INFO(node_->get_logger(), "OCS2 FSM Panel initialized with /fsm_command topic");
+    void OCS2FSMPanel::pollWbcController()
+    {
+        if (!node_ || wbc_available_)
+        {
+            if (wbc_poll_timer_)
+            {
+                wbc_poll_timer_->stop();
+            }
+            return;
+        }
+        if (std::chrono::steady_clock::now() - wbc_poll_started_ > std::chrono::seconds(30))
+        {
+            if (wbc_poll_timer_)
+            {
+                wbc_poll_timer_->stop();
+            }
+            return;
+        }
+        for (const auto& full_name : node_->get_node_names())
+        {
+            if (full_name.find("ocs2_wbc_controller") == std::string::npos)
+            {
+                continue;
+            }
+            enableWbcControls();
+            if (wbc_poll_timer_)
+            {
+                wbc_poll_timer_->stop();
+            }
+            return;
+        }
+    }
+
+    void OCS2FSMPanel::enableWbcControls()
+    {
+        if (wbc_available_)
+        {
+            return;
+        }
+        wbc_available_ = true;
+        fsm_state_subscriber_.reset();
+        capability_state_ = {};
+        current_wbc_state_ = {};
+        if (split_home_container_)
+        {
+            split_home_container_->hide();
+        }
+        capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
+            "/ocs2_wbc_controller/wbc_capabilities",
+            rclcpp::QoS(1).transient_local(),
+            [this](arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg) {
+                onReceiveCapability(msg, false);
+            });
+        state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
+            "/ocs2_wbc_controller/current_state",
+            rclcpp::QoS(1).transient_local(),
+            [this](arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg) {
+                onReceiveCurrentState(msg, false);
+            });
+        setCurrentState(current_state_);
     }
 
     void OCS2FSMPanel::onHomeToHold()
@@ -674,9 +716,12 @@ namespace arms_rviz_control_plugin
         auto* row = new QHBoxLayout();
         row->setSpacing(scaled(8));
         row->addStretch();
-        // Reparent the existing HOME controls out of the hidden WBC grid.
-        row->addWidget(home_pose_label_.get());
-        row->addWidget(home_pose_switch_.get());
+        auto* label = new QLabel("参考关节", split_home_container_.get());
+        label->setStyleSheet(home_pose_label_->styleSheet());
+        split_home_switch_ = new SwitchButton(split_home_container_.get());
+        connect(split_home_switch_, &SwitchButton::clicked, this, &OCS2FSMPanel::onHomePoseTrackingToggled);
+        row->addWidget(label);
+        row->addWidget(split_home_switch_);
         row->addStretch();
         section->addLayout(row);
         auto* hold_button = new QPushButton("HOLD", split_home_container_.get());
@@ -697,10 +742,10 @@ namespace arms_rviz_control_plugin
         if (wbc_available_ || !split_home_container_) return;
         split_home_container_->setVisible(current_state_ == "OCS2");
         const bool available = capability_state_.has_home_joint_reference && split_home_state_received_;
-        updateSwitchVisualState(home_pose_switch_.get(), available,
+        updateSwitchVisualState(split_home_switch_, available,
                                 current_wbc_state_.home_joint_reference_enabled);
-        home_pose_switch_->setClickable(available && current_state_ == "OCS2");
-        home_pose_switch_->setToolTip(QString::fromUtf8(
+        split_home_switch_->setClickable(available && current_state_ == "OCS2");
+        split_home_switch_->setToolTip(QString::fromUtf8(
             "仅在 OCS2 中可切换；退出并重新进入后恢复配置默认值。"));
     }
 
@@ -708,6 +753,7 @@ namespace arms_rviz_control_plugin
     {
         if (!msg) return;
         QMetaObject::invokeMethod(this, [this, msg]() {
+            if (wbc_available_) return;
             switch (msg->data)
             {
             case 1: setCurrentState("HOME"); break;
@@ -721,11 +767,23 @@ namespace arms_rviz_control_plugin
 
     // ==================== WBC Control Methods ====================
 
-    void OCS2FSMPanel::onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg)
+    void OCS2FSMPanel::onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg, bool split)
     {
         if (!msg) return;
 
-        QMetaObject::invokeMethod(this, [this, msg]() {
+        QMetaObject::invokeMethod(this, [this, msg, split]() {
+            if (split == wbc_available_) return;
+            if (split && !fsm_state_subscriber_)
+            {
+                fsm_state_subscriber_ = node_->create_subscription<std_msgs::msg::Int32>(
+                    "fsm_state", rclcpp::QoS(1).transient_local(),
+                    std::bind(&OCS2FSMPanel::onReceiveFsmState, this, std::placeholders::_1));
+            }
+            if (split && msg->has_home_joint_reference && !split_home_container_)
+            {
+                setupSplitHomeControls();
+                setCurrentState(current_state_);
+            }
             if (wbc_available_)
             {
                 capability_state_.has_mobile_base = msg->has_mobile_base;
@@ -744,10 +802,11 @@ namespace arms_rviz_control_plugin
         }, Qt::QueuedConnection);
     }
 
-    void OCS2FSMPanel::onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg)
+    void OCS2FSMPanel::onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg, bool split)
     {
         if (!msg) return;
-        QMetaObject::invokeMethod(this, [this, msg]() {
+        QMetaObject::invokeMethod(this, [this, msg, split]() {
+            if (split == wbc_available_) return;
             if (wbc_available_)
             {
                 current_wbc_state_.base_state = msg->base_state;

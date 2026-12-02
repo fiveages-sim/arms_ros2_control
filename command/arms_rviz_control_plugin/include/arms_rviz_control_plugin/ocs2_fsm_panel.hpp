@@ -13,6 +13,8 @@
 #include <QComboBox>
 #include <QFrame>
 #include <QMetaObject>
+#include <QTimer>
+#include <chrono>
 
 #include <rviz_common/panel.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -71,9 +73,13 @@ private:
 
   // WBC related methods
   bool wbc_available_ = false;
+  void pollWbcController();
+  void enableWbcControls();
+  std::unique_ptr<QTimer> wbc_poll_timer_;
+  std::chrono::steady_clock::time_point wbc_poll_started_{};
   void publishModeCommand(const std::string& cmd);
-  void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg);
-  void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);
+  void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg, bool split);
+  void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg, bool split);
   void setupSplitHomeControls();
   void refreshSplitHomeUi();
   void onReceiveFsmState(const std_msgs::msg::Int32::SharedPtr msg);
@@ -158,6 +164,7 @@ private:
   // WBC UI Elements
   std::unique_ptr<QWidget> wbc_container_;  // Container that shows/hides based on mode
   std::unique_ptr<QWidget> split_home_container_;
+  SwitchButton* split_home_switch_ = nullptr;
   std::unique_ptr<QVBoxLayout> wbc_layout_;
   std::unique_ptr<QGridLayout> upper_button_layout_;
   std::unique_ptr<QHBoxLayout> body_control_layout_;

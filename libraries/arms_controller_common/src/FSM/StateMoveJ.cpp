@@ -2,21 +2,15 @@
 // Common StateMoveJ Implementation
 //
 #include "arms_controller_common/FSM/StateMoveJ.h"
+#include "arms_controller_common/FSM/JointCategoryParameters.h"
 #include "arms_controller_common/utils/SharedPublishers.h"
 #include <algorithm>
 #include <cmath>
 #include <sstream>
 #include <limits>
 #include <tuple>
-#include <string>
-#include <std_msgs/msg/int32.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
-
-// // planners/kinematics required for cartesian moveL support
-// #include "lina_planning/planning/path_planner/movel.h"
-// #include "lina_planning/planning/kinematics/fiveages_w2_fk.h"
-// #include "lina_planning/planning/kinematics/fiveages_w2_ik.h"
 
 namespace
 {
@@ -41,15 +35,6 @@ namespace
         return true;
     }
 
-    bool isJointInPrefixGroup(const std::string& joint_name, const std::string& prefix)
-    {
-        if (prefix == "body")
-        {
-            return joint_name == "lift_joint" || joint_name.find("body") == 0;
-        }
-
-        return joint_name.find(prefix) == 0;
-    }
 }
 
 namespace arms_controller_common
@@ -108,6 +93,7 @@ namespace arms_controller_common
         last_waist_turning_factor_ = 0.0;
         if (node_)
         {
+            loadJointCategoryConfig();
             loadHeadCouplingConfig();
             declareCartesianDefaultParameters();
             declareMoveJVelocityParameters();
@@ -116,6 +102,74 @@ namespace arms_controller_common
             fsm_command_publisher_ = node_->create_publisher<std_msgs::msg::Int32>(
                 "fsm_command", 1);
         }
+    }
+
+    void StateMoveJ::loadJointCategoryConfig()
+    {
+        configured_category_joints_.clear();
+        joint_category_override_.clear();
+        controller_category_.clear();
+        if (!node_)
+        {
+            return;
+        }
+        controller_category_ = implicitCategoryForController(node_->get_name());
+
+        const std::pair<const char*, const char*> params[] = {
+            {"head_joints", "head"},
+            {"body_joints", "body"},
+            {"left_joints", "left"},
+            {"right_joints", "right"},
+        };
+
+        for (const auto& [param_name, category] : params)
+        {
+            if (!node_->has_parameter(param_name))
+            {
+                continue;
+            }
+            std::vector<std::string> joints;
+            if (!node_->get_parameter(param_name, joints) || joints.empty())
+            {
+                continue;
+            }
+            auto& bucket = configured_category_joints_[category];
+            for (const auto& joint : joints)
+            {
+                if (joint.empty())
+                {
+                    continue;
+                }
+                bucket.insert(joint);
+                const auto existing = joint_category_override_.find(joint);
+                if (existing != joint_category_override_.end() && existing->second != category)
+                {
+                    RCLCPP_WARN(
+                        node_->get_logger(),
+                        "Joint '%s' is listed as both '%s' and '%s'; keeping '%s'",
+                        joint.c_str(), existing->second.c_str(), category, category);
+                }
+                joint_category_override_[joint] = category;
+            }
+                        RCLCPP_DEBUG(node_->get_logger(),
+                                    "MOVEJ category '%s': %zu joints from %s",
+                        category, bucket.size(), param_name);
+        }
+    }
+
+    bool StateMoveJ::isJointInCategory(const std::string& joint_name, const std::string& category) const
+    {
+        const auto listed = joint_category_override_.find(joint_name);
+        if (listed != joint_category_override_.end())
+        {
+            return listed->second == category;
+        }
+        if (controller_category_ == "left_hand" || controller_category_ == "right_hand" ||
+            controller_category_ == "head" || controller_category_ == "body")
+        {
+            return controller_category_ == category;
+        }
+        return jointNameMatchesCategory(joint_name, category);
     }
 
     void StateMoveJ::loadHeadCouplingConfig()
@@ -136,8 +190,8 @@ namespace arms_controller_common
         read("enabled", c.enabled);
         head_joint_indices_ = findHeadJointIndices(c, joint_names_);
         if (c.enabled)
-            RCLCPP_INFO(node_->get_logger(),
-                "Head coupling enabled for direct doubles/linear/tanh position targets");
+                RCLCPP_DEBUG(node_->get_logger(),
+                            "Head coupling enabled for direct doubles/linear/tanh position targets");
     }
 
     void StateMoveJ::validateHeadCouplingSetup() const
@@ -212,7 +266,7 @@ namespace arms_controller_common
     {
         try
         {
-            // 检查配置、输入维度和当前实测姿态。
+            // Validate config, dims, and measured pose.
             validateHeadCouplingSetup();
             const auto limits = headCouplingLimits();
             const auto indices = head_joint_indices_.value();
@@ -244,7 +298,7 @@ namespace arms_controller_common
             start[indices.yaw] = normalized.yaw;
             start[indices.pitch] = normalized.pitch;
 
-            // 应用原有限位；未选中的关节保持最后下发位置。
+            // Apply limits; unselected joints keep last command.
             effective = joint_limit_checker_ ? joint_limit_checker_(requested) : requested;
             if (effective.size() != requested.size())
             {
@@ -259,7 +313,7 @@ namespace arms_controller_common
                 }
             }
 
-            // 根据最终水平角裁剪俯仰，不能擅自移动未授权的俯仰轴。
+            // Clamp pitch from final yaw; do not move unauthorized pitch.
             const auto clipped = limits.clipPitch({effective[indices.yaw], effective[indices.pitch]});
             if (clipped.clipped && !mask[indices.pitch])
             {
@@ -267,7 +321,7 @@ namespace arms_controller_common
             }
             effective[indices.pitch] = clipped.value;
 
-            // 沿用当前控制器的插值模式、时长和运动限制。
+            // Reuse current interp mode, duration, and motion limits.
             JointTrajectoryManager::HeadCandidateOptions options;
             options.duration = duration_;
             options.type = interpolation_type_;
@@ -278,7 +332,7 @@ namespace arms_controller_common
             options.max_acceleration = movej_max_acceleration_;
             options.max_jerk = movej_max_jerk_;
 
-            // 生成独立候选，不替换或推进当前执行中的轨迹。
+            // Build a candidate; do not replace the active trajectory yet.
             std::string error;
             if (!trajectory_manager_.buildHeadTimedCandidate(
                     start, effective, indices, limits,
@@ -306,9 +360,9 @@ namespace arms_controller_common
         if (head_execution_active_ && !stop_to_zero_active_ && joint_mask_ == mask &&
             areJointPositionsSame(target_pos_, effective)) return true;
 
-        // 空闲时立即执行此回调；有旧运动时，停止完成后再执行。
+        // Run now if idle; otherwise after stop completes.
         requestMotionOrDefer([this, requested, mask]() {
-            // 起点可能因停止而改变，必须从最后下发位置重新规划。
+            // Replan from last sent after stop may change start.
             std::vector<double> final_target;
             std::unique_ptr<JointTrajectoryManager::HeadTimedCandidate> planned;
             if (!headCouplingApplies() ||
@@ -317,24 +371,24 @@ namespace arms_controller_common
                 return;
             }
 
-            // 新候选已准备好，替换旧任务并记录有效最终目标。
+            // Candidate ready: replace task and record final target.
             clearHeadExecution();
             trajectory_manager_.reset();
             start_pos_ = ctrl_interfaces_.last_sent_joint_positions_;
             target_pos_ = final_target;
 
-            // 仅执行本次授权的关节，其余关节保持当前命令。
+            // Command only authorized joints; others hold.
             joint_mask_ = mask;
             use_prefix_filter_ = true;
             active_prefix_.clear();
             refreshHoldPositions();
 
-            // 相同目标无需启动新的计时运动。
+            // Same target: skip a new timed motion.
             has_target_ = !areJointPositionsSame(start_pos_, target_pos_);
             interpolation_active_ = has_target_;
             head_execution_active_ = has_target_;
 
-            // 对外反馈最终目标，而不是第一段的过渡点。
+            // Report final target, not the first waypoint.
             publishCurrentTargetJoint(target_pos_);
             if (requested[head_joint_indices_->pitch] != target_pos_[head_joint_indices_->pitch])
             {
@@ -854,7 +908,7 @@ namespace arms_controller_common
         }
         if (runHeadWait(period)) return;
 
-        // 优先处理腰部升降（与转向互斥）
+        // Prefer waist lifting (mutex with turning)
         if (waist_lifting_active_ && waist_lifting_planer_)
         {
             if (active_waist_lifting_pose_goal_ && waist_lifting_pose_action_active_ &&
@@ -936,7 +990,7 @@ namespace arms_controller_common
 
                     }
 
-                    //实时更新当前位置，避免因为奇异而停止
+                    // Refresh pose to avoid singularity stop
                     target_pos_ = ctrl_interfaces_.last_sent_joint_positions_;
                     has_target_ = false;
                     start_pos_ = target_pos_;
@@ -994,7 +1048,7 @@ namespace arms_controller_common
                 waist_lifting_active_ = false;
                 last_waist_phi_factor_ = 0.0;
                 waist_lifting_debug_print_active_ = false;
-                waist_lifting_planer_->setCurrentVelToZero(); //奇异了，报错停止，然后把当前实际的速度设为0
+                waist_lifting_planer_->setCurrentVelToZero();
                 motion_mode_ = MotionMode::MOVEJ;
                 finishWaistLiftingPoseAction(
                     false,
@@ -1006,7 +1060,7 @@ namespace arms_controller_common
             return;
         }
 
-        // 其次处理腰部转向（单关节 speedj）
+        // Then waist turning (single-joint speedj)
         if (waist_turning_active_ && waist_turning_planer_)
         {
             std::vector<double> next_turn_pos;
@@ -1058,7 +1112,7 @@ namespace arms_controller_common
             return;
         }
 
-        // ===== 新增：处理 MoveL 直线运动 或者 MoveC圆弧运动=====
+        // MoveL / MoveC cartesian motion
         if (motion_mode_ == MotionMode::MOVECARTESIAN && move_cartesian_active_)
         {
             if ((active_linear_goal_ && active_linear_goal_->is_canceling()) ||
@@ -1075,7 +1129,7 @@ namespace arms_controller_common
 
             std::vector<double> next_joint_pos;
 
-            // 获取下一个关节位置
+            // Next joint position
             cartesian_manager_.setSampleStamp(time.seconds());
             if (cartesian_manager_.getNextJointPos(next_joint_pos))
             {
@@ -1083,12 +1137,12 @@ namespace arms_controller_common
                     move_cartesian_joint_names_, next_joint_pos);
 
 
-                // 检查 next_joint_pos 的大小是否正确
+                // Validate next_joint_pos size
                 size_t expected_size = ctrl_interfaces_.joint_position_command_interface_.size();
 
                 if (full_joint_pos.size() == expected_size)
                 {
-                    // 发送关节位置命令
+                    // Send joint position command
                     for (size_t i = 0; i < expected_size; ++i)
                     {
                         ctrl_interfaces_.setJointPositionCommand(i, full_joint_pos[i]);
@@ -1097,19 +1151,19 @@ namespace arms_controller_common
                     has_target_ = false;
                     start_pos_ = target_pos_;
 
-                    // 发布当前目标位置（用于监控）
+                    // Publish current target (monitor)
                     publishCurrentTargetJoint(full_joint_pos);
                     publishLinearFeedback();
                     publishCircleFeedback();
 
-                    // 检查 MoveL或者Movec 是否完成
+                    // Check MoveL/MoveC completion
                     if (cartesian_manager_.isCompleted())
                     {
                         RCLCPP_INFO(node_->get_logger(),
                                     "Cartesian trajectory completed successfully");
                         move_cartesian_active_ = false;
                         motion_mode_ = MotionMode::MOVEJ;
-                        // 更新保持位置
+                        // Update hold positions
                         refreshHoldPositions();
                         cartesian_manager_.clearPlanner();
                         finishLinearAction(true, false, "MoveL trajectory completed successfully");
@@ -1145,7 +1199,8 @@ namespace arms_controller_common
                 finishCircleAction(false, false, error_msg);
             }
 
-            return; // MoveL 优先级高于 MOVEJ
+            // MoveL/MoveC outranks the joint trajectory path below and owns this cycle.
+            return;
         }
 
 
@@ -1326,7 +1381,7 @@ namespace arms_controller_common
                     warned = true;
                 }
 
-                //实时更新当前位置，避免起点和当前点不一致
+                // Refresh pose so start matches current
                 target_pos_ = ctrl_interfaces_.last_sent_joint_positions_;
                 start_pos_ = target_pos_;
                 refreshHoldPositions();
@@ -1871,7 +1926,7 @@ namespace arms_controller_common
 
     FSMStateName StateMoveJ::checkChange()
     {
-        // MOVEJ 只能回到 HOLD；HOME 必须经 HOLD，与 FSMStateTransitionValidator 一致
+        // MOVEJ -> HOLD only; HOME via HOLD (FSMStateTransitionValidator)
         switch (ctrl_interfaces_.fsm_command_)
         {
         case 2:
@@ -2042,7 +2097,7 @@ namespace arms_controller_common
         std::vector<std::string> selected_names;
         std::vector<double> previous_target;
         for (size_t i = 0; i < joint_names_.size(); ++i)
-            if (isJointInPrefixGroup(joint_names_[i], prefix))
+            if (isJointInCategory(joint_names_[i], prefix))
             {
                 selected_names.push_back(joint_names_[i]);
                 if (i < target_pos_.size()) previous_target.push_back(target_pos_[i]);
@@ -2057,7 +2112,7 @@ namespace arms_controller_common
             size_t selected = 0;
             for (size_t i = 0; i < joint_names_.size(); ++i)
             {
-                if (isJointInPrefixGroup(joint_names_[i], prefix))
+                if (isJointInCategory(joint_names_[i], prefix))
                 {
                     mask[i] = true;
                     full_target[i] = target_pos[selected++];
@@ -2180,7 +2235,7 @@ namespace arms_controller_common
         size_t matching_count = 0;
         for (size_t i = 0; i < joint_names_.size(); ++i)
         {
-            if (isJointInPrefixGroup(joint_names_[i], prefix))
+            if (isJointInCategory(joint_names_[i], prefix))
             {
                 joint_mask_[i] = true;
                 matching_count++;
@@ -2235,19 +2290,19 @@ namespace arms_controller_common
 
         for (const auto& joint_name : joint_names_)
         {
-            if (isJointInPrefixGroup(joint_name, "left"))
+            if (isJointInCategory(joint_name, "left"))
             {
                 has_left = true;
             }
-            if (isJointInPrefixGroup(joint_name, "right"))
+            if (isJointInCategory(joint_name, "right"))
             {
                 has_right = true;
             }
-            if (isJointInPrefixGroup(joint_name, "body"))
+            if (isJointInCategory(joint_name, "body"))
             {
                 has_body = true;
             }
-            if (isJointInPrefixGroup(joint_name, "head"))
+            if (isJointInCategory(joint_name, "head"))
             {
                 has_head = true;
             }
@@ -2353,8 +2408,8 @@ namespace arms_controller_common
         if (parsed_count > 0)
         {
             joint_limit_checker_ = joint_limits_manager_->createLimitChecker();
-            RCLCPP_INFO(node_->get_logger(),
-                        "Joint limits updated from URDF: %zu joints with limits", parsed_count);
+                        RCLCPP_DEBUG(node_->get_logger(),
+                                    "Joint limits updated from URDF: %zu joints with limits", parsed_count);
         }
     }
 
@@ -2363,7 +2418,7 @@ namespace arms_controller_common
         joint_limit_checker_ = limit_checker;
         if (limit_checker)
         {
-            RCLCPP_INFO(node_->get_logger(), "Joint limit checker enabled (custom)");
+            RCLCPP_DEBUG(node_->get_logger(), "Joint limit checker enabled (custom)");
         }
         else
         {
@@ -2736,8 +2791,8 @@ namespace arms_controller_common
         waist_absolute_tf_buffer_ = tf_buffer;
         waist_absolute_source_frame_ = source_frame.empty() ? "base_footprint" : source_frame;
         waist_absolute_target_frame_ = target_frame.empty() ? "body_base" : target_frame;
-        RCLCPP_INFO(node_->get_logger(),
-                    "Waist absolute transform configured: %s -> %s",
+                    RCLCPP_DEBUG(node_->get_logger(),
+                                "Waist absolute transform configured: %s -> %s",
                     waist_absolute_source_frame_.c_str(),
                     waist_absolute_target_frame_.c_str());
     }
@@ -3007,11 +3062,11 @@ namespace arms_controller_common
         {
             Eigen::Vector3d angles3d(current_angles(0), current_angles(1), current_angles(2));
 
-            // initTargetLiftingLength 内部关键判断：
-            // 1) 模式分支：按 three_joint / single_joint 走不同规划路径；
-            // 2) 可达性与限位：three_joint 会先尝试终点 IK，不可达则二分裁剪到可达终点；
-            //    single_joint 会对目标角做上下限 clamp；
-            // 3) 轨迹初始化：初始化 moveJ（或 fallback 轨迹状态），初始化失败则返回 false。
+            // initTargetLiftingLength checks:
+            // 1) three_joint vs single_joint planning path;
+            // 2) reachability/limits: 3-joint IK then bisect; 
+            //    single_joint clamps target angle;
+            // 3) init moveJ (or fallback); return false on failure.
             if (!waist_lifting_planer_->initTargetLiftingLength(
                 angles3d, lifting_delta, waist_lifting_duration_, waist_control_period))
             {
@@ -3044,8 +3099,8 @@ namespace arms_controller_common
             return false;
         }
 
-        // 对比“请求位移大小”和“实际规划位移大小”：
-        // 若二者差异明显，说明请求被 IK/关节限位裁剪；否则记录正常规划结果。
+        // Compare requested vs planned displacement magnitude:
+        // Large gap => clipped by IK/limits; else log normal plan.
         const double requested_norm = waist_lifting_planer_->isBodyThreeJoint()
             ? lifting_delta.norm()
             : std::abs(lifting_delta(1));
@@ -3158,7 +3213,7 @@ namespace arms_controller_common
 
         const bool continuing = waist_lifting_active_ && waist_lifting_planer_->isSpeedMode() &&
             !waist_lifting_planer_->isPhiSpeedMode();
-        // 获取当前腰部关节角度
+        // Current waist joint angles
         Eigen::VectorXd current_angles = getCurrentWaistAngles();
         Eigen::Vector3d angles3d;
         if (waist_lifting_planer_->isBodyThreeJoint() && current_angles.size() >= 3)
@@ -3591,7 +3646,7 @@ namespace arms_controller_common
             RCLCPP_ERROR(node_->get_logger(),
                          "Failed to read waist geometric parameters: %s", e.what());
         }
-        // 存储腰部关节名称
+        // Store waist joint names
         waist_joint_names_.clear();
         for (size_t i = 0; i < waist_joint_count_ && i < joint_names_.size(); i++)
         {
@@ -3642,7 +3697,7 @@ namespace arms_controller_common
         {
             waist_turning_joint_index_ = 0;
         }
-        // 如果有joint_limits_manager，立即更新限制
+        // Update limits via joint_limits_manager if present
         updateWaistLiftingLimits();
     }
 
@@ -3655,7 +3710,7 @@ namespace arms_controller_common
 
         if (waist_lifting_planer_->isBodyThreeJoint() && waist_joint_names_.size() >= 3)
         {
-            // 从joint_limits_manager获取三关节限制
+            // Three-joint limits from joint_limits_manager
             Eigen::Vector3d lower, upper;
             bool has_all_limits = true;
 
@@ -4097,7 +4152,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 检查请求的关节名称是否都在控制器的关节列表中
+        // Requested names must be in controller joints
         for (const auto& req_joint : request_joint_names)
         {
             bool found = false;
@@ -4127,7 +4182,7 @@ namespace arms_controller_common
 
         for (const auto& req_joint : joint_names)
         {
-            // 找到对应关节的索引
+            // Resolve joint indices
             for (size_t i = 0; i < joint_names_.size() &&
                  i < ctrl_interfaces_.joint_position_state_interface_.size(); i++)
             {
@@ -4149,7 +4204,7 @@ namespace arms_controller_common
     {
         std::vector<double> full_positions(joint_names_.size(), 0.0);
 
-        // 先用当前值填充
+        // Fill with current values first
         for (size_t i = 0; i < joint_names_.size() &&
              i < ctrl_interfaces_.joint_position_state_interface_.size(); i++)
         {
@@ -4157,7 +4212,7 @@ namespace arms_controller_common
             full_positions[i] = value.value_or(0.0);
         }
 
-        // 更新请求中指定的关节
+        // Update joints named in the request
         for (size_t i = 0; i < request_joint_names.size() && i < request_positions.size(); i++)
         {
             for (size_t j = 0; j < joint_names_.size(); j++)
@@ -4203,7 +4258,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 2. 验证关节名称
+        // 2. Validate joint names
         std::string error_msg;
         if (!validateJointNames(request_joint_names, error_msg))
         {
@@ -4212,7 +4267,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 3. 检查waypoints
+        // 3. Check waypoints
         if (request_waypoints.empty())
         {
             message = "No waypoints provided";
@@ -4223,7 +4278,7 @@ namespace arms_controller_common
         size_t num_joints = request_joint_names.size();
         size_t num_waypoints = request_waypoints.size();
 
-        // 4. 验证每个waypoint
+        // 4. Validate each waypoint
         for (size_t i = 0; i < num_waypoints; i++)
         {
             const auto& wp = request_waypoints[i];
@@ -4420,10 +4475,10 @@ namespace arms_controller_common
             return true;
         }
 
-        // 6. 根据waypoints数量处理
+        // 6. Handle by waypoint count
         if (num_waypoints == 1)
         {
-            // ========== 单点目标运动 ==========
+            // Single-point motion
             if (use_doubles)
             {
                 if (!trajectory_manager_.planSingleTarget(current_positions, full_waypoints[0], time_mode, segment_durations[0]))
@@ -4463,7 +4518,7 @@ namespace arms_controller_common
         }
         else if (num_waypoints >= 2)
         {
-            // ========== 多点轨迹规划 ==========
+            // Multi-point trajectory
             if (use_doubles)
             {
                 if (!trajectory_manager_.planMultiTrajectory(current_positions, full_waypoints, time_mode, segment_durations))
@@ -4504,7 +4559,7 @@ namespace arms_controller_common
                         "Joint trajectory action (multi): %zu waypoints, %zu joints, movej_trajectory_duration=%.3f",
                         num_waypoints, num_joints, planned_duration);
 
-            // 打印轨迹信息（调试用）
+            // Debug: print trajectory info
             RCLCPP_DEBUG(node_->get_logger(), "Trajectory with %zu waypoints", num_waypoints);
         }
         return true;
@@ -4947,7 +5002,7 @@ namespace arms_controller_common
         updateParam();
         const auto resolved_linear_params = applyCartesianDefaults(linear_params);
 
-        // 2. 验证请求参数
+        // 2. Validate request
         std::string error_msg;
         if (!validateLinearRequest(resolved_linear_params, error_msg))
         {
@@ -4963,7 +5018,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 3. 获取当前关节位置
+        // 3. Current joint positions
         std::vector<double> current_joint_positions = getCurrentJointPositions(move_cartesian_joint_names_);
         if (current_joint_positions.empty())
         {
@@ -4985,7 +5040,7 @@ namespace arms_controller_common
             }
         }
 
-        // 4. 规划 MoveL 轨迹
+        // 4. Plan MoveL
         double period = 1.0 / ctrl_interfaces_.frequency_;
 
         const bool dual_arm = (resolved_linear_params.arm_name == "both");
@@ -5005,7 +5060,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 5. 设置成功响应
+        // 5. Success response
         trajectory_manager_.reset();
         interpolation_active_ = false;
         has_target_ = false;
@@ -5083,7 +5138,7 @@ namespace arms_controller_common
         const arms_ros2_control_msgs::msg::LinearMessage& linear_params,
         std::string& error_msg)
     {
-        // 验证手臂名称
+        // Validate arm name
         if (linear_params.arm_name.empty())
         {
             error_msg = "arm_name is empty";
@@ -5098,17 +5153,17 @@ namespace arms_controller_common
             return false;
         }
 
-        // 验证坐标系
+        // Validate frame
         if (linear_params.frame_id.empty())
         {
             error_msg = "frame_id is empty";
             return false;
         }
 
-        // 验证运动参数
+        // Validate motion params
         if (linear_params.time_mode)
         {
-            // 时间模式：需要有效的 duration
+            // Time mode: need valid duration
             if (linear_params.duration <= 0.001)
             {
                 error_msg = "Invalid duration in time mode: " + std::to_string(linear_params.duration);
@@ -5117,7 +5172,7 @@ namespace arms_controller_common
         }
         else
         {
-            // 参数约束模式：验证速度、加速度等参数
+            // Constraint mode: validate vel/acc
             if (linear_params.max_linear_velocity <= 0.0)
             {
                 error_msg = "max_linear_velocity must be > 0 in constraint mode";
@@ -5155,8 +5210,8 @@ namespace arms_controller_common
             }
         }
 
-        // 验证终点位姿
-        // 检查位置是否有效（非 NaN）
+        // Validate goal pose
+        // Position must be finite
         if (std::isnan(linear_params.endpoint.position.x) ||
             std::isnan(linear_params.endpoint.position.y) ||
             std::isnan(linear_params.endpoint.position.z))
@@ -5165,7 +5220,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 检查四元数是否有效（非 NaN 且模长接近 1）
+        // Quaternion finite and unit-length
         double qx = linear_params.endpoint.orientation.x;
         double qy = linear_params.endpoint.orientation.y;
         double qz = linear_params.endpoint.orientation.z;
@@ -5182,7 +5237,7 @@ namespace arms_controller_common
         {
             RCLCPP_WARN(node_->get_logger(),
                         "Quaternion norm is %.3f (should be 1.0), auto-normalizing", norm);
-            // 可以选择自动归一化，这里只是警告
+            // Could auto-normalize; warn only
         }
 
         if (linear_params.arm_name == "both")
@@ -5213,14 +5268,14 @@ namespace arms_controller_common
             }
         }
 
-        // 添加 kinematics 检查cartesian_manager_
-        if (!cartesian_manager_.hasKinematics()) // 需要添加这个方法
+        // Require kinematics on cartesian_manager_
+        if (!cartesian_manager_.hasKinematics())
         {
             error_msg = "Kinematics solver not set for MoveL planning";
             return false;
         }
 
-        //更新movel要用的关节名称列表
+        // Update MoveL joint name list
         move_cartesian_joint_names_ = cartesian_manager_.getMovelJointNames(linear_params.arm_name);
 
         return true;
@@ -5401,7 +5456,7 @@ namespace arms_controller_common
         updateParam();
         const auto resolved_circle_params = applyCartesianDefaults(circle_params);
 
-        // 2. 验证请求参数
+        // 2. Validate request
         std::string error_msg;
         if (!validateCircleRequest(resolved_circle_params, error_msg))
         {
@@ -5417,7 +5472,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 3. 获取当前关节位置
+        // 3. Current joint positions
         std::vector<double> current_joint_positions = getCurrentJointPositions(move_cartesian_joint_names_);
         if (current_joint_positions.empty())
         {
@@ -5426,7 +5481,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 4. 规划 MoveC 轨迹
+        // 4. Plan MoveC
         double period = 1.0 / ctrl_interfaces_.frequency_;
 
         const bool dual_arm = (resolved_circle_params.arm_name == "both");
@@ -5446,7 +5501,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 5. 设置成功响应
+        // 5. Success response
         trajectory_manager_.reset();
         interpolation_active_ = false;
         has_target_ = false;
@@ -5516,11 +5571,10 @@ namespace arms_controller_common
         circle_action_estimated_duration_ = 0.0;
     }
 
-    // 添加 MoveL 相关的辅助方法
     bool StateMoveJ::validateCircleRequest(const arms_ros2_control_msgs::msg::CircleMessage& circle_params,
                                            std::string& error_msg)
     {
-        // 验证手臂名称
+        // Validate arm name
         if (circle_params.arm_name.empty())
         {
             error_msg = "arm_name is empty";
@@ -5535,17 +5589,17 @@ namespace arms_controller_common
             return false;
         }
 
-        // 验证坐标系
+        // Validate frame
         if (circle_params.frame_id.empty())
         {
             error_msg = "frame_id is empty";
             return false;
         }
 
-        // 验证运动参数
+        // Validate motion params
         if (circle_params.time_mode)
         {
-            // 时间模式：需要有效的 duration
+            // Time mode: need valid duration
             if (circle_params.duration <= 0.001)
             {
                 error_msg = "Invalid duration in time mode: " + std::to_string(circle_params.duration);
@@ -5554,7 +5608,7 @@ namespace arms_controller_common
         }
         else
         {
-            // 参数约束模式：验证速度、加速度等参数
+            // Constraint mode: validate vel/acc
             if (circle_params.max_linear_velocity <= 0.0)
             {
                 error_msg = "max_linear_velocity must be > 0 in constraint mode";
@@ -5592,8 +5646,8 @@ namespace arms_controller_common
             }
         }
 
-        // 验证终点位姿
-        // 检查位置是否有效（非 NaN）
+        // Validate goal pose
+        // Position must be finite
         if (std::isnan(circle_params.endpoint.position.x) ||
             std::isnan(circle_params.endpoint.position.y) ||
             std::isnan(circle_params.endpoint.position.z))
@@ -5602,7 +5656,7 @@ namespace arms_controller_common
             return false;
         }
 
-        // 检查四元数是否有效（非 NaN 且模长接近 1）
+        // Quaternion finite and unit-length
         double qx = circle_params.endpoint.orientation.x;
         double qy = circle_params.endpoint.orientation.y;
         double qz = circle_params.endpoint.orientation.z;
@@ -5619,7 +5673,7 @@ namespace arms_controller_common
         {
             RCLCPP_WARN(node_->get_logger(),
                         "Quaternion norm is %.3f (should be 1.0), auto-normalizing", norm);
-            // 可以选择自动归一化，这里只是警告
+            // Could auto-normalize; warn only
         }
 
         if (circle_params.arm_name == "both")
@@ -5661,14 +5715,14 @@ namespace arms_controller_common
             }
         }
 
-        // 添加 kinematics 检查
-        if (!cartesian_manager_.hasKinematics()) // 需要添加这个方法
+        // Require kinematics
+        if (!cartesian_manager_.hasKinematics())
         {
             error_msg = "Kinematics solver not set for MoveL planning";
             return false;
         }
 
-        //更新movel要用的关节名称列表
+        // Update MoveL joint name list
         move_cartesian_joint_names_ = cartesian_manager_.getMovelJointNames(circle_params.arm_name);
 
         return true;

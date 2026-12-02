@@ -12,6 +12,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(dependencies
         hardware_interface
         rclcpp
+        rclcpp_lifecycle
         rclcpp_action
         pinocchio
         urdf
@@ -38,6 +39,7 @@ set(ARMS_CONTROLLER_COMMON_SOURCES
         src/FSM/StateHome.cpp
         src/FSM/StateHold.cpp
         src/FSM/StateMoveJ.cpp
+        src/FSM/JointCategoryParameters.cpp
         src/utils/GravityCompensation.cpp
         src/utils/HeadCouplingLimits.cpp
         src/utils/JointLimitsManager.cpp
@@ -75,6 +77,7 @@ target_include_directories(${PROJECT_NAME}
 target_link_libraries(${PROJECT_NAME} PUBLIC
         ${hardware_interface_TARGETS}
         ${rclcpp_TARGETS}
+        ${rclcpp_lifecycle_TARGETS}
         pinocchio::pinocchio
         ${urdf_TARGETS}
         ament_index_cpp::ament_index_cpp

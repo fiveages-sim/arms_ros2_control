@@ -1,24 +1,14 @@
 #include "arms_rviz_control_plugin/joint_control_panel.hpp"
 
 #include <rviz_common/display_context.hpp>
-#include <rclcpp/rclcpp.hpp>
-#include <geometry_msgs/msg/pose_stamped.hpp>
-#include <geometry_msgs/msg/pose.hpp>
-#include <geometry_msgs/msg/twist.hpp>
-#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/LinearMath/Quaternion.h>
 #include <algorithm>
 #include <cmath>
 #include <cctype>
-#include <QGridLayout>
-#include <QFontDatabase>
-#include <QFrame>
-#include <QToolButton>
 #include <QSignalBlocker>
+#include <arms_controller_common/FSM/JointCategoryParameters.h>
 #include <arms_controller_common/utils/Interpolation.h>
-#include <map>
-#include <set>
 #include <arms_controller_common/utils/FSMStateTransitionValidator.h>
 
 namespace
@@ -37,7 +27,7 @@ namespace
         return out;
     }
 
-    // ABB EulerZYX：从四元数提取 ZYX 欧拉角（roll=X, pitch=Y, yaw=Z）
+    // ABB EulerZYX from quaternion (roll=X, pitch=Y, yaw=Z)
     void eulerZyx(const geometry_msgs::msg::Quaternion& q_msg,
                   double& roll, double& pitch, double& yaw)
     {
@@ -261,7 +251,7 @@ namespace arms_rviz_control_plugin
         scroll_area_->setWidget(scroll_content_widget_.get());
         main_layout->addWidget(scroll_area_.get());
 
-        // OCS2 位姿类型 + 发送后保持输入：放在发送按钮上方
+        // OCS2 pose mode + hold-after-send above send button
         ocs2_pose_send_layout_ = std::make_unique<QVBoxLayout>();
         ocs2_pose_send_layout_->setSpacing(6);
 
@@ -307,6 +297,101 @@ namespace arms_rviz_control_plugin
 
     JointControlPanel::~JointControlPanel() = default;
 
+    std::vector<std::string> JointControlPanel::discoverJointControllers() const
+    {
+        std::vector<std::string> names;
+        if (!node_)
+        {
+            return names;
+        }
+        const std::string suffix = "_controller";
+        for (const auto& full_name : node_->get_node_names())
+        {
+            const auto slash = full_name.find_last_of('/');
+            const std::string name =
+                slash == std::string::npos ? full_name : full_name.substr(slash + 1);
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (lower == "hand_controller" ||
+                lower.find("gripper") != std::string::npos ||
+                lower.size() <= suffix.size() ||
+                lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) != 0)
+            {
+                continue;
+            }
+            names.push_back(name);
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        return names;
+    }
+
+    void JointControlPanel::refreshDiscoveredControllers()
+    {
+        available_controllers_ = discoverJointControllers();
+        available_categories_.clear();
+        category_to_controller_.clear();
+
+        std::string wbc_controller;
+
+        for (const auto& controller : available_controllers_)
+        {
+            std::string controller_lower = controller;
+            std::transform(controller_lower.begin(), controller_lower.end(),
+                           controller_lower.begin(), ::tolower);
+
+            if (controller_lower.find("head") != std::string::npos)
+            {
+                available_categories_.insert("head");
+                category_to_controller_["head"] = controller;
+            }
+            else if (controller_lower == "left_hand_controller")
+            {
+                available_categories_.insert("left_hand");
+                category_to_controller_["left_hand"] = controller;
+            }
+            else if (controller_lower == "right_hand_controller")
+            {
+                available_categories_.insert("right_hand");
+                category_to_controller_["right_hand"] = controller;
+            }
+            else if (controller_lower.find("body") != std::string::npos &&
+                controller_lower.find("ocs2_wbc_controller") == std::string::npos &&
+                controller_lower.find("ocs2_arm_controller") == std::string::npos)
+            {
+                available_categories_.insert("body");
+                category_to_controller_["body"] = controller;
+            }
+            else if (controller_lower.find("ocs2_wbc_controller") != std::string::npos)
+            {
+                wbc_controller = controller;
+                if (available_categories_.find("body") == available_categories_.end())
+                {
+                    available_categories_.insert("body");
+                }
+                if (available_categories_.find("head") == available_categories_.end())
+                {
+                    available_categories_.insert("head");
+                }
+            }
+        }
+
+        if (!wbc_controller.empty())
+        {
+            if (category_to_controller_.find("body") == category_to_controller_.end())
+            {
+                category_to_controller_["body"] = wbc_controller;
+            }
+            if (category_to_controller_.find("head") == category_to_controller_.end())
+            {
+                category_to_controller_["head"] = wbc_controller;
+            }
+        }
+
+        updateCategoryOptions();
+    }
+
     void JointControlPanel::onInitialize()
     {
         // Use RViz display context to get the node instead of creating a new one
@@ -338,84 +423,7 @@ namespace arms_rviz_control_plugin
                 }
             });
 
-        // Declare parameter with empty default
-        // node_->declare_parameter("joint_controllers", std::vector<std::string>());
-        if (!node_->has_parameter("joint_controllers")) {
-            node_->declare_parameter<std::vector<std::string>>(
-                "joint_controllers", std::vector<std::string>{});
-        }
-        // Get joint controllers from parameters
-        available_controllers_ = node_->get_parameter("joint_controllers").as_string_array();
-
-        // Determine available categories and map to controllers
-        available_categories_.clear();
-        category_to_controller_.clear();
-
-        std::string wbc_controller; // ocs2_wbc_controller（body/head 先登记；left/right 等关节名）
-
-        for (const auto& controller : available_controllers_)
-        {
-            std::string controller_lower = controller;
-            std::transform(controller_lower.begin(), controller_lower.end(),
-                           controller_lower.begin(), ::tolower);
-
-            if (controller_lower.find("head") != std::string::npos)
-            {
-                available_categories_.insert("head");
-                category_to_controller_["head"] = controller;
-            }
-            else if (controller_lower == "left_hand_controller")
-            {
-                available_categories_.insert("left_hand");
-                category_to_controller_["left_hand"] = controller;
-            }
-            else if (controller_lower == "right_hand_controller")
-            {
-                available_categories_.insert("right_hand");
-                category_to_controller_["right_hand"] = controller;
-            }
-            else if (controller_lower.find("body") != std::string::npos &&
-                controller_lower.find("ocs2_wbc_controller") == std::string::npos &&
-                controller_lower.find("ocs2_arm_controller") == std::string::npos)
-            {
-                // Only map body to dedicated body controller if it's not a WBC/arm controller
-                available_categories_.insert("body");
-                category_to_controller_["body"] = controller;
-            }
-            else if (controller_lower.find("ocs2_wbc_controller") != std::string::npos)
-            {
-                // ocs2_wbc_controller 可覆盖 body/head/left/right。
-                // left/right 依赖关节名，等 initializeJoints() 再按实际侧别添加；
-                // 这里只先登记 body/head（若尚无专用控制器）。
-                wbc_controller = controller;
-                if (available_categories_.find("body") == available_categories_.end())
-                {
-                    available_categories_.insert("body");
-                }
-                if (available_categories_.find("head") == available_categories_.end())
-                {
-                    available_categories_.insert("head");
-                }
-            }
-            // ocs2_arm_controller：left/right 同样延迟到 initializeJoints()
-        }
-
-        // Map body/head to WBC controller when no dedicated controller already claimed them.
-        // left/right are mapped later in initializeJoints() from joint-name sides.
-        if (!wbc_controller.empty())
-        {
-            if (category_to_controller_.find("body") == category_to_controller_.end())
-            {
-                category_to_controller_["body"] = wbc_controller;
-            }
-            if (category_to_controller_.find("head") == category_to_controller_.end())
-            {
-                category_to_controller_["head"] = wbc_controller;
-            }
-        }
-
-        // Update category combo box options
-        updateCategoryOptions();
+        refreshDiscoveredControllers();
 
         // Create subscribers
         // Subscribe to FSM command (dedicated topic for state transitions)
@@ -451,19 +459,6 @@ namespace arms_rviz_control_plugin
 
         // Initialize visibility based on default state (command = 2, not enabled)
         updatePanelVisibility();
-
-        RCLCPP_INFO(node_->get_logger(), "Joint Control Panel initialized with %zu controllers",
-                    available_controllers_.size());
-        if (!available_categories_.empty())
-        {
-            std::string categories_str;
-            for (const auto& cat : available_categories_)
-            {
-                if (!categories_str.empty()) categories_str += ", ";
-                categories_str += cat;
-            }
-            RCLCPP_INFO(node_->get_logger(), "Available categories: %s", categories_str.c_str());
-        }
     }
 
     void JointControlPanel::onBodyCurrentTargetReceived(
@@ -503,14 +498,14 @@ namespace arms_rviz_control_plugin
 
     void JointControlPanel::onFsmCommandReceived(const std_msgs::msg::Int32::SharedPtr msg)
     {
-        // 使用公共的状态转换验证工具类
+        // Shared FSM transition validator
         std::string new_state;
         bool valid_transition = arms_controller_common::FSMStateTransitionValidator::validateTransition(
             current_state_, msg->data, new_state);
 
         int32_t old_command = current_command_;
 
-        // 只有在有效转换时才更新状态和命令
+        // Update state/command only on valid transitions
         if (valid_transition)
         {
             current_state_ = new_state;
@@ -539,20 +534,140 @@ namespace arms_rviz_control_plugin
         }
         else if (msg->data == 0 || msg->data == 100)
         {
-            // 对于 command 0 和 100（切换姿态等特殊命令），不更新状态但允许处理
-            // 这些命令不影响状态转换
+            // Commands 0/100 (e.g. pose switch): allow without state update
+            // These commands do not change FSM state
             current_command_ = msg->data;
         }
-        // 如果转换无效，不更新任何状态
+        // Invalid transition: keep state
     }
 
-    std::string JointControlPanel::classifyJoint(const std::string& joint_name)
+    JointControlPanel::JointCategoryOverrides JointControlPanel::loadJointCategoryOverrides() const
+    {
+        JointCategoryOverrides result;
+        if (!node_ || available_controllers_.empty())
+        {
+            return result;
+        }
+
+        const std::pair<const char*, const char*> list_params[] = {
+            {"head_joints", "head"},
+            {"body_joints", "body"},
+            {"left_joints", "left"},
+            {"right_joints", "right"},
+        };
+
+        std::set<std::string> queued;
+        const auto assign_joint = [this, &result](const std::string& joint, const std::string& category) {
+            const auto existing = result.joints.find(joint);
+            if (existing != result.joints.end() && existing->second != category)
+            {
+                RCLCPP_WARN(node_->get_logger(),
+                            "Joint '%s' is listed as both '%s' and '%s'; keeping '%s'",
+                            joint.c_str(), existing->second.c_str(), category.c_str(), category.c_str());
+            }
+            result.joints[joint] = category;
+        };
+        const auto queue_joint = [&result, &queued](const std::string& joint) {
+            if (joint.empty() || result.joints.count(joint) == 0 || !queued.insert(joint).second)
+            {
+                return;
+            }
+            result.ordered_joints.push_back(joint);
+        };
+
+        bool pending = false;
+        try
+        {
+            auto temp_node = std::make_shared<rclcpp::Node>("joint_category_param_checker");
+            for (const auto& controller : available_controllers_)
+            {
+                auto param_client = std::make_shared<rclcpp::SyncParametersClient>(
+                    temp_node, "/" + controller);
+                if (!param_client->wait_for_service(std::chrono::milliseconds(100)))
+                {
+                    pending = true;
+                    continue;
+                }
+                if (!param_client->has_parameter("joints"))
+                {
+                    continue;
+                }
+
+                const auto controller_joints =
+                    param_client->get_parameter<std::vector<std::string>>("joints");
+                if (controller_joints.empty())
+                {
+                    pending = true;
+                    continue;
+                }
+
+                const std::string implicit =
+                    arms_controller_common::implicitCategoryForController(controller);
+                if (!implicit.empty())
+                {
+                    for (const auto& joint : controller_joints)
+                    {
+                        if (joint.empty())
+                        {
+                            continue;
+                        }
+                        assign_joint(joint, implicit);
+                        queue_joint(joint);
+                    }
+                    continue;
+                }
+
+                for (const auto& [param_name, category] : list_params)
+                {
+                    if (!param_client->has_parameter(param_name))
+                    {
+                        continue;
+                    }
+                    for (const auto& joint :
+                         param_client->get_parameter<std::vector<std::string>>(param_name))
+                    {
+                        if (!joint.empty())
+                        {
+                            assign_joint(joint, category);
+                        }
+                    }
+                }
+
+                for (const auto& joint : controller_joints)
+                {
+                    if (joint.empty())
+                    {
+                        continue;
+                    }
+                    if (result.joints.count(joint) == 0)
+                    {
+                        const std::string category = classifyJoint(joint);
+                        if (category.empty())
+                        {
+                            continue;
+                        }
+                        assign_joint(joint, category);
+                    }
+                    queue_joint(joint);
+                }
+            }
+            result.controllers_ready = !pending;
+        }
+        catch (const std::exception& e)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Failed to load joint category overrides: %s", e.what());
+        }
+
+        return result;
+    }
+
+    std::string JointControlPanel::classifyJoint(const std::string& joint_name) const
     {
         std::string joint_name_lower = joint_name;
         std::transform(joint_name_lower.begin(), joint_name_lower.end(),
                        joint_name_lower.begin(), ::tolower);
 
-        // Check for head joints
         if (joint_name_lower.find("head") != std::string::npos)
         {
             return "head";
@@ -611,8 +726,8 @@ namespace arms_rviz_control_plugin
             return "";
         }
 
-        // 3. 左臂 - 严格匹配
-        // 只匹配以 "left" 或 "l_" 开头，或以 'l' + 数字开头的关节
+        // 3. Left arm - strict match
+        // Match left / l_ / l+digit prefixes only
         bool is_left = (joint_name_lower.find("left") == 0) ||
                        (joint_name_lower.find("l_") == 0) ||
                        (joint_name_lower.length() >= 2 &&
@@ -625,7 +740,7 @@ namespace arms_rviz_control_plugin
             return "left";
         }
 
-        // 4. 右臂 - 严格匹配
+        // 4. Right arm - strict match
         bool is_right = (joint_name_lower.find("right") == 0) ||
                         (joint_name_lower.find("r_") == 0) ||
                         (joint_name_lower.length() >= 2 &&
@@ -638,7 +753,13 @@ namespace arms_rviz_control_plugin
             return "right";
         }
 
-        // Default to body. 无侧别前缀的单臂会在 initializeJoints() 中重归为 left。
+        if (joint_name_lower.rfind("waist", 0) == 0 ||
+            joint_name_lower.rfind("neck", 0) == 0)
+        {
+            return "";
+        }
+
+        // Default body; single-arm without side prefix remapped to left in initializeJoints().
         return "body";
     }
 
@@ -735,7 +856,7 @@ namespace arms_rviz_control_plugin
         left_current_pose_ = msg->pose;
         left_current_pose_valid_ = true;
 
-        // 相对模式保留用户输入的增量，不覆盖 spinbox
+        // Relative mode: keep user deltas; do not overwrite spinboxes
         if (use_relative_pose_ || left_arm_spinboxes_.size() < 6)
         {
             return;
@@ -821,7 +942,7 @@ namespace arms_rviz_control_plugin
             return false;
         }
 
-        // OCS2 + WBC body：仅 BODY_TRACKING 时走笛卡尔位姿发送；其它身体模式不显示发送
+        // OCS2 body Cartesian send only in BODY_TRACKING
         if (current_command_ == 3 && current_category_ == "body")
         {
             return isBodyTrackingPoseMode();
@@ -967,7 +1088,7 @@ namespace arms_rviz_control_plugin
             else if ((category == "left" || category == "right") &&
                 controller_lower.find("ocs2_arm_controller") != std::string::npos)
             {
-                // 单臂 MoveJ 只订阅 base topic，没有 /left|/right 子话题
+                // Single-arm MoveJ uses base topic only (no /left|/right)
                 if (single_arm_mode_)
                 {
                     return "/" + controller + "/target_joint_position";
@@ -981,7 +1102,7 @@ namespace arms_rviz_control_plugin
             }
         }
 
-        // Fallback：仅在 available_controllers_ 中查找，不硬编码不存在的控制器名
+        // Fallback: search available_controllers_ only
         if (category == "head")
         {
             for (const auto& controller : available_controllers_)
@@ -1063,6 +1184,15 @@ namespace arms_rviz_control_plugin
         right_relative_publisher_.reset();
         body_relative_publisher_.reset();
 
+        const auto log_pose_publishers = [this](const std::string& message) {
+            if (message == last_pose_publisher_log_)
+            {
+                return;
+            }
+            last_pose_publisher_log_ = message;
+            RCLCPP_INFO(node_->get_logger(), "%s", message.c_str());
+        };
+
         // For left/right/body category:
         // - OCS2 mode (command == 3): use PoseStamped / relative publishers
         // - MOVEJ mode (command == 4): use joint position publisher
@@ -1075,21 +1205,22 @@ namespace arms_rviz_control_plugin
                 left_relative_publisher_ = node_->create_publisher<geometry_msgs::msg::TwistStamped>(
                     "left_target/relative", 10);
                 refreshOcs2FrameParams();
-                RCLCPP_INFO(node_->get_logger(),
-                            "Updated publishers: left_target/stamped + left_target/relative");
+                log_pose_publishers("Updated publishers: left_target/stamped + left_target/relative");
             }
             else
             {
                 std::string topic_name = getControllerNameForCategory(current_category_);
                 if (topic_name.empty())
                 {
-                    RCLCPP_WARN(node_->get_logger(),
-                                "No joint-position topic for category '%s'", current_category_.c_str());
+                    if (!available_controllers_.empty())
+                    {
+                        RCLCPP_WARN(node_->get_logger(),
+                                    "No joint-position topic for category '%s'", current_category_.c_str());
+                    }
                     return;
                 }
                 joint_position_publisher_ = node_->create_publisher<std_msgs::msg::Float64MultiArray>(
                     topic_name, 10);
-                RCLCPP_INFO(node_->get_logger(), "Updated publisher to topic: %s", topic_name.c_str());
             }
         }
         else if (current_category_ == "right")
@@ -1101,21 +1232,22 @@ namespace arms_rviz_control_plugin
                 right_relative_publisher_ = node_->create_publisher<geometry_msgs::msg::TwistStamped>(
                     "right_target/relative", 10);
                 refreshOcs2FrameParams();
-                RCLCPP_INFO(node_->get_logger(),
-                            "Updated publishers: right_target/stamped + right_target/relative");
+                log_pose_publishers("Updated publishers: right_target/stamped + right_target/relative");
             }
             else
             {
                 std::string topic_name = getControllerNameForCategory(current_category_);
                 if (topic_name.empty())
                 {
-                    RCLCPP_WARN(node_->get_logger(),
-                                "No joint-position topic for category '%s'", current_category_.c_str());
+                    if (!available_controllers_.empty())
+                    {
+                        RCLCPP_WARN(node_->get_logger(),
+                                    "No joint-position topic for category '%s'", current_category_.c_str());
+                    }
                     return;
                 }
                 joint_position_publisher_ = node_->create_publisher<std_msgs::msg::Float64MultiArray>(
                     topic_name, 10);
-                RCLCPP_INFO(node_->get_logger(), "Updated publisher to topic: %s", topic_name.c_str());
             }
         }
         else if (current_category_ == "body" && isBodyTrackingPoseMode())
@@ -1125,69 +1257,82 @@ namespace arms_rviz_control_plugin
             body_relative_publisher_ = node_->create_publisher<geometry_msgs::msg::TwistStamped>(
                 "body_target/relative", 10);
             refreshOcs2FrameParams();
-            RCLCPP_INFO(node_->get_logger(),
-                        "Updated publishers: body_target/stamped + body_target/relative");
+            log_pose_publishers("Updated publishers: body_target/stamped + body_target/relative");
         }
         else
         {
             std::string topic_name = getControllerNameForCategory(current_category_);
             if (topic_name.empty())
             {
-                RCLCPP_WARN(node_->get_logger(),
-                            "No joint-position topic for category '%s'", current_category_.c_str());
+                if (!available_controllers_.empty())
+                {
+                    RCLCPP_WARN(node_->get_logger(),
+                                "No joint-position topic for category '%s'", current_category_.c_str());
+                }
                 return;
             }
             joint_position_publisher_ = node_->create_publisher<std_msgs::msg::Float64MultiArray>(
                 topic_name, 10);
-            RCLCPP_INFO(node_->get_logger(), "Updated publisher to topic: %s", topic_name.c_str());
         }
     }
 
     void JointControlPanel::updateCategoryOptions()
     {
-        category_combo_->clear();
+        const QString previous = category_combo_->currentData().toString();
+        {
+            QSignalBlocker blocker(category_combo_.get());
+            category_combo_->clear();
 
-        // Always add "全部" option
-        category_combo_->addItem("全部", "all");
+            category_combo_->addItem("全部", "all");
 
-        // Add available categories
-        if (available_categories_.find("body") != available_categories_.end())
-        {
-            category_combo_->addItem("Body", "body");
-        }
-        if (available_categories_.find("head") != available_categories_.end())
-        {
-            category_combo_->addItem("Head", "head");
-        }
-        if (available_categories_.find("left") != available_categories_.end())
-        {
-            category_combo_->addItem("Left", "left");
-        }
-        if (available_categories_.find("right") != available_categories_.end())
-        {
-            category_combo_->addItem("Right", "right");
-        }
-        // Add left hand and right hand categories if they exist in category_to_joints_
-        if (category_to_joints_.find("left_hand") != category_to_joints_.end() &&
-            !category_to_joints_["left_hand"].empty())
-        {
-            category_combo_->addItem("Left Hand", "left_hand");
-            available_categories_.insert("left_hand");
-        }
-        if (category_to_joints_.find("right_hand") != category_to_joints_.end() &&
-            !category_to_joints_["right_hand"].empty())
-        {
-            category_combo_->addItem("Right Hand", "right_hand");
-            available_categories_.insert("right_hand");
-        }
+            if (available_categories_.find("body") != available_categories_.end())
+            {
+                category_combo_->addItem("Body", "body");
+            }
+            if (available_categories_.find("head") != available_categories_.end())
+            {
+                category_combo_->addItem("Head", "head");
+            }
+            if (available_categories_.find("left") != available_categories_.end())
+            {
+                category_combo_->addItem("Left", "left");
+            }
+            if (available_categories_.find("right") != available_categories_.end())
+            {
+                category_combo_->addItem("Right", "right");
+            }
+            if (category_to_joints_.find("left_hand") != category_to_joints_.end() &&
+                !category_to_joints_["left_hand"].empty())
+            {
+                category_combo_->addItem("Left Hand", "left_hand");
+                available_categories_.insert("left_hand");
+            }
+            if (category_to_joints_.find("right_hand") != category_to_joints_.end() &&
+                !category_to_joints_["right_hand"].empty())
+            {
+                category_combo_->addItem("Right Hand", "right_hand");
+                available_categories_.insert("right_hand");
+            }
 
-        // Set default to first item
-        if (category_combo_->count() > 0)
-        {
-            category_combo_->setCurrentIndex(0);
-            current_category_ = category_combo_->currentData().toString().toStdString();
+            int index = 0;
+            if (!previous.isEmpty())
+            {
+                for (int i = 0; i < category_combo_->count(); ++i)
+                {
+                    if (category_combo_->itemData(i).toString() == previous)
+                    {
+                        index = i;
+                        break;
+                    }
+                }
+            }
+            if (category_combo_->count() > 0)
+            {
+                category_combo_->setCurrentIndex(index);
+                current_category_ = category_combo_->currentData().toString().toStdString();
+            }
+        }
         refreshHeadCouplingParameters();
-        }
     }
 
     bool JointControlPanel::hasControllerForCategory(const std::string& category)
@@ -1227,8 +1372,8 @@ namespace arms_rviz_control_plugin
 
         if (is_dual_arm_mode)
         {
-            // OCS2：绝对米/弧度 xyz+四元数（7）；绝对厘米/角度与相对 xyz+rpy（隐藏 qw），仅 command==3
-            // MOVEJ (command==4) 隐藏位姿 UI，改用关节 spinbox
+            // OCS2: abs m/rad xyz+quat(7); abs cm/deg and relative xyz+rpy (hide qw); command==3
+            // MOVEJ (command==4): hide pose UI, use joint spinboxes
             bool show_left = (current_category_ == "left" && current_command_ == 3);
             bool show_right = (current_category_ == "right" && current_command_ == 3);
             const bool hide_qw = use_relative_pose_ || useAbsoluteRpyUi();
@@ -1783,126 +1928,6 @@ namespace arms_rviz_control_plugin
         updateWaistControlsVisibility(shouldShowWaistControls());
     }
 
-    std::vector<std::string> JointControlPanel::getControllerJointOrderForCategory(
-        const std::string& category) const
-    {
-        // 面板可能早于 RViz ROS node 完成初始化。
-        // 没有 node 就无法创建参数客户端，因此保留当前从 joint_states 得到的顺序。
-        if (!node_)
-        {
-            return {};
-        }
-
-        // 只使用 category_to_controller_ 已映射的控制器；无映射则保持 joint_states 顺序。
-        const auto controller_it = category_to_controller_.find(category);
-        if (controller_it == category_to_controller_.end() || controller_it->second.empty())
-        {
-            return {};
-        }
-        const std::string& controller = controller_it->second;
-
-        try
-        {
-            // SyncParametersClient 不能复用已加入 executor 的 RViz node_。
-            auto temp_node = std::make_shared<rclcpp::Node>("joint_order_param_checker");
-            auto param_client = std::make_shared<rclcpp::SyncParametersClient>(
-                temp_node, "/" + controller);
-
-            if (!param_client->wait_for_service(std::chrono::milliseconds(100)))
-            {
-                RCLCPP_DEBUG(node_->get_logger(),
-                             "Parameter service for %s is not available; joint order unavailable for %s",
-                             controller.c_str(), category.c_str());
-                return {};
-            }
-
-            if (!param_client->has_parameter("joints"))
-            {
-                RCLCPP_DEBUG(node_->get_logger(),
-                             "Controller %s has no joints parameter; joint order unavailable for %s",
-                             controller.c_str(), category.c_str());
-                return {};
-            }
-
-            return param_client->get_parameter<std::vector<std::string>>("joints");
-        }
-        catch (const std::exception& e)
-        {
-            RCLCPP_WARN(node_->get_logger(),
-                        "Failed to read %s/joints for %s ordering: %s",
-                        controller.c_str(), category.c_str(), e.what());
-            return {};
-        }
-    }
-
-    std::vector<std::string> JointControlPanel::reorderJointsByControllerOrder(
-        const std::vector<std::string>& old_order,
-        const std::map<std::string, std::string>& joint_to_category,
-        const std::map<std::string, std::vector<std::string>>& category_order) const
-    {
-        // result 是最终面板内部顺序，后续会用于重建 category_to_joints_。
-        std::vector<std::string> result;
-        result.reserve(old_order.size());
-
-        // emitted 防止同一个关节被控制器顺序和 fallback 顺序重复加入。
-        std::set<std::string> emitted;
-
-        // handled_categories 保证每个带控制器顺序的分类只处理一次。
-        std::set<std::string> handled_categories;
-
-        for (const auto& joint_name : old_order)
-        {
-            // 用初始化阶段已经分类好的快照查询当前关节属于 Body/Head/Left/Right 等哪一类。
-            const auto cat_it = joint_to_category.find(joint_name);
-            const std::string category =
-                (cat_it != joint_to_category.end()) ? cat_it->second : std::string();
-
-            // 只有 category_order 中指定的分类才按控制器顺序重排。
-            const auto order_it = category_order.find(category);
-            if (order_it == category_order.end() || order_it->second.empty())
-            {
-                // 没有控制器顺序的分类保持 old_order 中的相对顺序。
-                if (emitted.insert(joint_name).second)
-                {
-                    result.push_back(joint_name);
-                }
-                continue;
-            }
-
-            if (handled_categories.insert(category).second)
-            {
-                // 先按控制器 joints 参数给出的权威顺序加入该分类的关节。
-                for (const auto& ordered_joint : order_it->second)
-                {
-                    // 只接受 joint_states 中真实存在且分类匹配的关节，避免参数中多余关节污染 UI。
-                    const auto ordered_cat_it = joint_to_category.find(ordered_joint);
-                    if (ordered_cat_it != joint_to_category.end() &&
-                        ordered_cat_it->second == category &&
-                        emitted.insert(ordered_joint).second)
-                    {
-                        result.push_back(ordered_joint);
-                    }
-                }
-
-                // 再把该分类中存在于 joint_states、但没有出现在控制器 joints 参数里的关节追加到末尾。
-                // 这样不会因为配置缺项导致 UI 丢失关节。
-                for (const auto& fallback_joint : old_order)
-                {
-                    const auto fallback_cat_it = joint_to_category.find(fallback_joint);
-                    if (fallback_cat_it != joint_to_category.end() &&
-                        fallback_cat_it->second == category &&
-                        emitted.insert(fallback_joint).second)
-                    {
-                        result.push_back(fallback_joint);
-                    }
-                }
-            }
-        }
-
-        // 返回新的全局 joint_names_ 顺序。调用方会据此重建所有 index 映射。
-        return result;
-    }
-
     void JointControlPanel::refreshHeadCouplingParameters(bool send_after_refresh)
     {
         if (!node_) return;
@@ -2276,7 +2301,7 @@ namespace arms_rviz_control_plugin
         applyDisplayUnitToPoseSpinboxes(left_arm_spinboxes_);
         applyDisplayUnitToPoseSpinboxes(right_arm_spinboxes_);
         applyDisplayUnitToPoseSpinboxes(body_pose_spinboxes_);
-        // 绝对模式下单位切换会在四元数 / RPY UI 间切换
+        // Absolute unit switch toggles quat vs RPY UI
         applyArmPoseUiMode("Left", left_arm_labels_, left_arm_spinboxes_, left_arm_row_layouts_);
         applyArmPoseUiMode("Right", right_arm_labels_, right_arm_spinboxes_, right_arm_row_layouts_);
         applyArmPoseUiMode("Body", body_pose_labels_, body_pose_spinboxes_, body_pose_row_layouts_);
@@ -2332,7 +2357,7 @@ namespace arms_rviz_control_plugin
             return;
         }
 
-        // 米/弧度绝对：直接显示四元数
+        // Absolute m/rad: show quaternion
         if (spinboxes.size() < 7)
         {
             return;
@@ -2412,7 +2437,7 @@ namespace arms_rviz_control_plugin
         }
         else
         {
-            // 绝对米/弧度：四元数分量无单位；相对模式由 applyArmPoseUiMode 覆盖
+            // Abs m/rad: unitless quat; relative overridden by applyArmPoseUiMode
             spinbox->setSuffix("");
             spinbox->setDecimals(4);
             spinbox->setSingleStep(0.01);
@@ -2446,7 +2471,7 @@ namespace arms_rviz_control_plugin
             }
             else
             {
-                // 绝对米/弧度：qx/qy/qz/qw
+                // Abs m/rad: qx/qy/qz/qw
                 spinboxes[i]->setSuffix("");
                 spinboxes[i]->setDecimals(4);
                 spinboxes[i]->setSingleStep(0.01);
@@ -2548,7 +2573,7 @@ namespace arms_rviz_control_plugin
             spinboxes[i]->blockSignals(blocked);
         }
 
-        // RPY UI 隐藏 qw；米/弧度绝对模式显示四元数含 qw
+        // RPY UI hides qw; abs m/rad shows quat including qw
         if (layouts[6])
         {
             for (int j = 0; j < layouts[6]->count(); ++j)
@@ -2590,7 +2615,7 @@ namespace arms_rviz_control_plugin
         if (pose_mode_combo_)
         {
             pose_mode_combo_->setVisible(show_pose_mode);
-            // Body：相对末端文案改为「相对身体」语义（数据仍用 relative_ee）
+            // Body: "relative EE" label means relative body (still relative_ee data)
             const int ee_idx = pose_mode_combo_->findData("relative_ee");
             if (ee_idx >= 0)
             {
@@ -2690,6 +2715,10 @@ namespace arms_rviz_control_plugin
                 return;
             }
             std::lock_guard<std::mutex> lock(frame_id_mutex_);
+            const std::string previous_base = ocs2_base_frame_;
+            const std::string previous_left = left_ee_frame_;
+            const std::string previous_right = right_ee_frame_;
+            const std::string previous_body = body_frame_;
             if (param_client->has_parameter("base_frame"))
             {
                 ocs2_base_frame_ = param_client->get_parameter<std::string>("base_frame");
@@ -2705,6 +2734,11 @@ namespace arms_rviz_control_plugin
             if (param_client->has_parameter("body_frame"))
             {
                 body_frame_ = param_client->get_parameter<std::string>("body_frame");
+            }
+            if (previous_base == ocs2_base_frame_ && previous_left == left_ee_frame_ &&
+                previous_right == right_ee_frame_ && previous_body == body_frame_)
+            {
+                return;
             }
             RCLCPP_INFO(node_->get_logger(),
                         "OCS2 frames from %s: base='%s' left_ee='%s' right_ee='%s' body='%s'",
@@ -2795,7 +2829,7 @@ namespace arms_rviz_control_plugin
                                       : frame;
         }
         msg.header.stamp = node_->get_clock()->now();
-        // 米/弧度：直接读四元数；厘米/角度：RPY → OrientZYX 四元数
+        // m/rad: read quat; cm/deg: RPY -> OrientZYX quat
         msg.pose = getArmPoseFromSpinboxes(spinboxes);
         pub->publish(msg);
         return true;
@@ -2923,9 +2957,6 @@ namespace arms_rviz_control_plugin
             setJointSpinboxFromSiValue(i, joint_positions_[i]);
         }
         updatePanelVisibility();
-        RCLCPP_INFO(node_->get_logger(),
-                    "Joint types and limits loaded for %zu joints",
-                    joint_names_.size());
         return true;
     }
 
@@ -2936,30 +2967,95 @@ namespace arms_rviz_control_plugin
             return;
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        if (last_joint_order_attempt_.time_since_epoch().count() != 0 &&
+            now - last_joint_order_attempt_ < std::chrono::milliseconds(500))
+        {
+            return;
+        }
+        last_joint_order_attempt_ = now;
+
+        const auto discovered = discoverJointControllers();
+        if (discovered.empty())
+        {
+            available_controllers_.clear();
+            controller_set_stable_since_ = {};
+            if (status_label_)
+            {
+                status_label_->setText("等待控制器出现...");
+            }
+            return;
+        }
+        if (discovered != available_controllers_ ||
+            controller_set_stable_since_.time_since_epoch().count() == 0)
+        {
+            if (discovered != available_controllers_)
+            {
+                available_controllers_ = discovered;
+                refreshDiscoveredControllers();
+            }
+            controller_set_stable_since_ = now;
+            if (status_label_)
+            {
+                status_label_->setText("等待控制器列表稳定...");
+            }
+            return;
+        }
+        if (now - controller_set_stable_since_ < std::chrono::seconds(8))
+        {
+            if (status_label_)
+            {
+                status_label_->setText("等待控制器列表稳定...");
+            }
+            return;
+        }
+
+        const auto category_overrides = loadJointCategoryOverrides();
+        if (!category_overrides.controllers_ready)
+        {
+            if (status_label_)
+            {
+                status_label_->setText("等待控制器 joints 参数...");
+            }
+            return;
+        }
+
+        const std::set<std::string> reported_joints(
+            joint_names_source.begin(), joint_names_source.end());
+        for (const auto& joint_name : category_overrides.ordered_joints)
+        {
+            if (reported_joints.count(joint_name) == 0)
+            {
+                if (status_label_)
+                {
+                    status_label_->setText("等待控制器关节出现在关节状态中...");
+                }
+                return;
+            }
+        }
+
         joint_names_.clear();
         joint_positions_.clear();
         joint_name_to_index_.clear();
         joint_to_category_.clear();
         category_to_joints_.clear();
 
-        // Filter and classify joints (empty category = gripper, skip)
-        for (size_t i = 0; i < joint_names_source.size(); ++i)
+        for (const auto& joint_name : category_overrides.ordered_joints)
         {
-            const std::string& joint_name = joint_names_source[i];
-            std::string category = classifyJoint(joint_name);
-            if (category.empty())
+            const auto listed = category_overrides.joints.find(joint_name);
+            if (listed == category_overrides.joints.end() || listed->second.empty())
             {
                 continue;
             }
-
-            size_t joint_index = joint_names_.size();
+            const std::string& category = listed->second;
+            const size_t joint_index = joint_names_.size();
             joint_names_.push_back(joint_name);
             joint_name_to_index_[joint_name] = joint_index;
             joint_to_category_[joint_name] = category;
             category_to_joints_[category].push_back(joint_index);
         }
 
-        // 单臂：无 left/right 前缀、无 body 控制器、但有 ocs2_arm/wbc → 归为 left（对接 left_target）。
+        // Single-arm: no side prefix, no body ctrl, has ocs2_arm/wbc -> left_target.
         single_arm_mode_ = false;
         {
             std::string wbc_controller;
@@ -3011,75 +3107,6 @@ namespace arms_rviz_control_plugin
             }
         }
 
-        // 分类快照（含单臂重归类），后续重排后据此重建映射，避免再次 classifyJoint。
-        const auto joint_categories_snapshot = joint_to_category_;
-
-        // Body 和灵巧手统一采用实际控制器的 joints 参数顺序。
-        std::map<std::string, std::vector<std::string>> controller_joint_order;
-        const bool has_body_joints = category_to_joints_.find("body") != category_to_joints_.end() &&
-            !category_to_joints_["body"].empty();
-        const auto now = std::chrono::steady_clock::now();
-        for (const std::string category : {"body", "left_hand", "right_hand"})
-        {
-            const auto joints_it = category_to_joints_.find(category);
-            if (joints_it == category_to_joints_.end() || joints_it->second.empty())
-            {
-                continue;
-            }
-            const auto controller_it = category_to_controller_.find(category);
-            if (category == "body" &&
-                (controller_it == category_to_controller_.end() || controller_it->second.empty()))
-            {
-                continue;
-            }
-            if (status_label_)
-            {
-                status_label_->setText(QString::fromStdString(
-                    "等待 " + category + " 控制器 joints 参数及匹配的关节状态..."));
-            }
-            if (last_joint_order_attempt_.time_since_epoch().count() != 0 &&
-                now - last_joint_order_attempt_ < std::chrono::milliseconds(500))
-            {
-                return;
-            }
-
-            const auto order = getControllerJointOrderForCategory(category);
-            bool ready = !order.empty();
-            if (category != "body")
-            {
-                // Float64MultiArray 不携带名称：禁止缺项、重复或追加未知关节。
-                std::set<std::string> discovered;
-                for (const auto index : joints_it->second)
-                {
-                    discovered.insert(joint_names_[index]);
-                }
-                const std::set<std::string> configured(order.begin(), order.end());
-                ready = ready && configured.size() == order.size() && configured == discovered;
-            }
-            if (!ready)
-            {
-                last_joint_order_attempt_ = now;
-                return;
-            }
-            controller_joint_order[category] = order;
-        }
-
-        joint_names_ = reorderJointsByControllerOrder(
-            joint_names_, joint_categories_snapshot, controller_joint_order);
-        joint_name_to_index_.clear();
-        joint_to_category_.clear();
-        category_to_joints_.clear();
-        for (size_t i = 0; i < joint_names_.size(); ++i)
-        {
-            const std::string& joint_name = joint_names_[i];
-            joint_name_to_index_[joint_name] = i;
-            const auto cat_it = joint_categories_snapshot.find(joint_name);
-            const std::string category =
-                (cat_it != joint_categories_snapshot.end()) ? cat_it->second : classifyJoint(joint_name);
-            joint_to_category_[joint_name] = category;
-            category_to_joints_[category].push_back(i);
-        }
-
         if (joint_names_.empty())
         {
             RCLCPP_WARN(node_->get_logger(), "初始化关节列表失败：未找到有效的关节名称");
@@ -3091,6 +3118,8 @@ namespace arms_rviz_control_plugin
             !category_to_joints_["left"].empty();
         bool has_right_joints = category_to_joints_.find("right") != category_to_joints_.end() &&
             !category_to_joints_["right"].empty();
+        bool has_body_joints = category_to_joints_.find("body") != category_to_joints_.end() &&
+            !category_to_joints_["body"].empty();
         bool is_dual_arm_mode = has_left_joints || has_right_joints;
 
         // Only advertise/subscribe right_current_target when the robot has a right arm.
@@ -3101,8 +3130,6 @@ namespace arms_rviz_control_plugin
                 right_current_target_subscriber_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
                     "right_current_target", 10,
                     std::bind(&JointControlPanel::onRightCurrentTargetReceived, this, std::placeholders::_1));
-                RCLCPP_INFO(node_->get_logger(),
-                            "Subscribed to right_current_target (right arm joints detected)");
             }
         }
         else
@@ -3157,7 +3184,7 @@ namespace arms_rviz_control_plugin
             }
         };
 
-        // Dual-arm / single-arm OCS2 UI: 7 行槽位；绝对米/弧度用四元数，厘米/角度与相对用 rpy
+        // Dual/single OCS2 UI: 7 rows; abs m/rad quat, cm/deg+relative rpy
         if (is_dual_arm_mode)
         {
             if (has_left_joints)
@@ -3225,7 +3252,7 @@ namespace arms_rviz_control_plugin
         // Parse joint types/limits from cached robot_description if available
         refreshJointMetadataFromCache();
 
-        // left/right 分类延迟到关节名分类后添加
+        // Defer left/right categories until joints are classified
         std::string wbc_controller;
         std::string arm_controller;
         for (const auto& controller : available_controllers_)
@@ -3248,12 +3275,6 @@ namespace arms_rviz_control_plugin
 
         if (!pose_arm_controller.empty() && (has_left_joints || has_right_joints))
         {
-            RCLCPP_INFO(node_->get_logger(),
-                        "Arm categories: left=%s right=%s single_arm=%s controller=%s",
-                        has_left_joints ? "yes" : "no",
-                        has_right_joints ? "yes" : "no",
-                        single_arm_mode_ ? "yes" : "no",
-                        pose_arm_controller.c_str());
             if (has_left_joints)
             {
                 available_categories_.insert("left");
@@ -3274,7 +3295,6 @@ namespace arms_rviz_control_plugin
                     {
                         category_combo_->setCurrentIndex(i);
                         current_category_ = "left";
-                        updatePublisher();
                         break;
                     }
                 }
@@ -3287,12 +3307,7 @@ namespace arms_rviz_control_plugin
 
         updateJointVisibility();
 
-        // Log classification results
-        RCLCPP_INFO(node_->get_logger(), "Initialized %zu joints for control", joint_names_.size());
-        for (const auto& [category, indices] : category_to_joints_)
-        {
-            RCLCPP_INFO(node_->get_logger(), "  %s: %zu joints", category.c_str(), indices.size());
-        }
+        RCLCPP_INFO(node_->get_logger(), "Initialized %zu joints", joint_names_.size());
     }
 
     void JointControlPanel::load(const rviz_common::Config& config)
@@ -3301,7 +3316,7 @@ namespace arms_rviz_control_plugin
         QString unit;
         if (config.mapGetString("DisplayUnit", &unit) && display_unit_combo_)
         {
-            // 兼容旧配置 AngleUnit: rad/deg
+            // Legacy AngleUnit: rad/deg
             if (unit == "rad")
             {
                 unit = "m_rad";

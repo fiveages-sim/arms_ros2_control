@@ -22,7 +22,7 @@ inline MpcExecutionParams computeMpcExecutionParams(const double controller_freq
     double mpc_frequency = static_cast<double>(mpc_frequency_param);
 
     if (mpc_frequency > 0.0) {
-        RCLCPP_INFO(logger, "MPC frequency from parameter: %.1f Hz", mpc_frequency);
+        RCLCPP_DEBUG(logger, "MPC frequency from parameter: %.1f Hz", mpc_frequency);
     }
 
     if (!(mpc_frequency > 0.0 && mpc_frequency <= controller_frequency_hz)) {
@@ -52,7 +52,7 @@ inline MpcExecutionParams computeMpcExecutionParams(const double controller_freq
     out.mpc_period_sec = 1.0 / mpc_frequency;
     out.thread_sleep_ms = static_cast<int>(2.0 / controller_frequency_hz * 1000.0);
 
-    RCLCPP_INFO(logger, "Thread sleep duration: %d ms (based on controller frequency: %.1f Hz)", out.thread_sleep_ms,
+    RCLCPP_DEBUG(logger, "Thread sleep duration: %d ms (based on controller frequency: %.1f Hz)", out.thread_sleep_ms,
                 controller_frequency_hz);
 
     return out;
