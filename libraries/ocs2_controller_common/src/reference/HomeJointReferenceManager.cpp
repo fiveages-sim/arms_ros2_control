@@ -1,11 +1,19 @@
 #include "ocs2_controller_common/reference/HomeJointReferenceManager.h"
 
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 #include <rclcpp/logging.hpp>
 
 namespace ocs2::controller_common {
+
+namespace {
+constexpr char kReferenceLogFormat[] =
+    "\n------------------------------------------------------------\n"
+    "HOME joint reference enabled=%s; %s\n"
+    "------------------------------------------------------------";
+}
 
 const std::vector<double> HomeJointReferenceManager::kEmpty{};
 
@@ -15,28 +23,33 @@ void HomeJointReferenceManager::logAppliedReference(const rclcpp::Logger& logger
     if (reset) {
         description << "reset to home_1";
     } else if (source_ == "home_joint_reference") {
-        description << "home_joint_reference set; using explicit vector";
+        description << "source=home_joint_reference (explicit vector)";
     } else {
-        description << "home_joint_reference unset; home_joint_reference_id="
-                    << resolved_id_ << " selects " << source_;
+        description << "source=" << source_ << " (home_joint_reference unset, id="
+                    << resolved_id_ << ')';
     }
-    description << "; q_home(rad)=[";
+    description << "\n  q_home (rad):";
+    std::string_view previous_group;
     for (size_t i = 0; i < joints.size(); ++i) {
-        if (i != 0) {
-            description << ", ";
+        const std::string_view name = expected_joint_names_.at(i);
+        const auto suffix = name.find("_joint");
+        const auto group = suffix == std::string_view::npos ? name : name.substr(0, suffix);
+        if (i == 0 || group != previous_group) {
+            description << "\n    " << group << ':';
+            previous_group = group;
         }
-        description << expected_joint_names_.at(i) << '=' << joints[i];
+        description << "  " << (suffix == std::string_view::npos ? name : name.substr(suffix + 1))
+                    << '=' << joints[i];
     }
-    description << ']';
     std::lock_guard<std::mutex> lock(applied_log_mutex_);
     applied_description_ = description.str();
-    RCLCPP_INFO(logger, "HOME joint reference enabled=%s; %s",
+    RCLCPP_INFO(logger, kReferenceLogFormat,
                 enabled ? "true" : "false", applied_description_.c_str());
 }
 
 void HomeJointReferenceManager::logReferenceEnabled(const rclcpp::Logger& logger) const {
     std::lock_guard<std::mutex> lock(applied_log_mutex_);
-    RCLCPP_INFO(logger, "HOME joint reference enabled=true; %s", applied_description_.c_str());
+    RCLCPP_INFO(logger, kReferenceLogFormat, "true", applied_description_.c_str());
 }
 
 void HomeJointReferenceManager::setExpectedJointNames(std::vector<std::string> joint_names) {
