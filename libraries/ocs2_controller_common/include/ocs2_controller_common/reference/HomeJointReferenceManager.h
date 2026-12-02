@@ -44,6 +44,9 @@ public:
     [[nodiscard]] const std::vector<double>& home1Joints() const;
     [[nodiscard]] const std::vector<double>& sessionJoints() const { return session_joints_; }
     [[nodiscard]] const std::string& sourceDescription() const { return source_; }
+    void logAppliedReference(const rclcpp::Logger& logger, bool enabled,
+                             const std::vector<double>& joints, bool reset = false);
+    void logReferenceEnabled(const rclcpp::Logger& logger) const;
 
 private:
     bool resolve(const std::vector<double>& explicit_ref, int id,
@@ -58,6 +61,9 @@ private:
     std::vector<std::vector<double>> home_configs_;
     std::vector<double> session_joints_;
     std::string source_{"home_1"};
+    int resolved_id_{0};
+    mutable std::mutex applied_log_mutex_;
+    std::string applied_description_;
     static const std::vector<double> kEmpty;
 
     mutable std::mutex limits_mutex_;

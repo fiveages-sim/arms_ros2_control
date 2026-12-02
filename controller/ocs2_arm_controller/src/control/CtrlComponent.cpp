@@ -185,10 +185,8 @@ namespace ocs2::mobile_manipulator
                     try
                     {
                         interface_->setHomeJointReferenceFromArmJoints(session);
-                        RCLCPP_INFO(node_->get_logger(),
-                                    "HOME joint reference applied live from %s (%zu joints)",
-                                    home_joint_ref_manager_.sourceDescription().c_str(),
-                                    session.size());
+                        home_joint_ref_manager_.logAppliedReference(
+                            node_->get_logger(), interface_->isHomeJointReferenceEnabled(), session);
                     }
                     catch (const std::exception& e)
                     {
@@ -854,7 +852,11 @@ namespace ocs2::mobile_manipulator
             }
         }
         interface_->setHomeJointReferenceEnabled(enabled);
-        RCLCPP_INFO(node_->get_logger(), "HOME joint reference %s", enabled ? "ON" : "OFF");
+        if (enabled) {
+            home_joint_ref_manager_.logReferenceEnabled(node_->get_logger());
+        } else {
+            RCLCPP_INFO(node_->get_logger(), "HOME joint reference OFF");
+        }
     }
 
     void CtrlComponent::setHomeJointReferenceJoints(const std::vector<double>& home_joints)
@@ -877,11 +879,8 @@ namespace ocs2::mobile_manipulator
                 interface_->setHomeJointReferenceEnabled(
                     interface_->homeJointReferenceDefaultEnabled());
             }
-            RCLCPP_INFO(node_->get_logger(),
-                        "HOME joint reference set from %s (%zu joints), enabled=%s",
-                        home_joint_ref_manager_.sourceDescription().c_str(),
-                        home_joints.size(),
-                        interface_->homeJointReferenceDefaultEnabled() ? "true" : "false");
+            home_joint_ref_manager_.logAppliedReference(
+                node_->get_logger(), interface_->isHomeJointReferenceEnabled(), home_joints);
         }
         catch (const std::exception& e)
         {
@@ -923,9 +922,7 @@ namespace ocs2::mobile_manipulator
         }
         interface_->setHomeJointReferenceFromArmJoints(home_1);
         interface_->setHomeJointReferenceEnabled(interface_->homeJointReferenceDefaultEnabled());
-        RCLCPP_INFO(node_->get_logger(),
-                    "HOME joint reference reset to home_1 (%zu joints), enabled=%s",
-                    home_1.size(),
-                    interface_->homeJointReferenceDefaultEnabled() ? "true" : "false");
+        home_joint_ref_manager_.logAppliedReference(
+            node_->get_logger(), interface_->isHomeJointReferenceEnabled(), home_1, true);
     }
 } // namespace ocs2::mobile_manipulator

@@ -1,5 +1,6 @@
 #include "ocs2_controller_common/reference/HomeJointReferenceManager.h"
 
+#include <sstream>
 #include <utility>
 
 #include <rclcpp/logging.hpp>
@@ -7,6 +8,36 @@
 namespace ocs2::controller_common {
 
 const std::vector<double> HomeJointReferenceManager::kEmpty{};
+
+void HomeJointReferenceManager::logAppliedReference(const rclcpp::Logger& logger, bool enabled,
+                                                    const std::vector<double>& joints, bool reset) {
+    std::ostringstream description;
+    if (reset) {
+        description << "reset to home_1";
+    } else if (source_ == "home_joint_reference") {
+        description << "home_joint_reference set; using explicit vector";
+    } else {
+        description << "home_joint_reference unset; home_joint_reference_id="
+                    << resolved_id_ << " selects " << source_;
+    }
+    description << "; q_home(rad)=[";
+    for (size_t i = 0; i < joints.size(); ++i) {
+        if (i != 0) {
+            description << ", ";
+        }
+        description << expected_joint_names_.at(i) << '=' << joints[i];
+    }
+    description << ']';
+    std::lock_guard<std::mutex> lock(applied_log_mutex_);
+    applied_description_ = description.str();
+    RCLCPP_INFO(logger, "HOME joint reference enabled=%s; %s",
+                enabled ? "true" : "false", applied_description_.c_str());
+}
+
+void HomeJointReferenceManager::logReferenceEnabled(const rclcpp::Logger& logger) const {
+    std::lock_guard<std::mutex> lock(applied_log_mutex_);
+    RCLCPP_INFO(logger, "HOME joint reference enabled=true; %s", applied_description_.c_str());
+}
 
 void HomeJointReferenceManager::setExpectedJointNames(std::vector<std::string> joint_names) {
     expected_joint_names_ = std::move(joint_names);
@@ -141,6 +172,7 @@ bool HomeJointReferenceManager::resolve(const std::vector<double>& explicit_ref,
 
     session_joints_ = std::move(candidate);
     source_ = std::move(candidate_source);
+    resolved_id_ = id;
 
     if (log_result) {
         RCLCPP_INFO(logger,
