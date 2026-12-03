@@ -37,6 +37,7 @@ find_package(lina_planning QUIET)
 add_library(${PROJECT_NAME} SHARED
     src/reference/HomeJointReferenceManager.cpp
     src/reference/PoseBasedReferenceManager.cpp
+    src/visualization/AsyncTelemetryPublisher.cpp
     src/visualization/Ocs2PinocchioVisualizer.cpp
 )
 

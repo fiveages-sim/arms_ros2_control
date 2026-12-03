@@ -11,7 +11,6 @@
 #include <ocs2_core/misc/LinearInterpolation.h>
 #include <ocs2_core/misc/LoadData.h>
 #include <ocs2_mpc/MPC_MRT_Interface.h>
-#include <ocs2_ros_interfaces/common/RosMsgConversions.h>
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
@@ -269,7 +268,7 @@ namespace ocs2::mobile_manipulator
                 poses = visualizer_->computeEndEffectorPoses(observation_.state);
             }
             auto pub_scope = rt_timing_.scope(&rt_timing_.ee_pub_us);
-            visualizer_->publishEndEffectorPoses(time, poses);
+            telemetry_.queuePoses(time, poses);
         }
     }
 
@@ -309,7 +308,7 @@ namespace ocs2::mobile_manipulator
             auto pub_scope = rt_timing_.scope(&rt_timing_.eval_obs_pub_us);
             if (shouldPublishDds(time))
             {
-                mpc_observation_publisher_->publish(ros_msg_conversions::createObservationMsg(observation_));
+                telemetry_.queueObservation(observation_);
             }
         }
 

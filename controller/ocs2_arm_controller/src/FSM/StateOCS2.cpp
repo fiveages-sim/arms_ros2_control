@@ -125,6 +125,7 @@ namespace ocs2::mobile_manipulator
     {
         // RT-safe: only signal MPC worker to stop. Join happens in tryFinishExit().
         // Visualization thread is owned by the controller activate lifetime — do not stop here.
+        ctrl_comp_->discardTelemetryObservation();
         mpc_update_requested_ = false;
         mpc_running_ = false;
     }

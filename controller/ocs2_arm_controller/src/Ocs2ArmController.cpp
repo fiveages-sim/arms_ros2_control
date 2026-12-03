@@ -517,6 +517,10 @@ namespace ocs2::mobile_manipulator
         publishCurrentFsmState();
         syncPoseTargetAcceptance();
 
+        if (!ctrl_comp_->startTelemetry()) {
+            ctrl_comp_->stopVisualizationThread();
+            return CallbackReturn::ERROR;
+        }
         return CallbackReturn::SUCCESS;
     }
 
@@ -525,6 +529,7 @@ namespace ocs2::mobile_manipulator
     {
         if (ctrl_comp_)
         {
+            ctrl_comp_->stopTelemetry();
             ctrl_comp_->stopVisualizationThread();
         }
         release_interfaces();
@@ -540,12 +545,14 @@ namespace ocs2::mobile_manipulator
     controller_interface::CallbackReturn Ocs2ArmController::on_error(
         const rclcpp_lifecycle::State& /*previous_state*/)
     {
+        if (ctrl_comp_) ctrl_comp_->stopTelemetry();
         return CallbackReturn::SUCCESS;
     }
 
     controller_interface::CallbackReturn Ocs2ArmController::on_shutdown(
         const rclcpp_lifecycle::State& /*previous_state*/)
     {
+        if (ctrl_comp_) ctrl_comp_->stopTelemetry();
         return CallbackReturn::SUCCESS;
     }
 
