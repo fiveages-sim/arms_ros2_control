@@ -17,12 +17,14 @@
 #include "arms_controller_common/FSM/ComplianceSupport.h"
 #include "arms_controller_common/FSM/CompliancePath.h"
 #include "arms_controller_common/FSM/PositionServoGuard.h"
+#include "arms_controller_common/utils/CollisionAvoidance.h"
 #include "arms_controller_common/utils/GravityCompensation.h"
 #include "arms_controller_common/utils/Kinematics.h"
 
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -38,6 +40,7 @@
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -71,6 +74,20 @@ namespace arms_controller_common
          */
         void setJointLayout(const std::vector<std::string>& controller_joint_names,
                             size_t arm_offset, int waist_index);
+
+        /**
+         * @brief 注入自碰撞模型（与 MOVEJ/OCS2 同一套 collisionLinkPairs）。
+         *
+         * 有了模型，本状态按**指令构型**自己算距离与距离梯度，把
+         * ḋ = ∂d/∂q·q̇ 作为速度约束直接塞进逆解（QP/DLS 都吃），手臂在求解
+         * 阶段就沿约束滑动而不是冲着身体去。minimum_distance 是停机阈值
+         * （模型里的 selfCollision.minimumDistance）：低于它就在保持实测位置
+         * 并锁存到 HOLD，作为避让失败的最后一层。
+         */
+        void setCollisionModel(const pinocchio::Model& model,
+                               const pinocchio::GeometryModel& geometry,
+                               const std::vector<std::string>& joint_names,
+                               double minimum_distance);
 
     private:
         // ── Per-arm runtime state (index 0 = left, 1 = right) ──
@@ -286,7 +303,28 @@ namespace arms_controller_common
          */
         void updateParam();
         bool checkMeasuredWorkspace();
+        bool checkAndHandleSelfCollision();
+        /** 按指令构型刷新最小距离与碰撞速度约束（降频，默认 50 Hz）。 */
+        void updateCollisionConstraints(double dt);
+        /**
+         * @brief 逆解 + 碰撞速度约束（ḋ ≥ −ξ(d)）。
+         *
+         * h = JᵀJ + diag(λ²)、g = Jᵀv，先解不含碰撞约束的基线（传了速度盒就是盒约束
+         * QP，传 nullptr 就是 DLS——DLS 本来没有盒），再把违反的约束当等式用 KKT
+         * 重新求解（任务在约束子空间里重新最优），夹盒后仍违反就丢更远的行重解。
+         * qp_to_model_v：QP 每个变量对应的模型速度索引（-1 = 该变量不参与约束）。
+         */
+        Eigen::VectorXd solveVelocityWithCollision(
+            const Eigen::MatrixXd& J, const Eigen::VectorXd& v_des,
+            const Eigen::VectorXd& lambda,
+            const Eigen::VectorXd* vmax_up, const Eigen::VectorXd* vmax_dn,
+            const std::vector<Eigen::Index>& qp_to_model_v);
+        /** 把 controller 关节区间 [offset, offset+nq) 的模型速度索引写进 dst[dst_offset..]。 */
+        void fillVelocityMap(std::vector<Eigen::Index>& dst, size_t dst_offset,
+                             size_t offset, size_t nq) const;
         bool stopForWorkspaceViolation(const std::string& reason);
+        /** 统一的锁存式安全停机：保持实测关节位置并请求 HOLD。 */
+        bool stopForSafetyViolation(const std::string& category, const std::string& reason);
         void setupWrenchSubscriptions();
         void setupTeleopSubscriptions();
 
@@ -304,6 +342,14 @@ namespace arms_controller_common
 
         /** 单点目标 / 轴切换 / 会话退出时抢占路径。 */
         void cancelPath(bool is_left, const char* reason);
+
+        /**
+         * @brief 把 50 Hz 刷新的碰撞距离一阶推进到当前构型。
+         *
+         * d(q_now) ≈ d(q_eval) + g·(q_now − q_eval)。梯度本来就有，代价是
+         * 每条约束一次点积；作用是让 500 Hz 的约束行不再停留在 20 ms 前的几何上。
+         */
+        void updatePredictedCollisionDistances();
 
         /** 记录一条路径事件（写 path_event_*，供面板显示）。任意线程可调。 */
         void recordPathEvent(bool is_left, const char* state, const std::string& message);
@@ -357,20 +403,6 @@ namespace arms_controller_common
         /** 联合解出的腰速度：积分进 hold_positions_，限幅与软限位在此统一处理。 */
         void applyWaistQdot(double qdot_w, double dt, double lower, double upper);
 
-        // 逆解（笛卡尔速度 v_des → 关节速度 qdot），可选 DLS 或 QP。
-        // QP: 加权单层 min 0.5·qdotᵀ(JᵀW²J+Λ²)qdot − (JᵀW²v)ᵀqdot
-        //     s.t. |qdot_i|≤vmax，W=diag(w,w,w,1,1,1)（平移软优先级）。
-        Eigen::VectorXd solveVelocityQp(const Eigen::MatrixXd& J,
-                                        const Eigen::VectorXd& v_des,
-                                        double lambda, const Eigen::VectorXd& vmax_up,
-                                        const Eigen::VectorXd& vmax_dn) const;
-        /** 同上，但每个变量可以用不同的正则强度（腰部与手臂分开）。 */
-        Eigen::VectorXd solveVelocityQp(const Eigen::MatrixXd& J,
-                                        const Eigen::VectorXd& v_des,
-                                        const Eigen::VectorXd& lambda_diag,
-                                        const Eigen::VectorXd& vmax_up,
-                                        const Eigen::VectorXd& vmax_dn) const;
-
         std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node_;
         std::shared_ptr<GravityCompensation> gravity_compensation_;
         std::shared_ptr<ArmKinematics> kinematics_;
@@ -382,7 +414,30 @@ namespace arms_controller_common
 
         // ── Shared joint command buffer (left then right) ──
         std::vector<double> hold_positions_;
-        bool workspace_fault_{false};  // Latched until explicitly entering COMPLIANCE again.
+        // 锁存至重新进入 COMPLIANCE：工作空间越界或自碰撞都走同一条安全停机路径。
+        bool safety_fault_{false};
+
+        // ── 自碰撞：停机守卫 + 逆解内的速度约束（宿主注入；见 setCollisionModel）──
+        CollisionAvoidance collision_;
+        bool collision_guard_enabled_{true};        // compliance_collision_guard_enable
+        bool collision_avoid_enabled_{true};        // compliance_collision_avoid_enable
+        double collision_threshold_{0.01};          // [m] 停机阈值 = minimumDistance
+        double collision_safe_distance_{0.02};      // [m] 允许停住的距离
+        double collision_activate_distance_{0.06};  // [m] 进入该距离才参与求解
+        double collision_approach_vel_{0.02};       // [m/s] 允许的最大接近速度
+        double collision_soft_band_{0.02};          // [m] 软激活带宽（activate 内侧）
+        double collision_check_period_{0.02};       // [s] 距离/梯度刷新周期
+        double collision_budget_us_{500.0};         // [us] 单次评估的 FCL 时间预算
+        int collision_max_pairs_{12};               // 单次最多跑 FCL 的碰撞对数
+        double collision_eval_elapsed_{1.0};
+        double collision_min_distance_{std::numeric_limits<double>::infinity()};
+        bool collision_distance_valid_{false};
+        std::vector<CollisionAvoidance::Constraint> collision_constraints_;
+        /// evaluate() 时的构型快照 + 原始距离：控制周期用它把距离一阶推进到当前构型。
+        /// 原始距离必须单独保存——constraint.distance 会被逐周期覆盖成预测值。
+        std::vector<double> collision_eval_positions_;
+        std::vector<double> collision_eval_distances_;
+        int collision_active_rows_{0};
 
         // ── Teleop / selection ──
         bool teleop_enable_{true};
@@ -441,6 +496,15 @@ namespace arms_controller_common
         // 跟踪。位控轴永远有增益（K·Δx），所以环境给增益就收敛（贴合成功）；
         // 不给增益也只是有界地"错"（align_max），不会 windup / 越顶越狠。
         bool align_enabled_{false};
+        // 标称偏转（TCP 系 RPY [rad]，开环叠在目标姿态上，力矩外环只修残余）。
+        // 静态默认值来自参数 compliance_align_cmd_rpy；如果收到过
+        // left/right_align_cmd 话题（逐周期可调），以话题值为准。
+        Eigen::Vector3d align_cmd_{Eigen::Vector3d::Zero()};
+        std::mutex align_cmd_mutex_;
+        Eigen::Vector3d align_cmd_stream_{Eigen::Vector3d::Zero()};
+        std::array<bool, 2> align_cmd_stream_valid_{{false, false}};
+        std::array<rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr, 2>
+            align_cmd_subs_;
         double align_max_{0.26};        // 偏置上限 [rad]（15°）
         double align_release_{1.0};     // 无接触时偏置的回中速率 [1/s]
         double align_torque_deadband_{0.02};  // Nm, independent of force-axis deadband
@@ -458,6 +522,12 @@ namespace arms_controller_common
         // Third-party position servo: estimates, not an identified plant model.
         bool servo_guard_enabled_{true};
         double servo_delay_{0.04};              // transport / execution delay [s]
+        // 路径顶点停留 [s]：仅 blend_radius=0（每段停到 0）时生效。
+        // 让实际位置环在顶点收敛后再走下一段，避免“没到顶点就切段”。
+        double path_corner_dwell_{0.0};
+        // 路径 doubleS jerk [m/s³]：仅 blend_radius=0 时生效；0 = 梯形。
+        // >0 时段首/段末 v=0、a=0，消掉梯形速度曲线的加速度阶跃。
+        double path_jerk_{0.0};
         double servo_bandwidth_hz_{3.0};        // lowest useful inner-loop bandwidth
         double servo_bandwidth_ratio_{0.2};     // outer / inner bandwidth ceiling
         std::vector<double> servo_stiffness_bound_{50000., 50000., 50000., 100., 100., 100.};
@@ -527,6 +597,9 @@ namespace arms_controller_common
         /// 连续路径：一条消息带全部角点，控制器本地规划 + 回放 + 速度前馈。
         static constexpr const char* kPathTopic[2] = {
             "left_compliance_path", "right_compliance_path"};
+        /// 逐周期流式标称偏转：Float64MultiArray[3] = TCP 系 RPY [rad]。
+        static constexpr const char* kAlignCmdTopic[2] = {
+            "left_align_cmd", "right_align_cmd"};
         static constexpr const char* kCurrentPoseTopic[2] = {
             "left_current_pose", "right_current_pose"};
         static constexpr const char* kCurrentTargetTopic[2] = {
@@ -592,4 +665,24 @@ namespace arms_controller_common
         bool waist_azimuth_filt_valid_{false};
         rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr waist_target_sub_;
     };
+
+    /**
+     * @brief 把宿主控制器的自碰撞检测注入 COMPLIANCE（两个控制器共用）。
+     *
+     * MOVEJ 用的是同一个 FCL 结果；这里把同一份几何模型交给 COMPLIANCE，
+     * 让它在逆解里用距离梯度做速度约束。CtrlComponent / WbcCtrlComponent 的
+     * 相关接口一致，所以用模板，省掉两份 20 行的重复代码。
+     */
+    template <class CtrlComponent>
+    inline void bindComplianceCollision(StateCompliance& state,
+                                        const std::shared_ptr<CtrlComponent>& ctrl_comp,
+                                        const std::vector<std::string>& joint_names)
+    {
+        if (!ctrl_comp || !ctrl_comp->interface_->isSelfCollisionEnabled()) return;
+        auto geometry = ctrl_comp->interface_->getPinocchioGeometryInterface();
+        if (!geometry) return;
+        state.setCollisionModel(ctrl_comp->interface_->getPinocchioInterface().getModel(),
+                                geometry->getGeometryModel(), joint_names,
+                                ctrl_comp->interface_->getSelfCollisionMinimumDistance());
+    }
 } // namespace arms_controller_common

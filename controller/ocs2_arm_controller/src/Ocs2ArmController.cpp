@@ -344,6 +344,7 @@ namespace ocs2::mobile_manipulator
 
                 if (ctrl_comp_->interface_->isSelfCollisionEnabled())
                 {
+                    // MOVEJ：命中即停。
                     state_list_.movej->setCollisionCheckCallback(
                         [ctrl_comp = ctrl_comp_](double /*threshold*/)
                         {
@@ -352,6 +353,11 @@ namespace ocs2::mobile_manipulator
                     state_list_.movej->setCollisionEnabled(true);
                     state_list_.movej->setCollisionThreshold(
                         ctrl_comp_->interface_->getSelfCollisionMinimumDistance());
+                    // COMPLIANCE：同一份 collisionLinkPairs，但用距离梯度做逆解约束
+                    // （不是撞上了才停）。
+                    if (state_list_.compliance)
+                        arms_controller_common::bindComplianceCollision(
+                            *state_list_.compliance, ctrl_comp_, joint_names_);
                 }
             }
 

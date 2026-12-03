@@ -69,6 +69,172 @@ double PathPlan::trapezoid_speed(double t, double distance, double speed, double
     return accel * (2.0 * t_acc - t);
 }
 
+PathPlan::SCurveProfile PathPlan::makeSCurve(double length, double vmax, double amax, double jerk)
+{
+    SCurveProfile p;
+    p.length = std::max(0.0, length);
+    p.vmax = std::max(0.0, vmax);
+    p.amax = std::max(1e-9, amax);
+    p.jerk = std::max(1e-9, jerk);
+    if (p.length <= 1e-12 || p.vmax <= 0.0) return p;
+
+    // 加速段（0→v）的行程。对称 doubleS：d = 0.5·v·(2·t_j + t_a)。
+    auto accel_distance = [&](double v) -> double
+    {
+        if (v <= 0.0) return 0.0;
+        const double v_a = p.amax * p.amax / p.jerk;  // 两段 jerk 斜坡获得的速度
+        if (v >= v_a)
+        {
+            const double t_j = p.amax / p.jerk;
+            const double t_a = (v - v_a) / p.amax;
+            return 0.5 * v * (2.0 * t_j + t_a);
+        }
+        const double t_j = std::sqrt(v / p.jerk);
+        return v * t_j;
+    };
+
+    double v_peak = p.vmax;
+    if (2.0 * accel_distance(v_peak) > p.length)
+    {
+        // 段太短，降峰值速度直到加减速行程正好填满。
+        double lo = 0.0;
+        double hi = p.vmax;
+        for (int i = 0; i < 60; ++i)
+        {
+            const double mid = 0.5 * (lo + hi);
+            if (2.0 * accel_distance(mid) <= p.length) lo = mid;
+            else hi = mid;
+        }
+        v_peak = lo;
+    }
+    p.v_peak = v_peak;
+    const double v_a = p.amax * p.amax / p.jerk;
+    if (v_peak >= v_a)
+    {
+        p.t_j = p.amax / p.jerk;
+        p.a_peak = p.amax;
+        p.t_a = (v_peak - v_a) / p.amax;
+    }
+    else
+    {
+        p.t_j = std::sqrt(std::max(0.0, v_peak / p.jerk));
+        p.a_peak = p.jerk * p.t_j;
+        p.t_a = 0.0;
+    }
+    const double d_acc = accel_distance(v_peak);
+    const double d_cruise = std::max(0.0, p.length - 2.0 * d_acc);
+    p.t_cruise = v_peak > 1e-12 ? d_cruise / v_peak : 0.0;
+    p.duration = 4.0 * p.t_j + 2.0 * p.t_a + p.t_cruise;
+    return p;
+}
+
+void PathPlan::sampleSCurve(const SCurveProfile& p, double t, double& distance, double& speed)
+{
+    distance = 0.0;
+    speed = 0.0;
+    if (p.duration <= 1e-12)
+    {
+        distance = p.length;
+        return;
+    }
+    double tr = std::clamp(t, 0.0, p.duration);
+    double s = 0.0;
+    double v = 0.0;
+    double a = 0.0;
+
+    auto jerk_step = [](double dt, double j, double a0, double v0, double s0,
+                        double& a1, double& v1, double& s1)
+    {
+        const double a_initial = a0;
+        const double v_initial = v0;
+        const double s_initial = s0;
+        a1 = a_initial + j * dt;
+        v1 = v_initial + a_initial * dt + 0.5 * j * dt * dt;
+        s1 = s_initial + v_initial * dt + 0.5 * a_initial * dt * dt +
+             j * dt * dt * dt / 6.0;
+    };
+    auto const_step = [](double dt, double a0, double v0, double s0,
+                         double& v1, double& s1)
+    {
+        const double v_initial = v0;
+        const double s_initial = s0;
+        v1 = v_initial + a0 * dt;
+        s1 = s_initial + v_initial * dt + 0.5 * a0 * dt * dt;
+    };
+
+    // 1) jerk +j
+    if (tr <= p.t_j)
+    {
+        jerk_step(tr, p.jerk, 0.0, 0.0, 0.0, a, v, s);
+        distance = s;
+        speed = v;
+        return;
+    }
+    jerk_step(p.t_j, p.jerk, 0.0, 0.0, 0.0, a, v, s);
+    tr -= p.t_j;
+
+    // 2) 恒加速 +a_peak
+    if (tr <= p.t_a)
+    {
+        const_step(tr, a, v, s, v, s);
+        distance = s;
+        speed = v;
+        return;
+    }
+    const_step(p.t_a, a, v, s, v, s);
+    tr -= p.t_a;
+
+    // 3) jerk -j
+    if (tr <= p.t_j)
+    {
+        jerk_step(tr, -p.jerk, a, v, s, a, v, s);
+        distance = s;
+        speed = v;
+        return;
+    }
+    jerk_step(p.t_j, -p.jerk, a, v, s, a, v, s);
+    tr -= p.t_j;
+
+    // 4) 匀速
+    if (tr <= p.t_cruise)
+    {
+        s += v * tr;
+        distance = s;
+        speed = v;
+        return;
+    }
+    s += v * p.t_cruise;
+    tr -= p.t_cruise;
+
+    // 5) jerk -j（减速开始，a 从 0 往下）
+    if (tr <= p.t_j)
+    {
+        jerk_step(tr, -p.jerk, 0.0, v, s, a, v, s);
+        distance = s;
+        speed = v;
+        return;
+    }
+    jerk_step(p.t_j, -p.jerk, 0.0, v, s, a, v, s);
+    tr -= p.t_j;
+
+    // 6) 恒减速 -a_peak
+    if (tr <= p.t_a)
+    {
+        const_step(tr, -p.a_peak, v, s, v, s);
+        distance = s;
+        speed = v;
+        return;
+    }
+    const_step(p.t_a, -p.a_peak, v, s, v, s);
+    tr -= p.t_a;
+
+    // 7) jerk +j，回到 a=0、v=0
+    const double dt = std::clamp(tr, 0.0, p.t_j);
+    jerk_step(dt, p.jerk, a, v, s, a, v, s);
+    distance = std::clamp(s, 0.0, p.length);
+    speed = std::max(0.0, v);
+}
+
 std::string PathPlan::build(const std::vector<PathWaypoint>& waypoints,
                             const PathPlanLimits& limits)
 {
@@ -80,11 +246,17 @@ std::string PathPlan::build(const std::vector<PathWaypoint>& waypoints,
         return "blend_radius 必须 >= 0";
     if (!std::isfinite(limits.lat_accel) || limits.lat_accel < 0.0)
         return "lat_accel 必须 >= 0";
+    if (!std::isfinite(limits.dwell) || limits.dwell < 0.0)
+        return "dwell 必须 >= 0";
+    if (!std::isfinite(limits.jerk) || limits.jerk < 0.0)
+        return "jerk 必须 >= 0";
     if (!std::isfinite(limits.duration) || limits.duration < 0.0)
         return "duration 必须 >= 0";
 
     closed_ = limits.closed;
     loops_ = std::max(1, limits.loops);
+    dwell_ = limits.dwell;
+    jerk_ = limits.jerk;
 
     // 去重：相邻重合点只保留一个；闭合时若首点被写了两遍则折掉尾部
     std::vector<PathWaypoint> pts;
@@ -280,6 +452,13 @@ std::string PathPlan::build(const std::vector<PathWaypoint>& waypoints,
     stop_at_waypoints_ = !(limits.blend_radius > 0.0);
 
     const bool by_duration = std::isfinite(limits.duration) && limits.duration > 0.0;
+    // dwell 只对“每段停到 0”且显式给定速度/加速度的路径有意义。
+    // blend_radius>0 时整条路径一条梯形，duration 模式还要反解速度，均不插入停留。
+    if (by_duration || !stop_at_waypoints_)
+    {
+        dwell_ = 0.0;
+        jerk_ = 0.0;
+    }
     double v_nom = limits.speed;
     double a_nom = limits.accel;
     if (by_duration)
@@ -354,7 +533,16 @@ std::string PathPlan::build(const std::vector<PathWaypoint>& waypoints,
         for (std::size_t i = 0; i < segment_count_; ++i)
         {
             seg_t0_[i] = t;
-            t += trapezoid_duration(segments_[i].length, speed_, accel_);
+            if (jerk_ > 0.0)
+            {
+                segments_[i].scurve = makeSCurve(segments_[i].length, speed_, accel_, jerk_);
+                t += segments_[i].scurve.duration;
+            }
+            else
+            {
+                t += trapezoid_duration(segments_[i].length, speed_, accel_);
+            }
+            t += dwell_;
         }
         seg_t0_[segment_count_] = t;   // 尾哨兵：单趟结束
         loop_duration_ = t;
@@ -420,10 +608,21 @@ void PathPlan::sample(double t, PathSample& out) const
         }
         const double tau = std::max(t_local - seg_t0_[index], 0.0);
         const double len = segments_[index].length;
-        fraction = len > 1e-12
-                       ? std::clamp(trapezoid_distance(tau, len, speed_, accel_) / len, 0.0, 1.0)
-                       : 1.0;
-        speed_now = trapezoid_speed(tau, len, speed_, accel_);
+        if (jerk_ > 0.0 && segments_[index].scurve.duration > 1e-12)
+        {
+            double dist = 0.0;
+            double speed = 0.0;
+            sampleSCurve(segments_[index].scurve, tau, dist, speed);
+            fraction = len > 1e-12 ? std::clamp(dist / len, 0.0, 1.0) : 1.0;
+            speed_now = speed;
+        }
+        else
+        {
+            fraction = len > 1e-12
+                           ? std::clamp(trapezoid_distance(tau, len, speed_, accel_) / len, 0.0, 1.0)
+                           : 1.0;
+            speed_now = trapezoid_speed(tau, len, speed_, accel_);
+        }
         if (reverse) speed_now = -speed_now;
     }
     else

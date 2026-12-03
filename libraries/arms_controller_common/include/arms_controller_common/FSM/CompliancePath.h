@@ -28,6 +28,12 @@ struct PathWaypoint
 struct PathPlanLimits
 {
     double blend_radius{0.0};   ///< [m] 圆角半径；0 = 每段独立加减速（角点停到 0）
+    /// [s] blend_radius=0 时每个顶点的停留时间；让实际位置环收敛后再走下一段。
+    /// blend_radius>0 或 duration>0 时忽略。0 = 不停留。
+    double dwell{0.0};
+    /// [m/s³] >0 且 blend_radius=0 时，每段改用 jerk 限制的 doubleS（七段式）：
+    /// 段首/段末 v=0、a=0，避免梯形速度曲线的加速度阶跃。0 = 梯形。
+    double jerk{0.0};
     double speed{0.05};         ///< [m/s] 轨迹速度上限；duration>0 时可省略
     double accel{0.2};          ///< [m/s²] 切向加减速；duration>0 时可省略
     double lat_accel{0.0};      ///< [m/s²] 圆角向心加速度上限；0 = 不限；仅圆角有效
@@ -79,6 +85,8 @@ public:
     double duration() const { return duration_; }                          ///< 含加减速 [s]
     double speed() const { return speed_; }                                ///< 实际速度 [m/s]
     double accel() const { return accel_; }
+    double dwell() const { return dwell_; }                                ///< 顶点停留 [s]
+    double jerk() const { return jerk_; }                                  ///< doubleS jerk [m/s³]
     double loop_duration() const { return loop_duration_; }              ///< 单趟时长 [s]
     /// true = 每段独立梯形（角点停到 0，无圆角）；false = 整条一条梯形 + 圆角过渡。
     bool stops_at_waypoints() const { return stop_at_waypoints_; }
@@ -102,6 +110,25 @@ public:
     static double trapezoid_speed(double t, double distance, double speed, double accel);
 
 private:
+    /// 每段的 doubleS（7 段式 S 曲线：jerk→恒加速→jerk→匀速→jerk→恒减速→jerk），
+    /// 与 lina_planning 的 Doubles / DoublesWithZeroBoundaryOfVelAndAcc 同结构。
+    struct SCurveProfile
+    {
+        double length{0.0};
+        double vmax{0.0};
+        double amax{0.0};
+        double jerk{0.0};
+        double t_j{0.0};        ///< 每端 jerk 斜坡时间
+        double t_a{0.0};        ///< 恒加速/恒减速时间
+        double t_cruise{0.0};
+        double v_peak{0.0};
+        double a_peak{0.0};
+        double duration{0.0};
+    };
+
+    static SCurveProfile makeSCurve(double length, double vmax, double amax, double jerk);
+    static void sampleSCurve(const SCurveProfile& p, double t, double& distance, double& speed);
+
     struct Segment
     {
         double length{0.0};
@@ -115,6 +142,9 @@ private:
         Eigen::Vector3d axis{Eigen::Vector3d::UnitZ()};
         double radius{0.0};
         double sweep{0.0};
+
+        /// 仅 stop_at_waypoints_ 且 jerk_>0 时有效。
+        SCurveProfile scurve{};
 
         Eigen::Quaterniond q0{Eigen::Quaterniond::Identity()};
         Eigen::Quaterniond q1{Eigen::Quaterniond::Identity()};
@@ -134,6 +164,10 @@ private:
     double duration_{0.0};
     /// true = 每段各自一条梯形曲线（段末速度归零）；false = 整条路径一条梯形。
     bool stop_at_waypoints_{false};
+    /// 顶点停留时间 [s]；只在 stop_at_waypoints_ 且非 duration 模式生效。
+    double dwell_{0.0};
+    /// doubleS jerk [m/s³]；0 = 梯形。只在 stop_at_waypoints_ 且非 duration 模式生效。
+    double jerk_{0.0};
     /// 每段起始时刻 [s]（单趟）。尾哨兵 seg_t0_[segment_count_] = loop_duration_。
     std::array<double, kMaxSegments + 1> seg_t0_{};
     /// 单趟时长 [s]（含段间停到 0 的全部加速/减速）。

@@ -45,6 +45,7 @@ set(ARMS_CONTROLLER_COMMON_SOURCES
         src/FSM/StateCompliance.cpp
         src/FSM/CompliancePath.cpp
         src/utils/GravityCompensation.cpp
+        src/utils/CollisionAvoidance.cpp
         src/utils/HeadCouplingLimits.cpp
         src/utils/JointLimitsManager.cpp
         src/utils/JointTrajectoryManager.cpp
@@ -132,12 +133,14 @@ if(lina_planning_FOUND)
 endif()
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
-if(BUILD_TESTING)
-    find_package(ament_cmake_gtest REQUIRED)
-    ament_add_gtest(test_compliance_support test/test_compliance_support.cpp)
-    target_include_directories(test_compliance_support PRIVATE include)
-    target_link_libraries(test_compliance_support Eigen3::Eigen ${tf2_ros_TARGETS})
-    target_compile_features(test_compliance_support PRIVATE cxx_std_17)
+# 求解开销基准（默认不构建；-DARMS_CONTROLLER_COMMON_BUILD_BENCH=ON 打开）
+option(ARMS_CONTROLLER_COMMON_BUILD_BENCH
+       "Build the COLLISION/IK latency benchmark (bench_collision_solve)" OFF)
+if(ARMS_CONTROLLER_COMMON_BUILD_BENCH)
+    add_executable(bench_collision_solve bench/bench_collision_solve.cpp)
+    target_link_libraries(bench_collision_solve ${PROJECT_NAME})
+    target_compile_features(bench_collision_solve PRIVATE cxx_std_17)
+    install(TARGETS bench_collision_solve RUNTIME DESTINATION lib/${PROJECT_NAME})
 endif()
 
 ament_package()

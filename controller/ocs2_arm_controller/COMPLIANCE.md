@@ -69,6 +69,27 @@ ros2 topic pub /fsm_command std_msgs/msg/Int32 "data: 5" -1
 6. **时钟回跳**（sim time 重置 / NTP 校时）→ 直接取消回放并就地保持，
    绝不用“钳到 0”处理（那等于把目标瞬移回路径起点）。
 
+**顶点 dwell**：`compliance_path_corner_dwell`（默认 `0`，w2 配 `0.1 s`）只在
+`blend_radius=0` 时生效。每段目标到达顶点后保持不动 `dwell` 秒，再走下一段；
+给位置环时间收敛，避免“目标已切到下一段、实际还没到顶点”造成的切角。
+它不是位置环延迟（`τe≈38 ms`），而是让顶点残余误差衰减：`t ≈ 0.16·ln(e0/ε)`。
+建议从 `0.05~0.2 s` 起调，按实测顶点误差决定；0.3 s 只在残余误差较大、
+容差很严时才需要。`blend_radius>0` 或 `duration>0` 时忽略。适合涂胶等需要
+精确过点的场景；停角期间胶阀流量需按工艺配合，避免堆胶。
+
+**doubleS（7 段式 S 曲线）**：`compliance_path_jerk`（默认 `0`，w2 配 `2.0 m/s³`）同样只在
+`blend_radius=0` 时生效。`>0` 时每段用 7 段式 S 曲线替换梯形曲线，段首段尾
+**速度、加速度都为 0**，因此顶点处换向发生在零速、零加速度状态——加速度不会阶跃。
+梯形曲线虽然速度也是 C0，但起停加速度从 0 直接跳到 `accel`，这个阶跃会通过
+非完全垂直于工件表面的力控轴耦合进法向力。`0` = 保持旧的梯形曲线。
+结构与 `lina_planning` 的 `Doubles` / `DoublesWithZeroBoundaryOfVelAndAcc` 相同
+（jerk→恒加速→jerk→匀速→jerk→恒减速→jerk）；只在段太短、达不到 `accel` 平台时
+才退化成三角加速度（此时峰值加速度 `< accel`，仍满足 jerk 限制）。
+`blend_radius>0` 或 `duration>0` 时忽略。建议 `0.5~2.0 m/s³`：太小会让每段
+明显变慢（`accel/jerk` 是加速度爬升时间，2.0 配 `accel=0.1` 即 50 ms），
+太大则退化回梯形。与 `compliance_path_corner_dwell` 配合使用时，
+dwell 从 S 曲线结束时（速度、加速度均为 0）开始计时。
+
 规划失败（角点数/长度/参数非法）会打 `ERROR` 并**不**执行，不会留下半条轨迹。
 
 以下三种情况也会被拒绝（日志给出具体原因）：
@@ -341,6 +362,8 @@ COMPLIANCE 力控轴在新零偏标定完成前保持禁用。校准过程与零
 | `compliance_hybrid_pos_vel_damping` | `0.0` | 基于上周期指令速度的实验性阻尼；指令速度不等于实测速度，默认关闭 |
 | `compliance_hybrid_pos_accel_ramp` | `0.0` | 位控轴速度斜坡时间 [s]；平移/旋转组分别共享一个缩放量以保持方向，可在机器人 `compliance.yaml` 中启用 |
 | `compliance_hybrid_pos_jerk_tau` | `0.0` | 拐角圆滑时间常数 τ [s]：jerk 上界 ≈ 2·vmax/(T·τ)，与加速度（T）解耦可调；0 = 自动取 T/3 |
+| `compliance_path_corner_dwell` | `0.0` | `blend_radius=0` 时每个顶点的停留时间 [s]；0 = 关闭。让实际位置收敛后再切段，避免切角 |
+| `compliance_path_jerk` | `0.0` | `blend_radius=0` 时的 jerk 上限 [m/s³]；`>0` 用 doubleS（7 段式），段首段尾 `v=a=0`，顶点换向无加速度阶跃。0 = 梯形曲线 |
 | `compliance_hybrid_cart_vmax` | `[0.15,…,0.6]` | 笛卡尔速度上限 [m/s, rad/s] |
 
 ### 力控（S=1）
@@ -443,14 +466,41 @@ approach_limit = min(force_vmax,
 
 本次代码及离线验证不会自动更新运行中机械臂的参数或发送运动指令；部署后的实际接触性能需在机验证。
 
-### 曲面贴合：力矩驱动的目标姿态偏置
+### 曲面贴合：目标姿态偏置
 
-`compliance_align_enable`（默认 `false`）为真时启用贴合外环。**它与力控轴（S=1）的根本区别是：输出不进关节位置积分，而是偏置目标姿态，由位控轴跟踪。**
+贴合由两层叠加而成，**都不进关节位置积分，只偏置目标姿态，由位控轴跟踪**：
+
+| 层 | 输入 | 开关 | 用途 |
+|----|------|------|------|
+| ① 标称偏转 | 你给的角度 `compliance_align_cmd_rpy`（TCP 系 RPY [rad]） | 恒生效（为 0 时无影响） | 工件倾角已知时**直接命令**工具倾多少 |
+| ② 力矩外环 | 实测力矩误差 → 导纳 → 轴角偏置 θ_bias（有界） | `compliance_align_enable`（默认 `false`） | 只修 ① 之后的残余贴合误差 |
 
 ```
-力矩误差 → 导纳（复用力控 D/死区/积分）→ 轴角偏置 θ_bias（有界）
-         → 绕接触点旋转虚拟目标位姿 → 位控轴(S=0)跟踪它
+目标姿态 R_tgt  ←① R_tgt·R(cmd)         （TCP 系，绕目标位置旋转）
+                ←② R(θ_bias)·上一步      （base 系，力矩误差驱动，|θ_bias|≤align_max）
+                → 位控轴(S=0) 用 K·Δx 跟踪
 ```
+
+两层都只改姿态：目标位置（通常是接触点/TCP）保持不变，所以工具是**绕接触点倾转**，不会产生切向平移。
+
+标称偏转有两个入口，**按需选一个**：
+
+| 入口 | 速率 | 适用 |
+|------|------|------|
+| 参数 `compliance_align_cmd_rpy` | 变更时生效（`updateParam()` 有 1 s 兜底刷新） | 固定倾角、手调 |
+| 话题 `/left_align_cmd`、`/right_align_cmd`（`std_msgs/Float64MultiArray[3]` = TCP 系 RPY [rad]） | **逐周期**（500 Hz 环路每拍读最新值） | 倾角随路径连续变化（曲面扫掠、锥面、变曲率） |
+
+```bash
+# 静态：绕工具 y 轴倾 5°
+ros2 param set /ocs2_arm_controller compliance_align_cmd_rpy "[0.0, 0.0873, 0.0]"
+
+# 逐周期流式（100~500 Hz 都可以，控制器每拍取最新一条）
+ros2 topic pub -r 100 /left_align_cmd std_msgs/msg/Float64MultiArray "{data: [0.0, 0.0873, 0.0]}"
+```
+
+话题一旦收到过合法消息（3 个有限值）就**覆盖**参数值，直到重新进入 COMPLIANCE（`enter()` 会清掉，回落到参数默认）。没有超时失效：流停了就保持最后的倾角。
+
+它和 `align_enabled` 无关：只想要固定/流式倾角时不打开力矩环；想让力矩环再自动修残余时打开 `compliance_align_enable`，两者叠加（力矩偏置在外面，base 系）。
 
 为什么这样才鲁棒：
 
@@ -458,7 +508,7 @@ approach_limit = min(force_vmax,
 - 环境不给增益（刚性/无 $k_\theta$）→ 偏置只是**有界地错**（`align_max`，默认 15°），**不会 windup、不会越顶越狠**；
 - 力矩消失或失去接触后由 `align_release` 自动回中（弹簧卸力后自然回位）；
 - **不加回弹项**：偏置本身就是"该姿态需要的让位量"，加弹簧会跟积分抢权限（可纠正量会被压到 $k_{i,max}/(D\cdot K)$ 量级）；有界 + 无接触回中已经够稳；
-- **转动中心取接触点估计**（RCC）：$\Delta_\perp=(f\times\tau)/|f|^2$，绕接触点转使接触点不迁移，避免"嘬入"把误差越转越大；
+- **转动中心是目标位置（TCP/接触点）**：只改姿态、不动位置目标，所以接触点不迁移。`compliance_align_rcc` 目前只保留配置位与遥测，不产生平移补偿（旧的 $\Delta_\perp=(f\times\tau)/|f|^2$ 已移除）；
 - 以唯一选中的平移力控轴作为贴合法向，与法兰朝向、实测合力方向无关。选择 Z 时沿 Z 力控，贴合只绕 X/Y 修正，不产生绕 Z 的偏置；切换轴时清除新法向上的历史偏置和积分。
 - 未选或选择多个平移力控轴时无法确定唯一贴合法向，清除贴合偏置和积分；平移力控仍照常执行。
 - 所选法向上的实测力绝对值小于 `kAlignMinForce`（1 N）或未完成校准时不做对准，偏置按回弹速率回中。
@@ -467,10 +517,11 @@ approach_limit = min(force_vmax,
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
+| `compliance_align_cmd_rpy` | `[0, 0, 0]` | 标称偏转（TCP 系 RPY [rad]），开环叠加，力矩环只修残余 |
 | `compliance_align_enable` | `false` | 启用贴合外环（力矩轴需 `S=0`） |
 | `compliance_align_max` | `0.26` | 姿态偏置上限 [rad]（15°）——决定最大可纠正的倾角 |
 | `compliance_align_release` | `1.0` | 无接触时偏置的回中速率 [1/s]（弹簧卸力后自动回位） |
-| `compliance_align_rcc` | `true` | 转动中心取接触点估计（防嘬入） |
+| `compliance_align_rcc` | `true` | 仅保留配置位与遥测，当前不做平移补偿 |
 
 **操作**：在 **ComplianceForcePanel → 曲面贴合** 分组里勾选「启用贴合外环」，设好最大偏置角、
 回中速率与 RCC，然后点 **应用设定**（与力控轴、F_des 一并下发）。面板同时显示左右臂当前让位角
@@ -548,6 +599,164 @@ Rx/Ry/Rz 为位控。返回成功表示配置已接受，控制循环下一次�
 这沿用力控行程参数，不对 S=0 的位控方向额外设置固定空间边界；上下限是逐轴值，不是平移距离球半径。
 HOLD 保持触发位置，不自动规划回退，也不等同于硬件急停；持续外力仍可能推动机械臂。
 
+#### 自碰撞：进逆解的速度约束
+
+碰撞不是"撞上了再停"，而是在**求逆解时**就作为约束参与求解。宿主控制器把 OCS2 用的
+同一套几何（`selfCollision.collisionLinkPairs`）注入 COMPLIANCE（`setCollisionModel()`），
+本状态每 `compliance_collision_check_hz`（默认 50 Hz）在**指令构型**上求：
+
+```
+d_k(q)        第 k 对的最短距离 [m]
+g_k = ∂d_k/∂q 距离梯度 [m/rad]（最近点 + 帧雅可比解析得到，Pinocchio 4 已无
+              computeDistanceDerivatives；v_p = J_v·q̇ + ω × r）
+ḋ_k = g_k·q̇
+```
+
+于是"不要撞上"就是一条速度线性约束，进入每个控制周期的逆解：
+
+```
+ḋ_k ≥ −ξ(d_k),   ξ(d) = clamp(approach_vel · (d − safe) / (activate − safe), −approach_vel, approach_vel)
+```
+
+- `d ≥ activate`：不加约束，正常跟踪。
+- `safe ≤ d < activate`：允许的接近速度随距离线性收敛到 0，越近越慢。
+- `d < safe`：要求主动退让（ḋ ≥ +approach_vel），把手臂推回安全间隙。
+- 求解统一走 `solveWithCollisionConstraints()`（QP / DLS 共用一个入口，区别只是有没有速度盒）：
+  先解不含碰撞约束的基线（有盒即盒约束 QP，无盒即 DLS）；两种方法**都**跑同一套碰撞检测，
+  把违反的约束当**等式**，用 KKT
+  （`H = JᵀJ + diag(λ²)`，`g = Jᵀv`）**重新求最优解**——任务在约束的子空间里重新分配，而不是
+  简单减掉一维；KKT 解再夹盒，夹盒若把最近的约束顶出去，就丢更远的行重解，直到最近的满足
+  或只剩它（**间隙越小越紧急**）。约束集本身不可行（两对碰撞要求相反方向）时也走这条路径。
+- **DLS 路径**（`compliance_hybrid_inverse_method: DLS`）：DLS 本来没有速度盒，所以不做夹取，
+  同一个 KKT 就是"带碰撞约束的阻尼最小二乘"——奇异方向仍由 λ 衰减，被约束挡住的运动量自动
+  转移到零空间（典型表现：末端保持跟踪，肘/腕把手臂撑开）。关节速度盒仍由
+  `finalizeArmSolve` 的事后 clamp / 限位逃逸处理（DLS 本来就如此）。
+- 分体模式每条臂的 7 个变量；全身模式（`compliance_waist_mode: qp`）用
+  `[腰, 左7, 右7]` 的联合变量，腰部也能参与让位。
+- 每周期最多 4 条约束（同一时刻真正贴很近的对很少），按距离升序取。
+
+**软激活（消除跨过 `activate` 时的 q̇ 阶跃）**：硬约束在 `d = activate` 处凭空多出
+一整行，而且右端是 `−ξ(activate) = −approach ≠ 0`，于是 `q̇` 会从"任务速度"一步
+跳到 `−approach`。这里在 `activate` 内侧留一条带宽 `compliance_collision_soft_band`
+（默认 0.02 m），用**基线解的实际接近速度** `b_base = a·x_base` 做插值：
+
+```
+w      = clamp((activate − d) / band, 0, 1)
+b_soft = (1 − w)·b_base + w·(−ξ(d))
+```
+
+- `d = activate`（`w = 0`）：约束恰好等于基线解 → **非绑定**，`q̇` 不跳；
+- `d ≤ activate − band`（`w = 1`）：退化成原来的硬约束；
+- 只在基线本就会违反时才生成行，基线已在退让时不加行。
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `compliance_collision_soft_band` | `0.02` | 软激活带宽 [m]；`0` = 关闭，恢复硬切换 |
+
+**距离/梯度的时域对齐（消除 20 ms 陈旧）**：距离与梯度按
+`compliance_collision_check_hz`（默认 50 Hz）刷新，而逆解按控制频率（500 Hz）跑。
+中间周期不能拿 20 ms 前的几何去约束当前构型，所以每个控制周期用**一阶预测**把
+距离推进到当前指令构型：
+
+```
+d(q_now) ≈ d(q_eval) + g·(q_now − q_eval)
+```
+
+`g` 就是上面算出来的距离梯度，代价是每条约束一次点积（无额外 FCL）。它同时解决
+两类现象：
+
+- 手臂每周期都在动，旧距离会让约束"刚满足又立刻违反"——表现为贴边时的顿挫；
+- 20 ms 内累积的位移不再被忽略，靠近时更早开始减速。
+
+预测始终从**刷新时刻记录的原始距离**推进（不是逐周期累加），所以不会漂移；
+停机守卫仍然使用实测距离（`collision_min_distance_`），避免预测误差导致误停机。
+
+**兜底停机**：距离仍低于 `selfCollision.minimumDistance` 时保持实测位置并锁存到 HOLD
+（日志 `COMPLIANCE self-collision protection`）。与工作空间越界一样不会自动恢复，
+退出后可用 MOVEJ/手动把手臂移出再重新进入。
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `compliance_collision_avoid_enable` | `true` | 关闭后不再把约束送进逆解（只剩兜底停机） |
+| `compliance_collision_safe_distance` | `0.02` | 允许停住的最小间隙 [m]；必须 > `minimumDistance` |
+| `compliance_collision_activate_distance` | `0.06` | 进入该距离开始约束 [m] |
+| `compliance_collision_approach_vel` | `0.02` | 允许的最大接近/退让速度 [m/s] |
+| `compliance_collision_check_hz` | `50.0` | 距离/梯度刷新频率（粗筛后每拍约 3 对，W2 实测 ~6 µs） |
+| `compliance_collision_guard_enable` | `true` | 兜底停机开关（不影响上面的避让） |
+| `compliance_collision_max_pairs` | `12.0` | 单次最多真正跑 FCL 的对数（按包围球下界取最近的）。YAML 写 `12.0`：它是 double 参数，写整数会被 rclcpp 拒绝 |
+| `compliance_collision_budget_us` | `500` | 单次评估的 FCL 时间预算 [µs]；0 = 不限 |
+
+
+#### 开销（实测）
+
+`bench_collision_solve`（`arms_controller_common/bench/`）用真实模型 + 真实碰撞对测量：
+
+```bash
+colcon build --packages-select arms_controller_common \
+  --cmake-args -DARMS_CONTROLLER_COMMON_BUILD_BENCH=ON
+# 参数：<urdf> <task.info> [样本数] [random|near_contact|near_home] [max_pairs] [budget_us]
+ros2 run arms_controller_common bench_collision_solve \
+  /path/to/robot.urdf /path/to/config/ocs2/fixed_base.info 5000 near_contact
+```
+
+W2 全身（42 对连杆 → 58 个碰撞对，圆柱 + 少量手部网格），20000 个**近接触**构型
+（只保留最小间隙落在 `[safe, activate]` 的，每个都触发活动集），任务故意顶着最近那对
+碰撞推进：
+
+| 阶段 | mean | p50 | p95 | p99 | 占 2 ms |
+|------|------|-----|-----|-----|---------|
+| 碰撞检测（FK+FCL+梯度） | 6.3 µs | 6.1 | 8.0 | 8.4 | 0.32% |
+| 单臂 QP（7 变量，仅盒） | 0.5 µs | 0.5 | 0.5 | 0.5 | 0.02% |
+| 单臂 QP + 碰撞约束 | 0.8 µs | 0.7 | 1.2 | 1.2 | 0.04% |
+| 单臂 DLS + 碰撞约束 | 0.6 µs | 0.4 | 0.9 | 1.0 | 0.03% |
+| 腰+双臂 QP（15 变量，仅盒） | 1.3 µs | 1.3 | 1.4 | 1.4 | 0.07% |
+| 腰+双臂 QP + 碰撞约束 | 2.6 µs | 2.6 | 2.7 | 2.8 | 0.13% |
+| 腰+双臂 DLS + 碰撞约束 | 2.1 µs | 2.1 | 2.2 | 2.3 | 0.11% |
+
+**粗筛把 58 对压到每拍 3.3 对**（包围球下界已超 `activate` 的直接跳过），
+检测按 50 Hz 刷新 → 摊薄 **0.6 µs + 求解 1.5 µs ≈ 2 µs/周期（0.1% 预算）**。
+
+#### 穿透时的语义（为什么必须保留带符号距离）
+
+`enable_signed_distance` 必须保持 coal 默认的 `true`：
+
+| 配置 | 分离时 | 穿透时 |
+|------|--------|--------|
+| `true`（默认，本项目采用） | 距离/法向正常，0.3–0.4 µs | 距离为**负**（真实穿透深度）+ 有效法向；EPA 5–10 µs（圆柱） |
+| `false` | 同左 | `min_distance ≡ +0`，`nearest_points`/`normal` **全是 NaN** |
+
+关掉它以后，距离虽然还是 0（足够让停机守卫触发），但**方向没了**：约束建不出梯度，
+"按最大退让处理"根本无从谈起，只能整场转 HOLD。而代价只在穿透那一拍出现，
+所以没有理由关。
+
+另一个坑：**穿透时不能用 `(p2−p1)` 归一化当方向**。coal 的 `normal` 定义是
+`(p2−p1)/d`，`d<0` 时两者符号相反（实测 −10 cm 穿透时 `(p2−p1)` 指向 −z，真实梯度是
++z）。代码直接用 `DistanceResult::normal`（判定用有限差分核对过，分离/穿透两种情形
+都一致），只在它退化时才退回两几何体中心连线。
+
+#### 开销由碰撞体类型决定，不是约束数
+
+同一个 M6 模型（28 对连杆）换碰撞体，检测耗时差 3 个数量级：
+
+| 碰撞体 | 单次检测 | 说明 |
+|--------|----------|------|
+| `collider:=simple`（圆柱/盒） | **5 µs** | 每拍约 1 对 FCL |
+| `collider:=convex`（默认，BVH 网格） | **3.2 ms**（预算截断后仍超） | 单对网格-网格 ~70 ms |
+
+网格慢的原因已定位，**不是** EPA，也**不是** BVH 没建树（`getNumBVs = 2×tris`，
+AABB 也有限）：coal 对网格-网格距离走支撑函数，51k 三角形的网格单次调用约 70 ms，
+**即使两个几何体相距 1.6 m**。下列办法都无效（实测）：`rel_err` / `abs_err`、
+`gjk_max_iterations=100`、`enable_cached_gjk_guess=false`、`computeLocalAABB()`、
+`buildTree()`。
+
+因此：
+
+- 500 Hz 环路里**必须用基本体**碰撞模型（圆柱/盒/球）；网格只留给可视化或 MPC 端。
+- 必须用网格时，靠 `compliance_collision_max_pairs` + `compliance_collision_budget_us`
+  兜住单周期上限（按包围球下界近→远取对，超预算立刻停；漏掉的都是更远的对，
+  下一拍再算）。注意预算只能限制"跑几对"，单对网格本身就超预算时仍会超时，
+  所以这只是兜底，不是解决方案。
+
 #### 两种模式
 
 | 模式 | 控制器 | 求解 | 腰部 |
@@ -597,6 +806,8 @@ s.t.  |q̇_arm,i| ≤ vmax_i                (关节限位/6-7 轴耦合边界的
 | `compliance_wrist_coupling_max` | `0.0`（关闭） | 6/7 轴耦合上限：\|q6\|+\|q7\| ≤ max [rad]（110° = `1.9199`，说明书图 4-4 八边形可行域的斜边；直边已由 URDF 限位覆盖）。≤0 关闭。w2/M6 CCS 配 `1.9199`；**只有 QP 把盒放进求解**，DLS 下仅由事后 L1 投影兜底 |
 | `compliance_hybrid_dls_lambda` | `0.05` | DLS 正则化系数（DLS 不带速度盒，仅作对照/调试） |
 | `compliance_hybrid_qp_lambda` | `1.0` | QP 正则化系数。任务增益 = σ²/(σ²+λ²)：λ=1.0 时 σ=0.5 只剩 20%，调跟踪增益先看这一项（w2 配 `0.1`） |
+| `compliance_collision_avoid_enable` | `true` | 自碰撞速度约束进逆解（详见“自碰撞：进逆解的速度约束”）；false 只剩兜底停机 |
+| `compliance_collision_guard_enable` | `true` | 低于 `minimumDistance` 时的兜底停机 |
 
 ### 力信号与校准
 

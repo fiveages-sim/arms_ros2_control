@@ -190,7 +190,7 @@ namespace arms_controller_common
 
     FSMStateName StateCompliance::checkChange()
     {
-        if (workspace_fault_) return FSMStateName::HOLD;
+        if (safety_fault_) return FSMStateName::HOLD;
         switch (ctrl_interfaces_.fsm_command_)
         {
         case 2:  return FSMStateName::HOLD;
@@ -246,7 +246,49 @@ namespace arms_controller_common
         };
 
         servo_guard_enabled_ = get_bool("compliance_servo_guard_enable", servo_guard_enabled_);
+        collision_guard_enabled_ =
+            get_bool("compliance_collision_guard_enable", collision_guard_enabled_);
+        collision_avoid_enabled_ = get_bool(
+            "compliance_collision_avoid_enable", collision_avoid_enabled_);
+        collision_safe_distance_ = get_double(
+            "compliance_collision_safe_distance", collision_safe_distance_);
+        collision_activate_distance_ = get_double(
+            "compliance_collision_activate_distance", collision_activate_distance_);
+        collision_approach_vel_ = get_double(
+            "compliance_collision_approach_vel", collision_approach_vel_);
+        {
+            const double check_hz = get_double("compliance_collision_check_hz", 50.0);
+            collision_check_period_ = check_hz > 0.0 ? 1.0 / check_hz : 0.0;
+        }
+        collision_budget_us_ = std::max(
+            0.0, get_double("compliance_collision_budget_us", collision_budget_us_));
+        collision_max_pairs_ = std::max(0, static_cast<int>(get_double(
+            "compliance_collision_max_pairs", collision_max_pairs_)));
+        // 安全距离必须落在停机阈值与激活距离之间；配置反了就退回默认值。
+        if (collision_safe_distance_ < std::max(0.0, collision_threshold_) ||
+            collision_activate_distance_ <= collision_safe_distance_)
+        {
+            static rclcpp::Clock kCollisionParamClock(RCL_STEADY_TIME);
+            RCLCPP_WARN_THROTTLE(
+                node_->get_logger(), kCollisionParamClock, 10000,
+                "COMPLIANCE: invalid collision distances (safe=%.3f, activate=%.3f, "
+                "minimumDistance=%.3f); falling back to safe=%.3f/activate=%.3f m",
+                collision_safe_distance_, collision_activate_distance_, collision_threshold_,
+                std::max(0.02, collision_threshold_ + 0.005),
+                std::max(0.02, collision_threshold_ + 0.005) + 0.04);
+            collision_safe_distance_ = std::max(0.02, collision_threshold_ + 0.005);
+            collision_activate_distance_ = collision_safe_distance_ + 0.04;
+        }
+        // 软激活带宽：在 activate 内侧该宽度内把约束从"恰好等于基线"渐变到硬约束，
+        // 消除跨过 activate 时的 q̇ 阶跃。0 = 关闭（旧的硬切换行为）。
+        // 必须放在上面的距离校验之后，否则配置非法时会用到过期的区间宽度。
+        collision_soft_band_ = std::clamp(
+            get_double("compliance_collision_soft_band", collision_soft_band_),
+            0.0, std::max(0.0, collision_activate_distance_ - collision_safe_distance_));
         servo_delay_ = get_double("compliance_servo_delay", servo_delay_);
+        path_corner_dwell_ = std::max(
+            0.0, get_double("compliance_path_corner_dwell", path_corner_dwell_));
+        path_jerk_ = std::max(0.0, get_double("compliance_path_jerk", path_jerk_));
         servo_bandwidth_hz_ = get_double("compliance_servo_bandwidth_hz", servo_bandwidth_hz_);
         servo_bandwidth_ratio_ = get_double("compliance_servo_bandwidth_ratio", servo_bandwidth_ratio_);
         get_array("compliance_servo_stiffness_bound", servo_stiffness_bound_);
@@ -287,6 +329,15 @@ namespace arms_controller_common
         align_rcc_       = get_bool("compliance_align_rcc", align_rcc_);
         align_torque_deadband_ = get_double("compliance_align_torque_deadband", align_torque_deadband_);
         align_rotational_damping_ = get_double("compliance_align_rotational_damping", align_rotational_damping_);
+        {
+            // 标称偏转：TCP 系 RPY [rad]，工件倾角已知时直接给角度（开环）。
+            // 这是静态默认值；收到 left/right_align_cmd 话题后以话题值为准。
+            std::vector<double> cmd{0.0, 0.0, 0.0};
+            get_array("compliance_align_cmd_rpy", cmd);
+            for (int i = 0; i < 3; ++i)
+                align_cmd_(i) = std::isfinite(cmd[static_cast<size_t>(i)])
+                                    ? cmd[static_cast<size_t>(i)] : 0.0;
+        }
         if (!std::isfinite(align_torque_deadband_) || align_torque_deadband_ < 0.0 ||
             !std::isfinite(align_rotational_damping_) || align_rotational_damping_ <= 0.0)
             throw std::invalid_argument("Invalid curve-alignment deadband or rotational damping");
@@ -656,6 +707,23 @@ namespace arms_controller_common
 
             // 连续路径：一条消息带全部角点，控制器本地规划（圆角 + 时间参数化）
             // 并按时间回放，同时把解析目标速度作为位控轴前馈。
+            align_cmd_subs_[s].reset();
+            align_cmd_subs_[s] =
+                node_->create_subscription<std_msgs::msg::Float64MultiArray>(
+                    kAlignCmdTopic[s], qos,
+                    [this, s](const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+                        if (msg->data.size() < 3) return;
+                        Eigen::Vector3d cmd;
+                        for (int i = 0; i < 3; ++i)
+                        {
+                            if (!std::isfinite(msg->data[static_cast<size_t>(i)])) return;
+                            cmd(i) = msg->data[static_cast<size_t>(i)];
+                        }
+                        std::lock_guard<std::mutex> lk(align_cmd_mutex_);
+                        align_cmd_stream_ = cmd;
+                        align_cmd_stream_valid_[static_cast<size_t>(s)] = true;
+                    });
+
             a.path_sub = node_->create_subscription<arms_ros2_control_msgs::msg::CompliancePath>(
                 kPathTopic[s], rclcpp::QoS(rclcpp::KeepLast(1)).reliable(),
                 [this, s](const arms_ros2_control_msgs::msg::CompliancePath::SharedPtr msg) {
@@ -933,7 +1001,13 @@ namespace arms_controller_common
     void StateCompliance::enter()
     {
         updateParam();
-        workspace_fault_ = false;
+        safety_fault_ = false;
+        // 新会话重新采样碰撞距离/梯度（旧会话的约束不许带进来）。
+        collision_distance_valid_ = false;
+        collision_constraints_.clear();
+        collision_eval_positions_.clear();
+        collision_eval_distances_.clear();
+        collision_active_rows_ = 0;
 
         // Clear the previous COMPLIANCE session before capturing the new
         // initial target.  In particular, resetControlState() invalidates the
@@ -998,6 +1072,10 @@ namespace arms_controller_common
             kinematics_->getJointLimits("right", arms_[1].joint_lower, arms_[1].joint_upper);
         }
 
+        {
+            std::lock_guard<std::mutex> lk(align_cmd_mutex_);
+            align_cmd_stream_valid_ = {{false, false}};
+        }
         setupTeleopSubscriptions();
         setupWaistChannel();
 
@@ -1102,6 +1180,26 @@ namespace arms_controller_common
                                 "current pose only — expect force errors when the arm moves.",
                                 kArmName[s]);
                 }
+            }
+
+            if (collision_.ready())
+            {
+                RCLCPP_INFO(node_->get_logger(),
+                            "COMPLIANCE: self-collision %s — %zu pairs, safe=%.3f m, "
+                            "activate=%.3f m, approach<=%.3f m/s, check=%.0f Hz; "
+                            "below %.4f m latches the session to HOLD.",
+                            collision_avoid_enabled_ ? "avoidance ON" : "avoidance OFF",
+                            collision_.pairCount(), collision_safe_distance_,
+                            collision_activate_distance_, collision_approach_vel_,
+                            collision_check_period_ > 0.0 ? 1.0 / collision_check_period_ : 0.0,
+                            collision_threshold_);
+            }
+            else
+            {
+                RCLCPP_WARN(node_->get_logger(),
+                            "COMPLIANCE: no self-collision model injected — collision "
+                            "avoidance and the %.4f m stop guard are INACTIVE.",
+                            collision_threshold_);
             }
         }
     }
@@ -1309,7 +1407,13 @@ namespace arms_controller_common
 
     bool StateCompliance::stopForWorkspaceViolation(const std::string& reason)
     {
-        workspace_fault_ = true;
+        return stopForSafetyViolation("COMPLIANCE workspace protection", reason);
+    }
+
+    bool StateCompliance::stopForSafetyViolation(const std::string& category,
+                                                 const std::string& reason)
+    {
+        safety_fault_ = true;
         // HOLD inherits last_sent_joint_positions_. Capture measured positions now,
         // before either arm can emit another hybrid-control command.
         const size_t count = std::min({hold_positions_.size(),
@@ -1334,9 +1438,28 @@ namespace arms_controller_common
             a.qdot_prev.setZero();
         }
         if (node_) RCLCPP_ERROR(node_->get_logger(),
-            "COMPLIANCE workspace protection -> HOLD: %s. Holding measured joint positions; manual re-entry required.",
-            reason.c_str());
+            "%s -> HOLD: %s. Holding measured joint positions; manual re-entry required.",
+            category.c_str(), reason.c_str());
         return false;
+    }
+
+    bool StateCompliance::checkAndHandleSelfCollision()
+    {
+        if (!collision_guard_enabled_) return false;
+
+        // 用本状态自己算的距离（同一套 collisionLinkPairs、指令构型、50 Hz 刷新）。
+        if (!collision_.ready() || !collision_distance_valid_ ||
+            collision_min_distance_ > collision_threshold_)
+        {
+            return false;
+        }
+
+        std::ostringstream reason;
+        reason << "self-collision within the minimum distance (threshold="
+               << collision_threshold_ << " m, measured=" << collision_min_distance_
+               << " m) while commanding a compliance move";
+        stopForSafetyViolation("COMPLIANCE self-collision protection", reason.str());
+        return true;
     }
 
     bool StateCompliance::checkMeasuredWorkspace()
@@ -1423,7 +1546,7 @@ namespace arms_controller_common
 
     void StateCompliance::run(const rclcpp::Time& time, const rclcpp::Duration& period)
     {
-        if (workspace_fault_) return;
+        if (safety_fault_) return;
         updateParam();
         if (!checkMeasuredWorkspace()) return;
         const double dt = period.seconds();
@@ -1445,6 +1568,11 @@ namespace arms_controller_common
         if (!jointWaistSolveActive()) runWaistChannel(time, dt);
         // 腰/头等非手臂关节的本周期指令值喂给运动学模型，FK/Jacobian 才与实际一致。
         syncAuxJointPositions();
+        // 自碰撞距离 + 距离梯度（50 Hz 刷新，其余周期复用上一拍的结果）。
+        updateCollisionConstraints(dt);
+        // 50 Hz 之间，用 g·Δq 把距离推进到**当前**构型（一阶、无额外 FCL）。
+        updatePredictedCollisionDistances();
+        if (checkAndHandleSelfCollision()) return;
 
         const WrenchSnapshot wrench_snapshot = sampleAndPublishWrenches(time);
         const auto& net = wrench_snapshot.net;
@@ -1782,18 +1910,39 @@ namespace arms_controller_common
         //   不会越顶越狠；失去接触后由 align_release 自动回中。
         // Only adjust orientation. Rotating the position target can turn force-axis
         // tracking offsets into unwanted tangential motion.
+        // 目标姿态先吃"标称偏转"（TCP 系，开环，见 compliance_align_cmd_rpy），
+        // 力矩外环再把残余误差叠在它外面（base 系）。旋转中心是目标位置（TCP），
+        // 所以接触点不动，只是工具绕它倾转。
+        Eigen::Vector3d align_cmd = align_cmd_;
+        {
+            const size_t side = is_left ? 0 : 1;
+            std::lock_guard<std::mutex> lk(align_cmd_mutex_);
+            if (align_cmd_stream_valid_[side]) align_cmd = align_cmd_stream_;
+        }
+        Eigen::Matrix3d R_pose_target = tgt.rotationMatrix;
+        if (align_cmd.squaredNorm() > 1e-12)
+        {
+            // TCP 系 RPY [rad]：R = Rz·Ry·Rx，绕目标位置（TCP）旋转。
+            R_pose_target =
+                R_pose_target *
+                (Eigen::AngleAxisd(align_cmd(2), Eigen::Vector3d::UnitZ()) *
+                 Eigen::AngleAxisd(align_cmd(1), Eigen::Vector3d::UnitY()) *
+                 Eigen::AngleAxisd(align_cmd(0), Eigen::Vector3d::UnitX()))
+                    .toRotationMatrix();
+        }
+        if (node_ && (align_enabled_ || align_cmd.squaredNorm() > 1e-12) &&
+            (S(3) > 0.5 || S(4) > 0.5 || S(5) > 0.5))
+        {
+            static rclcpp::Clock kAlignWarnClock(RCL_STEADY_TIME);
+            RCLCPP_WARN_THROTTLE(
+                node_->get_logger(), kAlignWarnClock, 5000,
+                "COMPLIANCE %s: curve alignment (compliance_align_enable / "
+                "compliance_align_cmd_rpy) biases the TARGET pose, which only a position "
+                "axis tracks, but rx/ry/rz are not S=0. Set compliance_task_selection[3..5]=0.",
+                kArmName[is_left ? 0 : 1]);
+        }
         if (align_enabled_)
         {
-            if (node_ && (S(3) > 0.5 || S(4) > 0.5 || S(5) > 0.5))
-            {
-                static rclcpp::Clock kAlignWarnClock(RCL_STEADY_TIME);
-                RCLCPP_WARN_THROTTLE(
-                    node_->get_logger(), kAlignWarnClock, 5000,
-                    "COMPLIANCE %s: compliance_align_enable is on but rx/ry/rz are not "
-                    "S=0 — the alignment loop biases the TARGET pose, which only a "
-                    "position axis tracks. Set compliance_task_selection[3..5]=0.",
-                    kArmName[is_left ? 0 : 1]);
-            }
             const int normal_axis = compliance_detail::alignmentNormalAxis(Eigen::Vector3d(S(0), S(1), S(2)));
             // Constrain stored state too: switching force axes must not retain
             // a previous bias or integral around the newly selected normal.
@@ -1841,12 +1990,11 @@ namespace arms_controller_common
             // RCC configuration is retained for compatibility but applies no translation.
             const double bias_norm = a.alignment.bias.norm();
             if (bias_norm > 1e-9)
-            {
-                const Eigen::Matrix3d R_align =
-                    Eigen::AngleAxisd(bias_norm, a.alignment.bias / bias_norm).toRotationMatrix();
-                tgt.setRotation(R_align * tgt.rotationMatrix);
-            }
+                R_pose_target =
+                    Eigen::AngleAxisd(bias_norm, a.alignment.bias / bias_norm).toRotationMatrix() *
+                    R_pose_target;
         }
+        tgt.setRotation(R_pose_target);
 
         // Orientation error must close on the MEASURED pose (like translation).
         // Using the commanded FK hides the position-loop lag from the rotation
@@ -2400,8 +2548,14 @@ namespace arms_controller_common
 
         if (jointWaistSolveActive()) return;
 
+        // 碰撞约束用到的列：本臂关节 → 模型速度索引。
+        std::vector<Eigen::Index> collision_map(nq, -1);
+        fillVelocityMap(collision_map, 0, offset, nq);
+        const bool use_qp = hybrid_inverse_method_ == "QP";
+        const Eigen::VectorXd lambda_diag = Eigen::VectorXd::Constant(
+            static_cast<Eigen::Index>(nq), use_qp ? hybrid_qp_lambda_ : hybrid_dls_lambda_);
         Eigen::VectorXd qdot;
-        if (hybrid_inverse_method_ == "QP")
+        if (use_qp)
         {
             // 加权单层 QP：平移行权重 = lin_task_weight（机型 YAML 配置 5）。冲突时
             // 平移残差权重高 w² 倍（软优先级，平移达成 ~95%），且全局最小
@@ -2409,7 +2563,8 @@ namespace arms_controller_common
             // 分层在近奇异+关节限位时：一级解对旋转零约束（顺带产生反向
             // 旋转），二级矫正经 A2⁺ 在弱方向放大关节速度并触发分量限速，
             // 误差不减 → 指令饱和 → 持续振荡。
-            // 盒约束由求解器对整体问题一次处理。
+            // 盒约束由求解器对整体问题一次处理；自碰撞约束也在同一个解里（盒解之后
+            // 用 KKT 把违反的行当等式重解），不是事后再截断。
             Eigen::MatrixXd Jw = J;
             Eigen::VectorXd vw = v_des;
             for (int r = 0; r < 3; ++r)
@@ -2417,15 +2572,18 @@ namespace arms_controller_common
                 Jw.row(r) *= hybrid_lin_task_weight_;
                 vw(r) *= hybrid_lin_task_weight_;
             }
-            qdot = solveVelocityQp(Jw, vw, hybrid_qp_lambda_, vmax_up, vmax_dn);
+            qdot = solveVelocityWithCollision(
+                Jw, vw, lambda_diag, &vmax_up, &vmax_dn, collision_map);
         }
         else
         {
-            // 分体模式（控制器里没有腰关节）：单臂**无约束** DLS，与联合 QP 互不影响。
-            // 注意 vmax_up/vmax_dn 不进这个解（solveDls 没有速度盒输入），
-            // 速度盒全靠下面 finalizeArmSolve 里的 std::clamp 事后兜底，
-            // 所以贴限位/耦合边界时会改变末端速度方向。见 ComplianceSupport.h 注释。
-            qdot = compliance_detail::solveDls(J, v_des, hybrid_dls_lambda_);
+            // 分体模式（控制器里没有腰关节）：单臂 DLS，与联合 QP 互不影响。
+            // DLS 一样跑碰撞检测、一样吃同一条 ḋ ≥ −ξ(d) 约束；差别只是它没有速度盒，
+            // 所以不做夹取——违反的约束当等式进 KKT 重解（带阻尼的最小二乘），任务在
+            // 约束子空间里重新最优。关节速度盒仍由 finalizeArmSolve 的 clamp / 限位
+            // 逃逸事后兜底。
+            qdot = solveVelocityWithCollision(
+                J, v_des, lambda_diag, nullptr, nullptr, collision_map);
         }
         if (!qdot.allFinite()) return;
 
@@ -2832,6 +2990,7 @@ namespace arms_controller_common
                 "[COMPLIANCE diag] %s err=[%s %s %s %s %s %s] | "
                 "v=[%.3f %.3f %.3f %.2f %.2f %.2f] vach=[%s %s %s %s %s %s] res=%.3f flead=%.2f %s| "
                 "|qdot|=%.4f escape=%.4f/%.2f smin=%.3f kkt=%.2e "
+                "col=[%.3f m rows=%d] "
                 "align=[%.3e %.3e pos=%.3e] clip=%.3e "
                 "bounds=[%s] sat=[%s] jlim=[%s] | "
                 "qgap=[j%ld %+.4f] tcp_gap=[%.3f m %.3f rad] target=[%zu %.3f m %.3f rad] | "
@@ -2843,6 +3002,7 @@ namespace arms_controller_common
                 va[0], va[1], va[2], va[3], va[4], va[5], diag_res, diag_flead, fdbg,
                 qdot.norm(), diag_limit_escape, diag_limit_escape_scale,
                 sigma_min, diag_kkt,
+                collision_min_distance_, collision_active_rows_,
                 align_solved, align_final, position_align, post_clip,
                 diag_bounds.c_str(), diag_saturated.c_str(), diag_jlim.c_str(),
                 static_cast<long>(q_gap_joint + 1), q_gap,
@@ -2981,7 +3141,19 @@ namespace arms_controller_common
             lambda(waist_col) = hybrid_qp_lambda_ * std::max(0.01, qp_waist_weight_);
         }
 
-        const Eigen::VectorXd x = solveVelocityQp(J, v, lambda, vmax_up, vmax_dn);
+        // 碰撞约束的列映射：[腰部? | 左臂 | 右臂] → 模型速度索引。
+        std::vector<Eigen::Index> collision_map(static_cast<size_t>(nvars), -1);
+        if (waist_col >= 0)
+            fillVelocityMap(collision_map, static_cast<size_t>(waist_col), waist_index_, 1);
+        for (int s = 0; s < 2; ++s)
+        {
+            if (col_start[s] < 0) continue;
+            fillVelocityMap(collision_map, static_cast<size_t>(col_start[s]),
+                            solve_[s].offset, solve_[s].nq);
+        }
+
+        Eigen::VectorXd x = solveVelocityWithCollision(
+            J, v, lambda, &vmax_up, &vmax_dn, collision_map);
         if (!x.allFinite()) return;
 
         if (waist_col >= 0 && node_)
@@ -3033,28 +3205,6 @@ namespace arms_controller_common
             waist_position_ = waistYawMeasured();
             waist_position_valid_ = true;
         }
-    }
-
-    Eigen::VectorXd StateCompliance::solveVelocityQp(
-        const Eigen::MatrixXd& J,
-        const Eigen::VectorXd& v_des,
-        double lambda, const Eigen::VectorXd& vmax_up,
-        const Eigen::VectorXd& vmax_dn) const
-    {
-        const Eigen::Index n = std::max<Eigen::Index>(0, J.cols());
-        const Eigen::VectorXd lambda_diag = Eigen::VectorXd::Constant(n, lambda);
-        return solveVelocityQp(J, v_des, lambda_diag, vmax_up, vmax_dn);
-    }
-
-    Eigen::VectorXd StateCompliance::solveVelocityQp(
-        const Eigen::MatrixXd& J,
-        const Eigen::VectorXd& v_des,
-        const Eigen::VectorXd& lambda_diag,
-        const Eigen::VectorXd& vmax_up,
-        const Eigen::VectorXd& vmax_dn) const
-    {
-        // 纯函数版本（compliance_detail::solveBoxQp）：单臂/联合两种用法共用同一个求解器。
-        return compliance_detail::solveBoxQp(J, v_des, lambda_diag, vmax_up, vmax_dn);
     }
 
     // 分层（字典序优先级）逆解已移除：近奇异+关节限位时一级平移解对旋转
@@ -3512,6 +3662,8 @@ namespace arms_controller_common
         limits.duration = msg.duration;
         limits.loops = std::max(1, static_cast<int>(msg.loops));
         limits.closed = msg.closed;
+        limits.dwell = path_corner_dwell_;
+        limits.jerk = path_jerk_;
         // 轨迹速度不得超过控制器自己的平移速度上限（否则 QP 会整组缩放，
         // 前馈与实际速度不一致 —— 前馈是开环量，必须与规划速度严格一致）。
         double path_vmax = 0.0;
@@ -3843,5 +3995,122 @@ namespace arms_controller_common
         {
             commitTarget(/*guard=*/true);
         }
+    }
+
+    void StateCompliance::setCollisionModel(const pinocchio::Model& model,
+                                            const pinocchio::GeometryModel& geometry,
+                                            const std::vector<std::string>& joint_names,
+                                            double minimum_distance)
+    {
+        collision_threshold_ =
+            std::isfinite(minimum_distance) && minimum_distance > 0.0 ? minimum_distance : 0.0;
+        const std::vector<std::string>& names =
+            joint_names.empty() ? controller_joint_names_ : joint_names;
+        const bool ok = collision_.configure(model, geometry, names);
+        if (node_)
+        {
+            if (ok)
+            {
+                RCLCPP_INFO(node_->get_logger(),
+                            "COMPLIANCE: collision avoidance model ready (%zu pairs, %zu joints)",
+                            collision_.pairCount(), names.size());
+            }
+            else
+            {
+                RCLCPP_WARN(node_->get_logger(),
+                            "COMPLIANCE: collision model NOT available "
+                            "(no collision pairs / joint-name mismatch); "
+                            "avoidance and the stop guard stay inactive.");
+            }
+        }
+    }
+
+    void StateCompliance::fillVelocityMap(std::vector<Eigen::Index>& dst, size_t dst_offset,
+                                          size_t offset, size_t nq) const
+    {
+        const auto& velocity_map = collision_.velocityMap();
+        for (size_t i = 0; i < nq && dst_offset + i < dst.size(); ++i)
+        {
+            const size_t controller_index = offset + i;
+            dst[dst_offset + i] =
+                controller_index < velocity_map.size() ? velocity_map[controller_index] : -1;
+        }
+    }
+
+    void StateCompliance::updateCollisionConstraints(double dt)
+    {
+        if (!collision_.ready()) return;
+        collision_eval_elapsed_ += dt;
+        if (collision_distance_valid_ && collision_eval_elapsed_ < collision_check_period_) return;
+        collision_eval_elapsed_ = 0.0;
+
+        collision_.setJointPositions(hold_positions_);
+        // 约束条数上限：同一时刻真正贴得很近的对很少，超过 4 条也不该同时压进来。
+        collision_min_distance_ = collision_.evaluate(
+            collision_activate_distance_, 4, collision_constraints_,
+            static_cast<std::size_t>(collision_max_pairs_), collision_budget_us_);
+        // 记录本次评估的构型与**原始距离**：控制周期用它们做一阶预测。
+        // 原始距离必须单独存一份——collision_constraints_[k].distance 会被
+        // updatePredictedCollisionDistances() 逐周期覆盖成预测值。
+        collision_eval_positions_ = hold_positions_;
+        collision_eval_distances_.resize(collision_constraints_.size());
+        for (std::size_t k = 0; k < collision_constraints_.size(); ++k)
+            collision_eval_distances_[k] = collision_constraints_[k].distance;
+        collision_distance_valid_ = true;
+    }
+
+    void StateCompliance::updatePredictedCollisionDistances()
+    {
+        if (!collision_.ready() || !collision_distance_valid_ ||
+            collision_constraints_.empty() ||
+            collision_eval_positions_.size() != hold_positions_.size())
+        {
+            return;
+        }
+        for (std::size_t k = 0; k < collision_constraints_.size(); ++k)
+        {
+            auto& constraint = collision_constraints_[k];
+            // 始终从**本次刷新时的原始距离**推进，避免逐周期累加。
+            const double base = k < collision_eval_distances_.size()
+                ? collision_eval_distances_[k] : constraint.distance;
+            const double predicted = collision_.predictDistance(
+                constraint.gradient, base, collision_eval_positions_, hold_positions_);
+            if (std::isfinite(predicted)) constraint.distance = predicted;
+        }
+    }
+
+    Eigen::VectorXd StateCompliance::solveVelocityWithCollision(
+        const Eigen::MatrixXd& J, const Eigen::VectorXd& v_des,
+        const Eigen::VectorXd& lambda,
+        const Eigen::VectorXd* vmax_up, const Eigen::VectorXd* vmax_dn,
+        const std::vector<Eigen::Index>& qp_to_model_v)
+    {
+        const bool box = vmax_up && vmax_dn;
+        static const std::vector<CollisionAvoidance::Constraint> kNoConstraints;
+        const auto& constraints =
+            collision_avoid_enabled_ ? collision_constraints_ : kNoConstraints;
+
+        // 约束为空时 solveWithCollisionConstraints 返回的就是基线解（有盒 = 盒约束
+        // QP，无盒 = DLS），所以这里只有一条路径，不需要单独的"未接入"分支。
+        const Eigen::VectorXd x = compliance_detail::solveWithCollisionConstraints(
+            J, v_des, lambda, vmax_up, vmax_dn, qp_to_model_v, constraints,
+            collision_safe_distance_, collision_activate_distance_,
+            collision_approach_vel_, collision_active_rows_, collision_soft_band_);
+
+        if (node_ && collision_active_rows_ > 0 &&
+            constraints.front().distance < collision_safe_distance_)
+        {
+            static rclcpp::Clock kCollisionClock(RCL_STEADY_TIME);
+            RCLCPP_WARN_THROTTLE(
+                node_->get_logger(), kCollisionClock, 2000,
+                "COMPLIANCE collision avoidance (%s): nearest pair %.3f m < safe %.3f m "
+                "(%s | %s); approach capped at %.3f m/s",
+                box ? "QP" : "DLS",
+                constraints.front().distance, collision_safe_distance_,
+                constraints.front().first_object.c_str(),
+                constraints.front().second_object.c_str(),
+                collision_approach_vel_);
+        }
+        return x;
     }
 } // namespace arms_controller_common
