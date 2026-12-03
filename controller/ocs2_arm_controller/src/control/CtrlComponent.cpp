@@ -20,15 +20,20 @@
 #include <boost/property_tree/ptree.hpp>
 #include <exception>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <chrono>
 #include <optional>
 #include <regex>
 #include <sstream>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 
 namespace ocs2::mobile_manipulator
 {
@@ -740,9 +745,34 @@ namespace ocs2::mobile_manipulator
                 thread_priority_, cpus, node_->get_logger(), thread_name);
             return;
         }
-        // viz: CFS on the MPC core. FIFO 85 on DDP cores would preempt DDP workers (priority 50).
-        const std::vector<int>& cpus = mpc_thread_cpus_.empty() ? cpu_affinity_ : mpc_thread_cpus_;
-        ocs2::controller_common::applyThisThreadSchedulingLogged(0, cpus, node_->get_logger(), thread_name);
+        const auto thread = pthread_self();
+        pthread_setname_np(thread, "ocs2_arm_viz");
+
+        // The visualization thread can inherit FIFO scheduling from the control loop.
+        const sched_param normal_priority{};
+        const int policy_error = pthread_setschedparam(thread, SCHED_OTHER, &normal_priority);
+        if (policy_error != 0)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Could not set ocs2_arm_viz to SCHED_OTHER: %s",
+                        std::strerror(policy_error));
+        }
+
+        // Use the process leader's CPU mask to undo the control thread's inherited affinity.
+        cpu_set_t main_thread_mask;
+        if (sched_getaffinity(getpid(), sizeof(main_thread_mask), &main_thread_mask) == -1)
+        {
+            const int error = errno;
+            RCLCPP_WARN(node_->get_logger(), "Could not read main thread CPU affinity: %s",
+                        std::strerror(error));
+            return;
+        }
+
+        const int affinity_error = pthread_setaffinity_np(thread, sizeof(main_thread_mask), &main_thread_mask);
+        if (affinity_error != 0)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Could not restore ocs2_arm_viz CPU affinity: %s",
+                        std::strerror(affinity_error));
+        }
     }
 
     void CtrlComponent::applyRtLoopSchedulingOnce()
