@@ -67,22 +67,47 @@ namespace ocs2::mobile_manipulator
             ctrl_comp_->updateObservation(time);
         }
 
+        const bool can_switch_coupling = mode_ == FSMMode::NORMAL &&
+                                         current_state_->state_name == FSMStateName::OCS2 &&
+                                         ctrl_interfaces_.fsm_command_ != 2;
         {
-            std::deque<bool> commands;
+            std::deque<ModeCommand> commands;
             {
-                std::lock_guard<std::mutex> lock(home_command_mutex_);
-                commands.swap(home_commands_);
+                std::lock_guard<std::mutex> lock(mode_command_mutex_);
+                commands.swap(mode_commands_);
             }
-            // Match WBC: process commands in every active FSM state before state transitions.
-            for (const bool enabled : commands)
+            for (const auto command : commands)
             {
-                ctrl_comp_->setHomeJointReferenceEnabled(enabled);
+                if (command == ModeCommand::HomeOn || command == ModeCommand::HomeOff)
+                {
+                    ctrl_comp_->setHomeJointReferenceEnabled(command == ModeCommand::HomeOn);
+                }
+                else if (can_switch_coupling)
+                {
+                    pending_coupling_ = command == ModeCommand::Couple;
+                }
+                else
+                {
+                    RCLCPP_WARN(get_node()->get_logger(), "Bimanual coupling switch requires active OCS2 state");
+                }
             }
+        }
+        if (!can_switch_coupling ||
+            (pending_coupling_ && ctrl_comp_->trySetBimanualCoupling(*pending_coupling_)))
+        {
+            pending_coupling_.reset();
         }
 
         if (mode_ == FSMMode::NORMAL)
         {
-            current_state_->run(time, period);
+            if (pending_coupling_)
+            {
+                ctrl_comp_->holdLastSentPositions();
+            }
+            else
+            {
+                current_state_->run(time, period);
+            }
             next_state_name_ = current_state_->checkChange();
             if (next_state_name_ != current_state_->state_name)
             {
@@ -141,7 +166,7 @@ namespace ocs2::mobile_manipulator
             auto viz_scope = ctrl_comp_->rtScopeViz();
             ctrl_comp_->maybeRequestVisualizationUpdate(time);
         }
-        publishHomeJointReferenceState();
+        publishModeState();
         ctrl_comp_->endRtCycle(current_state_ ? current_state_->state_name_string : fsm);
         ctrl_interfaces_.recordCommandMotion(period.seconds());
         return controller_interface::return_type::OK;
@@ -357,13 +382,13 @@ namespace ocs2::mobile_manipulator
         // Relative names: respect ControllerManager / robot namespace (multi-robot).
         fsm_state_publisher_ = get_node()->create_publisher<std_msgs::msg::Int32>(
             "fsm_state", rclcpp::QoS(1).transient_local());
-        home_capability_publisher_ = get_node()->create_publisher<arms_ros2_control_msgs::msg::WbcCapability>(
+        mode_capability_publisher_ = get_node()->create_publisher<arms_ros2_control_msgs::msg::WbcCapability>(
             "~/wbc_capabilities", rclcpp::QoS(1).transient_local());
-        home_state_publisher_ = get_node()->create_publisher<arms_ros2_control_msgs::msg::WbcCurrentState>(
+        mode_state_publisher_ = get_node()->create_publisher<arms_ros2_control_msgs::msg::WbcCurrentState>(
             "~/current_state", rclcpp::QoS(1).transient_local());
-        last_home_capability_.reset();
-        last_home_enabled_.reset();
-        publishHomeJointReferenceState();
+        last_mode_capabilities_.reset();
+        last_mode_state_.reset();
+        publishModeState();
 
         // Subscribe to FSM command (dedicated topic for state transitions)
         fsm_command_subscription_ = get_node()->create_subscription<std_msgs::msg::Int32>(
@@ -375,25 +400,29 @@ namespace ocs2::mobile_manipulator
         mode_command_subscription_ = get_node()->create_subscription<std_msgs::msg::String>(
             "mode_command", 10, [this](const std_msgs::msg::String::SharedPtr msg)
             {
-                if (msg->data != "HOME_JOINT_ON" && msg->data != "HOME_JOINT_OFF")
+                ModeCommand command;
+                if (msg->data == "HOME_JOINT_ON") command = ModeCommand::HomeOn;
+                else if (msg->data == "HOME_JOINT_OFF") command = ModeCommand::HomeOff;
+                else if (msg->data == "ARMS_COUPLED") command = ModeCommand::Couple;
+                else if (msg->data == "ARMS_INDEPENDENT") command = ModeCommand::Decouple;
+                else
                 {
                     RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 5000,
-                        "Split mode ignores mode_command '%s' (only HOME_JOINT_ON/OFF supported)",
-                        msg->data.c_str());
+                        "Split mode ignores mode_command '%s'", msg->data.c_str());
                     return;
                 }
-                std::lock_guard<std::mutex> lock(home_command_mutex_);
-                if (!home_commands_active_)
+                std::lock_guard<std::mutex> lock(mode_command_mutex_);
+                if (!mode_commands_active_)
                 {
-                    RCLCPP_WARN(get_node()->get_logger(), "HOME joint reference command rejected: controller inactive");
+                    RCLCPP_WARN(get_node()->get_logger(), "Mode command rejected: controller inactive");
                     return;
                 }
-                if (home_commands_.size() >= 32)
+                if (mode_commands_.size() >= 32)
                 {
-                    home_commands_.pop_front();
-                    RCLCPP_WARN(get_node()->get_logger(), "HOME joint command queue full; dropping oldest request");
+                    mode_commands_.pop_front();
+                    RCLCPP_WARN(get_node()->get_logger(), "Mode command queue full; dropping oldest request");
                 }
-                home_commands_.push_back(msg->data == "HOME_JOINT_ON");
+                mode_commands_.push_back(command);
             });
 
         state_list_.movej->setupSubscriptions("target_joint_position", true);
@@ -505,7 +534,7 @@ namespace ocs2::mobile_manipulator
     controller_interface::CallbackReturn Ocs2ArmController::on_activate(
         const rclcpp_lifecycle::State& /*previous_state*/)
     {
-        setHomeCommandsActive(false);
+        setModeCommandsActive(false);
         // clear out vectors in case of restart
         ctrl_interfaces_.clear();
 
@@ -563,17 +592,18 @@ namespace ocs2::mobile_manipulator
         publishCurrentFsmState();
         syncPoseTargetAcceptance();
 
-        publishHomeJointReferenceState();
-        setHomeCommandsActive(true);
+        publishModeState();
+        setModeCommandsActive(true);
         return CallbackReturn::SUCCESS;
     }
 
     controller_interface::CallbackReturn Ocs2ArmController::on_deactivate(
         const rclcpp_lifecycle::State& /*previous_state*/)
     {
-        setHomeCommandsActive(false);
+        setModeCommandsActive(false);
+        finishOcs2Session();
         publishCurrentFsmState(false);
-        publishHomeJointReferenceState();
+        publishModeState();
         if (ctrl_comp_)
         {
             ctrl_comp_->stopVisualizationThread();
@@ -585,28 +615,32 @@ namespace ocs2::mobile_manipulator
     controller_interface::CallbackReturn Ocs2ArmController::on_cleanup(
         const rclcpp_lifecycle::State& /*previous_state*/)
     {
-        setHomeCommandsActive(false);
+        setModeCommandsActive(false);
         mode_command_subscription_.reset();
-        home_capability_publisher_.reset();
-        home_state_publisher_.reset();
-        last_home_capability_.reset();
-        last_home_enabled_.reset();
+        mode_capability_publisher_.reset();
+        mode_state_publisher_.reset();
+        last_mode_capabilities_.reset();
+        last_mode_state_.reset();
         return CallbackReturn::SUCCESS;
     }
 
     controller_interface::CallbackReturn Ocs2ArmController::on_error(
         const rclcpp_lifecycle::State& /*previous_state*/)
     {
-        setHomeCommandsActive(false);
+        setModeCommandsActive(false);
+        finishOcs2Session();
         publishCurrentFsmState(false);
+        publishModeState();
         return CallbackReturn::SUCCESS;
     }
 
     controller_interface::CallbackReturn Ocs2ArmController::on_shutdown(
         const rclcpp_lifecycle::State& /*previous_state*/)
     {
-        setHomeCommandsActive(false);
+        setModeCommandsActive(false);
+        finishOcs2Session();
         publishCurrentFsmState(false);
+        publishModeState();
         return CallbackReturn::SUCCESS;
     }
 
@@ -653,31 +687,48 @@ namespace ocs2::mobile_manipulator
         }
     }
 
-    void Ocs2ArmController::setHomeCommandsActive(bool active)
+    void Ocs2ArmController::setModeCommandsActive(bool active)
     {
-        std::lock_guard<std::mutex> lock(home_command_mutex_);
-        home_commands_active_ = active;
-        home_commands_.clear();
+        std::lock_guard<std::mutex> lock(mode_command_mutex_);
+        mode_commands_active_ = active;
+        mode_commands_.clear();
     }
 
-    void Ocs2ArmController::publishHomeJointReferenceState()
+    void Ocs2ArmController::finishOcs2Session()
     {
-        const bool available = ctrl_comp_ && ctrl_comp_->interface_ && ctrl_comp_->interface_->hasHomeJointReference();
-        const bool enabled = available && ctrl_comp_->interface_->isHomeJointReferenceEnabled();
-        // Split mode defines only the HOME fields; all other WBC fields are unused.
-        if (home_capability_publisher_ && (!last_home_capability_ || *last_home_capability_ != available))
+        pending_coupling_.reset();
+        if (current_state_ && current_state_->state_name == FSMStateName::OCS2)
+        {
+            current_state_->exit();
+            current_state_ = state_list_.hold;
+        }
+    }
+
+    void Ocs2ArmController::publishModeState()
+    {
+        using CurrentState = arms_ros2_control_msgs::msg::WbcCurrentState;
+        const bool has_interface = ctrl_comp_ && ctrl_comp_->interface_;
+        const bool home_available = has_interface && ctrl_comp_->interface_->hasHomeJointReference();
+        const bool home_enabled = home_available && ctrl_comp_->interface_->isHomeJointReferenceEnabled();
+        const bool coupling_available = has_interface && ctrl_comp_->interface_->hasBimanualCoupling();
+        const bool coupled = coupling_available && ctrl_comp_->isBimanualCoupled();
+        const auto capabilities = std::make_pair(home_available, coupling_available);
+        const auto state = std::make_pair(home_enabled, coupled);
+        if (mode_capability_publisher_ && last_mode_capabilities_ != capabilities)
         {
             arms_ros2_control_msgs::msg::WbcCapability msg;
-            msg.has_home_joint_reference = available;
-            home_capability_publisher_->publish(msg);
-            last_home_capability_ = available;
+            msg.has_home_joint_reference = home_available;
+            msg.has_bimanual_coupling = coupling_available;
+            mode_capability_publisher_->publish(msg);
+            last_mode_capabilities_ = capabilities;
         }
-        if (home_state_publisher_ && (!last_home_enabled_ || *last_home_enabled_ != enabled))
+        if (mode_state_publisher_ && last_mode_state_ != state)
         {
-            arms_ros2_control_msgs::msg::WbcCurrentState msg;
-            msg.home_joint_reference_enabled = enabled;
-            home_state_publisher_->publish(msg);
-            last_home_enabled_ = enabled;
+            CurrentState msg;
+            msg.home_joint_reference_enabled = home_enabled;
+            msg.bimanual_state = coupled ? CurrentState::BIMANUAL_COUPLED : CurrentState::BIMANUAL_INDEPENDENT;
+            mode_state_publisher_->publish(msg);
+            last_mode_state_ = state;
         }
     }
 

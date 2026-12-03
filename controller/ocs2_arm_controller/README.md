@@ -72,7 +72,7 @@ ros2 launch ocs2_arm_controller demo.launch.py hardware:=isaac type:=AG2F90-C
 ### Runtime HOME joint reference switch
 
 The arm controller subscribes to the relative `mode_command` topic (`std_msgs/msg/String`),
-which resolves to `/mode_command` without a robot namespace. It accepts only
+which resolves to `/mode_command` without a robot namespace. For the HOME reference it accepts
 `HOME_JOINT_ON` and `HOME_JOINT_OFF`; WBC body/head/base/arm mode commands are ignored.
 
 ```bash
@@ -110,6 +110,27 @@ enable state. On exit the reference resets to `home_1` and enable resets to
 `activateDefault`; on re-entry the reference parameters are re-read and the same
 default enable applies. Thus an OFF command is temporary, and a configuration with
 `activateDefault=true` enables the soft reference again on the next session.
+
+### Split dual-arm coupling
+
+With `bimanualCoupling.activate=true` in the task file, dual-arm tracking and Pinocchio precomputation,
+send `ARMS_COUPLED` or `ARMS_INDEPENDENT` on `mode_command` while the controller is active in OCS2.
+
+```bash
+ros2 topic pub --once /mode_command std_msgs/msg/String "{data: 'ARMS_COUPLED'}"
+ros2 topic pub --once /mode_command std_msgs/msg/String "{data: 'ARMS_INDEPENDENT'}"
+```
+
+Enabling captures the measured right-hand pose relative to the left hand. As in whole-body mode,
+recent left-hand commands take priority for 0.2 s. When the left hand is idle, a right-hand
+command uses the captured transform to derive the left-hand target. Dual-arm commands use the
+left component while coupled. A repeat enable preserves the first capture. Switching holds the last
+joint command until a fresh policy is available. Disabling resets both Cartesian targets to
+measured poses before independent tracking resumes. Leaving OCS2 clears coupling.
+
+The capability and state topics listed above also report `has_bimanual_coupling` and
+`bimanual_state` with reliable, transient-local QoS. As in whole-body mode, the state reports
+the applied coupling mode while the controller waits for a fresh MPC policy.
 
 ### Configuration
 

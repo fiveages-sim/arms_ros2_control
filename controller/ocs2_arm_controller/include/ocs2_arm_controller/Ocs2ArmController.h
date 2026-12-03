@@ -8,6 +8,7 @@
 #include <mutex>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -75,9 +76,10 @@ namespace ocs2::mobile_manipulator
     private:
         std::shared_ptr<FSMState> getNextState(FSMStateName stateName) const;
         void publishCurrentFsmState(bool active = true) const;
-        void publishHomeJointReferenceState();
-        void setHomeCommandsActive(bool active);
+        void publishModeState();
+        void setModeCommandsActive(bool active);
         void syncPoseTargetAcceptance() const;
+        void finishOcs2Session();
 
         // Hardware parameters
         std::string controller_name_;
@@ -121,13 +123,15 @@ namespace ocs2::mobile_manipulator
         // ROS subscriptions
         rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_command_subscription_;
         rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mode_command_subscription_;
-        std::mutex home_command_mutex_;
-        std::deque<bool> home_commands_;
-        bool home_commands_active_{false};  // guarded by home_command_mutex_
-        rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr home_capability_publisher_;
-        rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr home_state_publisher_;
-        std::optional<bool> last_home_capability_;
-        std::optional<bool> last_home_enabled_;
+        std::mutex mode_command_mutex_;
+        enum class ModeCommand { HomeOn, HomeOff, Couple, Decouple };
+        std::deque<ModeCommand> mode_commands_;
+        std::optional<bool> pending_coupling_;
+        bool mode_commands_active_{false};  // guarded by mode_command_mutex_
+        rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr mode_capability_publisher_;
+        rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr mode_state_publisher_;
+        std::optional<std::pair<bool, bool>> last_mode_capabilities_;
+        std::optional<std::pair<bool, bool>> last_mode_state_;
         rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr fsm_state_publisher_;
         rclcpp::Subscription<std_msgs::msg::String>::SharedPtr robot_description_subscription_;
         rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr waist_lifting_command_subscription_;

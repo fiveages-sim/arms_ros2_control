@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include <atomic>
+#include <mutex>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -263,6 +264,11 @@ namespace ocs2::mobile_manipulator
 
         /** Runtime toggle; enable validates the currently applied HOME reference first. */
         void setHomeJointReferenceEnabled(bool enabled);
+        /** False when the running solve or a target callback still owns the handoff. */
+        bool trySetBimanualCoupling(bool enabled);
+        void clearBimanualCoupling();
+        /** Applied mode, reported independently of MPC policy readiness. */
+        [[nodiscard]] bool isBimanualCoupled() const { return bimanual_coupled_; }
 
         /** Sync URDF joint limits used to gate HOME joint soft-reference enable. */
         void updateHomeJointReferenceLimitsFromURDF(const std::string& robot_description);
@@ -288,6 +294,10 @@ namespace ocs2::mobile_manipulator
         std::string getTaskFilePath() const { return task_file_; }
 
     private:
+        std::mutex mpc_run_mutex_;
+        bool bimanual_coupled_{false};
+        bool measured_state_valid_{false};
+
         void setupInterface(const std::string& task_file,
                             const std::string& lib_folder,
                             const std::string& urdf_file,

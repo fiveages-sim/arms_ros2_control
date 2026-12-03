@@ -242,9 +242,11 @@ namespace ocs2::mobile_manipulator
         }
         // Update observation state
         observation_.time = time.seconds();
+        measured_state_valid_ = true;
         for (size_t i = 0; i < joint_names_.size(); ++i)
         {
             auto value = ctrl_interfaces_.joint_position_state_interface_[i].get().get_optional();
+            measured_state_valid_ = measured_state_valid_ && value && std::isfinite(*value);
             observation_.state[i] = value.value_or(0.0);
         }
         observation_.input = vector_t::Zero(interface_->getManipulatorModelInfo().inputDim);
@@ -473,6 +475,13 @@ namespace ocs2::mobile_manipulator
         {
             ctrl_interfaces_.setJointPositionCommand(i, ctrl_interfaces_.last_sent_joint_positions_[i]);
         }
+        if (ctrl_interfaces_.control_mode_ == ControlMode::MIX)
+        {
+            for (const auto& velocity : ctrl_interfaces_.joint_velocity_command_interface_)
+            {
+                std::ignore = velocity.get().set_value(0.0);
+            }
+        }
     }
 
     void CtrlComponent::publishCachedCurrentTargets() const
@@ -495,7 +504,10 @@ namespace ocs2::mobile_manipulator
     void CtrlComponent::advanceMpc()
     {
         const auto t0 = std::chrono::steady_clock::now();
-        mpc_mrt_interface_->advanceMpc();
+        {
+            std::lock_guard lock(mpc_run_mutex_);
+            mpc_mrt_interface_->advanceMpc();
+        }
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
@@ -820,6 +832,70 @@ namespace ocs2::mobile_manipulator
         RCLCPP_ERROR(node_->get_logger(),
                      "HOME joint reference disabled: %s",
                      reason != nullptr ? reason : "invalid home");
+    }
+
+    bool CtrlComponent::trySetBimanualCoupling(bool enabled)
+    {
+        if (!interface_->hasBimanualCoupling())
+        {
+            RCLCPP_WARN(node_->get_logger(), "Bimanual coupling is unavailable in this configuration");
+            return true;
+        }
+        if (enabled == bimanual_coupled_)
+        {
+            return true;
+        }
+
+        std::unique_lock lock(mpc_run_mutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            return false;
+        }
+        if (!measured_state_valid_)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Bimanual coupling switch rejected: measured joints unavailable");
+            return true;
+        }
+        const auto poses = visualizer_->computeEndEffectorPoses(observation_.state);
+        const Eigen::Quaterniond left_orientation(poses.left.tail<4>());
+        const Eigen::Quaterniond right_orientation(poses.right.tail<4>());
+        if (!poses.left.allFinite() || !poses.right.allFinite() ||
+            left_orientation.squaredNorm() < 0.5 || right_orientation.squaredNorm() < 0.5)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Bimanual coupling switch rejected: invalid measured end-effector poses");
+            return true;
+        }
+        BimanualCouplingReference reference;
+        reference.enabled = enabled;
+        std::optional<Eigen::Isometry3d> coupling;
+        if (enabled)
+        {
+            reference.relativePosition = left_orientation.inverse() * (poses.right.head<3>() - poses.left.head<3>());
+            reference.relativeOrientation = (left_orientation.inverse() * right_orientation).normalized();
+            coupling = Eigen::Isometry3d::Identity();
+            coupling->translation() = reference.relativePosition;
+            coupling->linear() = reference.relativeOrientation.toRotationMatrix();
+        }
+        const vector_t target = (vector_t(14) << poses.left, poses.right).finished();
+        return pose_reference_manager_->tryResetSplitArmTargets(poses.left, poses.right, std::move(coupling), [&] {
+            interface_->setBimanualCouplingReference(reference);
+            mpc_mrt_interface_->reset();
+            policy_active_ = false;
+            pending_viz_has_pred_ = false;
+            mpc_mrt_interface_->setCurrentObservation(observation_);
+            mpc_mrt_interface_->resetMpcNode(TargetTrajectories({observation_.time}, {target}, {observation_.input}));
+            bimanual_coupled_ = enabled;
+        });
+    }
+
+    void CtrlComponent::clearBimanualCoupling()
+    {
+        if (bimanual_coupled_)
+        {
+            interface_->setBimanualCouplingReference({});
+            bimanual_coupled_ = false;
+        }
+        pose_reference_manager_->clearSplitArmCoupling();
     }
 
     void CtrlComponent::setHomeJointReferenceEnabled(bool enabled)

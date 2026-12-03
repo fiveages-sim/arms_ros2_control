@@ -418,7 +418,7 @@ namespace arms_rviz_control_plugin
 
     void OCS2FSMPanel::pollWbcController()
     {
-        if (!node_ || wbc_available_)
+        if (!node_ || wbc_available_ || !rclcpp::ok(node_->get_node_base_interface()->get_context()))
         {
             if (wbc_poll_timer_)
             {
@@ -459,9 +459,9 @@ namespace arms_rviz_control_plugin
         fsm_state_subscriber_.reset();
         capability_state_ = {};
         current_wbc_state_ = {};
-        if (split_home_container_)
+        if (split_mode_container_)
         {
-            split_home_container_->hide();
+            split_mode_container_->hide();
         }
         capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
             "/ocs2_wbc_controller/wbc_capabilities",
@@ -605,8 +605,8 @@ namespace arms_rviz_control_plugin
             }
             else
             {
-                // Split OCS2 uses one compact section for HOME reference and HOLD.
-                button_group_->setVisible(!split_home_container_);
+                // Split OCS2 uses one compact section for mode controls and HOLD.
+                button_group_->setVisible(!split_mode_container_);
 
                 home_to_hold_btn_->setVisible(false);
                 switch_pose_btn_->setVisible(false);
@@ -668,7 +668,7 @@ namespace arms_rviz_control_plugin
             layout()->invalidate();
             layout()->activate();
         }
-        refreshSplitHomeUi();
+        refreshSplitModeUi();
     }
 
     void OCS2FSMPanel::setCurrentState(const std::string& state)
@@ -701,30 +701,39 @@ namespace arms_rviz_control_plugin
         }
     }
 
-    void OCS2FSMPanel::setupSplitHomeControls()
+    void OCS2FSMPanel::setupSplitModeControls()
     {
-        split_home_container_ = std::make_unique<QWidget>(this);
-        split_home_container_->setFixedSize(wbc_container_->size());
-        auto* section = new QVBoxLayout(split_home_container_.get());
+        split_mode_container_ = std::make_unique<QWidget>(this);
+        split_mode_container_->setFixedSize(wbc_container_->size());
+        auto* section = new QVBoxLayout(split_mode_container_.get());
         section->setContentsMargins(0, scaled(8), 0, 0);
         section->setSpacing(scaled(4));
-        auto* separator = new QFrame(split_home_container_.get());
+        auto* separator = new QFrame(split_mode_container_.get());
         separator->setFrameShape(QFrame::HLine);
         separator->setFrameShadow(QFrame::Sunken);
         section->addWidget(separator);
 
-        auto* row = new QHBoxLayout();
-        row->setSpacing(scaled(8));
-        row->addStretch();
-        auto* label = new QLabel("参考关节", split_home_container_.get());
-        label->setStyleSheet(home_pose_label_->styleSheet());
-        split_home_switch_ = new SwitchButton(split_home_container_.get());
-        connect(split_home_switch_, &SwitchButton::clicked, this, &OCS2FSMPanel::onHomePoseTrackingToggled);
-        row->addWidget(label);
-        row->addWidget(split_home_switch_);
-        row->addStretch();
-        section->addLayout(row);
-        auto* hold_button = new QPushButton("HOLD", split_home_container_.get());
+        const auto add_switch = [&](const QString& text, auto slot, QWidget*& row_widget)
+        {
+            row_widget = new QWidget(split_mode_container_.get());
+            auto* row = new QHBoxLayout(row_widget);
+            row->setContentsMargins(0, 0, 0, 0);
+            row->setSpacing(scaled(8));
+            row->addStretch();
+            auto* label = new QLabel(text, row_widget);
+            label->setStyleSheet(home_pose_label_->styleSheet());
+            auto* button = new SwitchButton(row_widget);
+            connect(button, &SwitchButton::clicked, this, slot);
+            row->addWidget(label);
+            row->addWidget(button);
+            row->addStretch();
+            section->addWidget(row_widget);
+            return button;
+        };
+        split_home_switch_ = add_switch("参考关节", &OCS2FSMPanel::onHomePoseTrackingToggled, split_home_row_);
+        split_coupling_switch_ = add_switch("双臂耦合", &OCS2FSMPanel::onBimanualToggled, split_coupling_row_);
+        split_coupling_switch_->setToolTip(QString::fromUtf8("左臂指令优先。左侧空闲后，右臂指令也可带动两臂。"));
+        auto* hold_button = new QPushButton("HOLD", split_mode_container_.get());
         hold_button->setStyleSheet(buttonStyle("#FF9800"));
         hold_button->setFixedHeight(scaled(28));
         hold_button->setFixedWidth(hold_to_home_btn_->width());
@@ -733,15 +742,21 @@ namespace arms_rviz_control_plugin
 
         // Use the same dimensions and centering as the full-body control section.
         auto* main_layout = static_cast<QVBoxLayout*>(layout());
-        main_layout->addWidget(split_home_container_.get(), 0, Qt::AlignHCenter);
-        refreshSplitHomeUi();
+        main_layout->addWidget(split_mode_container_.get(), 0, Qt::AlignHCenter);
+        refreshSplitModeUi();
     }
 
-    void OCS2FSMPanel::refreshSplitHomeUi()
+    void OCS2FSMPanel::refreshSplitModeUi()
     {
-        if (wbc_available_ || !split_home_container_) return;
-        split_home_container_->setVisible(current_state_ == "OCS2");
-        const bool available = capability_state_.has_home_joint_reference && split_home_state_received_;
+        if (wbc_available_ || !split_mode_container_) return;
+        split_mode_container_->setVisible(current_state_ == "OCS2");
+        split_home_row_->setVisible(capability_state_.has_home_joint_reference);
+        split_coupling_row_->setVisible(capability_state_.has_bimanual_coupling);
+        const bool coupling_available = capability_state_.has_bimanual_coupling && split_mode_state_received_;
+        updateSwitchVisualState(split_coupling_switch_, coupling_available, isBimanualCoupled());
+        split_coupling_switch_->setClickable(coupling_available && current_state_ == "OCS2");
+
+        const bool available = capability_state_.has_home_joint_reference && split_mode_state_received_;
         updateSwitchVisualState(split_home_switch_, available,
                                 current_wbc_state_.home_joint_reference_enabled);
         split_home_switch_->setClickable(available && current_state_ == "OCS2");
@@ -779,9 +794,9 @@ namespace arms_rviz_control_plugin
                     "fsm_state", rclcpp::QoS(1).transient_local(),
                     std::bind(&OCS2FSMPanel::onReceiveFsmState, this, std::placeholders::_1));
             }
-            if (split && msg->has_home_joint_reference && !split_home_container_)
+            if (split && (msg->has_home_joint_reference || msg->has_bimanual_coupling) && !split_mode_container_)
             {
-                setupSplitHomeControls();
+                setupSplitModeControls();
                 setCurrentState(current_state_);
             }
             if (wbc_available_)
@@ -791,14 +806,14 @@ namespace arms_rviz_control_plugin
                 capability_state_.has_waist_lock = msg->has_waist_lock;
                 capability_state_.has_head_coupling = msg->has_head_coupling;
                 capability_state_.has_custom_joint_lock = msg->has_custom_joint_lock;
-                capability_state_.has_bimanual_coupling = msg->has_bimanual_coupling;
                 capability_state_.body_tracking_ee_enabled = msg->body_tracking_ee_enabled;
                 capability_state_.head_tracking_ee_enabled = msg->head_tracking_ee_enabled;
                 capability_state_.head_midpoint_gaze_enabled = msg->head_midpoint_gaze_enabled;
             }
+            capability_state_.has_bimanual_coupling = msg->has_bimanual_coupling;
             capability_state_.has_home_joint_reference = msg->has_home_joint_reference;
             refreshWbcUi();
-            refreshSplitHomeUi();
+            refreshSplitModeUi();
         }, Qt::QueuedConnection);
     }
 
@@ -812,14 +827,14 @@ namespace arms_rviz_control_plugin
                 current_wbc_state_.base_state = msg->base_state;
                 current_wbc_state_.body_state = msg->body_state;
                 current_wbc_state_.head_state = msg->head_state;
-                current_wbc_state_.bimanual_state = msg->bimanual_state;
                 current_wbc_state_.left_arm_state = msg->left_arm_state;
                 current_wbc_state_.right_arm_state = msg->right_arm_state;
             }
+            current_wbc_state_.bimanual_state = msg->bimanual_state;
             current_wbc_state_.home_joint_reference_enabled = msg->home_joint_reference_enabled;
-            split_home_state_received_ = true;
+            if (split) split_mode_state_received_ = true;
             refreshWbcUi();
-            refreshSplitHomeUi();
+            refreshSplitModeUi();
         }, Qt::QueuedConnection);
     }
 
@@ -1067,7 +1082,8 @@ namespace arms_rviz_control_plugin
     {
         if (!capability_state_.has_bimanual_coupling) return;
         // 任意一侧手臂禁用时，禁止开启双臂耦合
-        if (!isLeftArmEnabled() || !isRightArmEnabled())
+        if (!wbc_available_ && (!split_mode_state_received_ || current_state_ != "OCS2")) return;
+        if (wbc_available_ && (!isLeftArmEnabled() || !isRightArmEnabled()))
         {
             RCLCPP_INFO(node_->get_logger(), "Bimanual coupling blocked: one arm is disabled");
             refreshWbcUi();
@@ -1103,7 +1119,7 @@ namespace arms_rviz_control_plugin
     void OCS2FSMPanel::onHomePoseTrackingToggled()
     {
         if (!capability_state_.has_home_joint_reference) return;
-        if (!wbc_available_ && (!split_home_state_received_ || current_state_ != "OCS2")) return;
+        if (!wbc_available_ && (!split_mode_state_received_ || current_state_ != "OCS2")) return;
         publishModeCommand(current_wbc_state_.home_joint_reference_enabled
                                ? "HOME_JOINT_OFF"
                                : "HOME_JOINT_ON");
