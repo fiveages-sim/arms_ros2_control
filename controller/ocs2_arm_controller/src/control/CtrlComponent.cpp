@@ -525,11 +525,18 @@ namespace ocs2::mobile_manipulator
         if (visualizer_)
         {
             visualizer_->setPosePublishPeriod(visualization_period_sec_);
+            visualizer_->suppressEndEffectorTrajectory();
         }
+        VisualizationSnapshot initial;
+        initial.observation = observation_;
+        initial.collision_state = observation_.state;
+        initial.pred_state.setZero(observation_.state.size());
+        visualization_snapshots_.reset(initial);
+        pending_viz_pred_state_.resize(observation_.state.size());
+        pending_viz_has_pred_ = false;
+        pending_viz_pred_time_ = 0.0;
+        last_visualization_request_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
         visualization_running_ = true;
-        // Do not set visualization_update_requested_ here — caller must call
-        // requestVisualizationUpdate() after observation_ is ready (e.g. post-resetMpc),
-        // otherwise the first snapshot can be empty/stale.
         visualization_thread_ = std::thread(&CtrlComponent::visualizationThreadLoop, this);
     }
 
@@ -548,28 +555,23 @@ namespace ocs2::mobile_manipulator
 
     void CtrlComponent::requestVisualizationUpdate()
     {
-        auto snap = std::make_shared<VisualizationSnapshot>();
-        snap->observation = observation_;
-        snap->collision_state = buildCollisionState();
-        snap->has_pred = pending_viz_has_pred_;
-        snap->pred_time = pending_viz_pred_time_;
-        snap->pred_state = std::move(pending_viz_pred_state_);
+        if (!visualization_running_.load(std::memory_order_relaxed)) return;
+        auto& snap = visualization_snapshots_.writeSlot();
+        snap.observation = observation_;
+        buildCollisionState(snap.collision_state);
+        snap.has_pred = pending_viz_has_pred_;
+        if (snap.has_pred) {
+            snap.pred_time = pending_viz_pred_time_;
+            snap.pred_state = pending_viz_pred_state_;
+        }
         pending_viz_has_pred_ = false;
         pending_viz_pred_time_ = 0.0;
         {
             auto traj_scope = rt_timing_.scope(&rt_timing_.eval_traj_us);
-            if (visualizer_->trajectorySuppressed())
-            {
-                snap->has_policy_traj = false;
-            }
-            else if (policy_active_ && mpc_mrt_interface_)
-            {
-                snap->stateTrajectory = mpc_mrt_interface_->getVisualizationStateTrajectory();
-                snap->has_policy_traj = snap->stateTrajectory && !snap->stateTrajectory->empty();
-            }
+            snap.trajectory_generation = visualizer_->trajectoryGeneration();
+            snap.has_policy_traj = policy_active_ && mpc_mrt_interface_ && !visualizer_->trajectorySuppressed();
         }
-        std::atomic_store_explicit(&visualization_snapshot_, std::move(snap), std::memory_order_release);
-        visualization_update_requested_ = true;
+        visualization_snapshots_.commit();
     }
 
     void CtrlComponent::maybeRequestVisualizationUpdate(const rclcpp::Time& time)
@@ -595,14 +597,8 @@ namespace ocs2::mobile_manipulator
                      visualization_thread_sleep_ms_);
         while (visualization_running_.load())
         {
-            if (visualization_update_requested_.load())
-            {
-                auto snap = std::atomic_load_explicit(&visualization_snapshot_, std::memory_order_acquire);
-                if (snap)
-                {
-                    runVisualizationOnce(*snap);
-                }
-                visualization_update_requested_ = false;
+            if (const auto* snap = visualization_snapshots_.take()) {
+                runVisualizationOnce(*snap);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(visualization_thread_sleep_ms_));
         }
@@ -629,10 +625,14 @@ namespace ocs2::mobile_manipulator
         collision_active_.store(active, std::memory_order_release);
 
         if (!visualizer_->consumeTrajectorySuppression(node_->now()) && snap.has_policy_traj &&
-            snap.stateTrajectory && !snap.stateTrajectory->empty())
-        {
-            visualizer_->updateEndEffectorTrajectoryFromStates(*snap.stateTrajectory);
-            visualizer_->publishEndEffectorTrajectory(node_->now());
+            snap.trajectory_generation == visualizer_->trajectoryGeneration()) {
+            const auto trajectory = mpc_mrt_interface_->getVisualizationStateTrajectory();
+            if (trajectory && !trajectory->empty()) {
+                visualizer_->updateEndEffectorTrajectoryFromStates(*trajectory);
+                if (snap.trajectory_generation == visualizer_->trajectoryGeneration()) {
+                    visualizer_->publishEndEffectorTrajectory(node_->now());
+                }
+            }
         }
 
         auto& rec = arms_controller_common::TrajectoryRecorder::instance();
@@ -655,7 +655,8 @@ namespace ocs2::mobile_manipulator
                 rec.appendReal("right", rs);
             }
 
-            if (snap.has_pred && snap.pred_state.size() > 0)
+            if (snap.has_pred && snap.pred_state.size() > 0 &&
+                snap.trajectory_generation == visualizer_->trajectoryGeneration())
             {
                 arms_controller_common::TrajSample lps;
                 lps.stamp_sec = snap.pred_time;
@@ -679,6 +680,8 @@ namespace ocs2::mobile_manipulator
     void CtrlComponent::clearTrajectoryVisualization()
     {
         visualizer_->suppressEndEffectorTrajectory();
+        pending_viz_has_pred_ = false;
+        pending_viz_pred_time_ = 0.0;
         pose_reference_manager_->resetTargetStateCache();
     }
 
@@ -807,15 +810,14 @@ namespace ocs2::mobile_manipulator
         }
     }
 
-    vector_t CtrlComponent::buildCollisionState() const
+    void CtrlComponent::buildCollisionState(vector_t& q) const
     {
-        vector_t q = observation_.state;
+        q = observation_.state;
         const auto& cmd = ctrl_interfaces_.last_sent_joint_positions_;
         for (size_t i = 0; i < joint_names_.size() && i < cmd.size() && i < static_cast<size_t>(q.size()); ++i)
         {
             q[static_cast<Eigen::Index>(i)] = cmd[i];
         }
-        return q;
     }
 
     void CtrlComponent::publishFsmCommand(int32_t command) const

@@ -76,6 +76,7 @@ public:
     void suppressEndEffectorTrajectory() const;
     void resumeEndEffectorTrajectory() const;
     [[nodiscard]] bool trajectorySuppressed() const;
+    [[nodiscard]] unsigned trajectoryGeneration() const;
     /** Viz thread. True means this tick must not draw the end-effector trajectory. */
     bool consumeTrajectorySuppression(const rclcpp::Time& time);
 
@@ -108,8 +109,10 @@ private:
 
     std::vector<vector_t> left_arm_trajectory_history_;
     std::vector<vector_t> right_arm_trajectory_history_;
-    mutable std::atomic<bool> trajectory_suppressed_{false};
-    bool trajectory_markers_cleared_{false};
+    // Low bit is suppression; the remaining bits count clear requests.
+    static constexpr unsigned kTrajectorySuppressed = 1;
+    mutable std::atomic<unsigned> trajectory_state_{0};
+    unsigned cleared_trajectory_generation_{0};
 
     bool dual_arm_mode_{false};
     std::string base_frame_;

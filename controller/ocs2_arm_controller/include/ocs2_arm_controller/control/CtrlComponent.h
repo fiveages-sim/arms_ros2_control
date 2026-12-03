@@ -19,6 +19,7 @@
 #include <ocs2_controller_common/reference/HomeJointReferenceManager.h>
 #include <ocs2_controller_common/reference/PoseBasedReferenceManager.h>
 #include <ocs2_controller_common/rt/AsyncTelemetryPublisher.h>
+#include <ocs2_controller_common/rt/LatestSample.h>
 #include <ocs2_controller_common/rt/RtCycleTiming.h>
 #include <ocs2_controller_common/visualization/Ocs2PinocchioVisualizer.h>
 #include <ocs2_core/Types.h>
@@ -331,24 +332,22 @@ namespace ocs2::mobile_manipulator
             double pred_time{0.0};
             vector_t pred_state;
             bool has_policy_traj{false};
-            std::shared_ptr<const vector_array_t> stateTrajectory;
+            unsigned trajectory_generation{0};
         };
 
         void visualizationThreadLoop();
         void runVisualizationOnce(const VisualizationSnapshot& snap);
-        vector_t buildCollisionState() const;
+        void buildCollisionState(vector_t& q) const;
         [[nodiscard]] bool shouldPublishDds(const rclcpp::Time& time);
 
         std::thread visualization_thread_;
         std::atomic_bool visualization_running_{false};
-        std::atomic_bool visualization_update_requested_{false};
         int visualization_thread_sleep_ms_{2};
         double visualization_period_sec_{0.05};
         rclcpp::Time last_visualization_request_time_{0, 0, RCL_ROS_TIME};
         /** Viz-thread judgment (valid FCL && min_dist <= configured thr); RT only loads. */
         std::atomic_bool collision_active_{false};
-        /** Published via atomic_store/load only (RT → viz handoff, no mutex). */
-        std::shared_ptr<VisualizationSnapshot> visualization_snapshot_;
+        controller_common::LatestSample<VisualizationSnapshot> visualization_snapshots_;
         /** RT-only staging for pred samples; folded into snapshot in requestVisualizationUpdate(). */
         bool pending_viz_has_pred_{false};
         double pending_viz_pred_time_{0.0};
