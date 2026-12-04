@@ -2401,7 +2401,14 @@ namespace ocs2::controller_common
         resetArmReferenceBuffer(right_arm_reference_buffer_, right_pose, current_observation_.time);
         reset_mpc();
         split_coupling_ = std::move(coupling);
-        last_left_coupling_command_stamp_ = {};
+        if (split_coupling_)
+        {
+            markLeftCouplingCommand();
+        }
+        else
+        {
+            last_left_coupling_command_stamp_ = {};
+        }
         publishCurrentTargets();
         return true;
     }
