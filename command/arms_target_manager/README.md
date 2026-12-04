@@ -2,6 +2,10 @@
 
 机械臂目标管理器 - 提供 3D 交互式 marker、手柄适配与 VR 输入，用于设置末端目标。
 
+分体与全身控制的双臂耦合 marker 采用相同的预览规则。耦合时拖动一侧，另一侧用相对位姿同步预览。
+单次发布模式下，可先检查两侧目标，再通过菜单发送双臂目标。Marker 在收到控制器状态时，根据实际存在的发布者自动选择
+`ocs2_arm_controller/current_state` 或 `ocs2_wbc_controller/current_state`，两路同时可用时采用全身状态。
+
 ## 功能特点
 
 - **3D 交互式 marker**：在 RViz 中拖拽设置绝对目标 pose
