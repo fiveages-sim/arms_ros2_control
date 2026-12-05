@@ -178,7 +178,7 @@ namespace ocs2::mobile_manipulator
                         session, joint_names_, node_->get_logger()))
                 {
                     disableHomeJointReference(
-                        "live home_joint_reference update exceeds joint limits");
+                        "live home_joint_reference update exceeds planning URDF joint limits");
                 }
                 else
                 {
@@ -810,18 +810,6 @@ namespace ocs2::mobile_manipulator
         }
     }
 
-    void CtrlComponent::updateHomeJointReferenceLimitsFromURDF(
-        const std::string& robot_description)
-    {
-        home_joint_ref_manager_.updateJointLimitsFromURDF(
-            robot_description, joint_names_, node_->get_logger());
-        // Init may run before robot_description; re-apply once limits are ready.
-        if (interface_ && interface_->hasHomeJointReference())
-        {
-            applyConfiguredHomeJointReference();
-        }
-    }
-
     void CtrlComponent::disableHomeJointReference(const char* reason)
     {
         if (!interface_ || !interface_->hasHomeJointReference())
@@ -916,6 +904,25 @@ namespace ocs2::mobile_manipulator
                 return;
             }
             const auto& q_home = source->getHomeJointReference();
+            if (q_home.size() == 0)
+            {
+                const auto& session = home_joint_ref_manager_.sessionJoints();
+                if (!session.empty())
+                {
+                    (void)home_joint_ref_manager_.validateAgainstJointLimits(
+                        session, joint_names_, node_->get_logger());
+                    const std::string reason =
+                        "HOME_JOINT_ON rejected: " + home_joint_ref_manager_.sourceDescription() +
+                        " violates planning URDF joint limits";
+                    disableHomeJointReference(reason.c_str());
+                }
+                else
+                {
+                    disableHomeJointReference(
+                        "HOME_JOINT_ON rejected: no valid HOME joint reference configured");
+                }
+                return;
+            }
             std::vector<double> joints(q_home.size());
             for (Eigen::Index i = 0; i < q_home.size(); ++i)
             {
@@ -923,7 +930,10 @@ namespace ocs2::mobile_manipulator
             }
             if (!home_joint_ref_manager_.validateAgainstJointLimits(joints, joint_names_, node_->get_logger()))
             {
-                disableHomeJointReference("HOME_JOINT_ON rejected: invalid current HOME reference");
+                const std::string reason =
+                    "HOME_JOINT_ON rejected: " + home_joint_ref_manager_.sourceDescription() +
+                    " exceeds planning URDF joint limits";
+                disableHomeJointReference(reason.c_str());
                 return;
             }
         }
@@ -937,24 +947,23 @@ namespace ocs2::mobile_manipulator
 
     void CtrlComponent::setHomeJointReferenceJoints(const std::vector<double>& home_joints)
     {
-        if (!interface_ || home_joints.empty())
+        if (!interface_ || !interface_->hasHomeJointReference() || home_joints.empty())
         {
             return;
         }
         if (!home_joint_ref_manager_.validateAgainstJointLimits(
                 home_joints, joint_names_, node_->get_logger()))
         {
-            disableHomeJointReference("configured home exceeds joint limits");
+            const std::string reason =
+                home_joint_ref_manager_.sourceDescription() + " exceeds planning URDF joint limits";
+            disableHomeJointReference(reason.c_str());
             return;
         }
         try
         {
             interface_->setHomeJointReferenceFromArmJoints(home_joints);
-            if (interface_->hasHomeJointReference())
-            {
-                interface_->setHomeJointReferenceEnabled(
-                    interface_->homeJointReferenceDefaultEnabled());
-            }
+            interface_->setHomeJointReferenceEnabled(
+                interface_->homeJointReferenceDefaultEnabled());
             home_joint_ref_manager_.logAppliedReference(
                 node_->get_logger(), interface_->isHomeJointReferenceEnabled(), home_joints);
         }
@@ -974,12 +983,18 @@ namespace ocs2::mobile_manipulator
 
     void CtrlComponent::applyConfiguredHomeJointReference()
     {
+        if (!interface_ || !interface_->hasHomeJointReference())
+        {
+            return;
+        }
         home_joint_ref_manager_.refreshFromParameters(node_);
         const auto& session = home_joint_ref_manager_.sessionJoints();
-        if (!session.empty())
+        if (session.empty())
         {
-            setHomeJointReferenceJoints(session);
+            disableHomeJointReference("no valid HOME joint reference configured");
+            return;
         }
+        setHomeJointReferenceJoints(session);
     }
 
     void CtrlComponent::resetHomeJointReferenceToHome()
@@ -991,9 +1006,9 @@ namespace ocs2::mobile_manipulator
         const auto& home_1 = home_joint_ref_manager_.home1Joints();
         if (home_1.empty() ||
             !home_joint_ref_manager_.validateAgainstJointLimits(
-                home_1, joint_names_, node_->get_logger()))
+                home_1, joint_names_, node_->get_logger(), "home_1"))
         {
-            disableHomeJointReference("home_1 exceeds joint limits on reset");
+            disableHomeJointReference("home_1 exceeds planning URDF joint limits on reset");
             return;
         }
         interface_->setHomeJointReferenceFromArmJoints(home_1);

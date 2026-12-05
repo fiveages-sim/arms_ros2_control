@@ -33,10 +33,15 @@ public:
                                    const std::vector<std::string>& joint_names,
                                    const rclcpp::Logger& logger);
 
+    bool loadJointLimitsFromUrdfFile(const std::string& urdf_path,
+                                     const std::vector<std::string>& joint_names,
+                                     const rclcpp::Logger& logger);
+
     [[nodiscard]] bool validateAgainstJointLimits(
         const std::vector<double>& home_joints,
         const std::vector<std::string>& joint_names,
-        const rclcpp::Logger& logger) const;
+        const rclcpp::Logger& logger,
+        const std::string& source_override = {}) const;
 
     [[nodiscard]] bool hasJointLimits() const;
 
@@ -50,11 +55,13 @@ public:
 
 private:
     bool resolve(const std::vector<double>& explicit_ref, int id,
-                 const rclcpp::Logger& logger, bool log_result);
+                 const rclcpp::Logger& logger, bool log_result,
+                 bool check_limits);
     [[nodiscard]] bool acceptJointVector(const std::vector<double>& joints,
                                          const char* label,
                                          const rclcpp::Logger& logger) const;
     [[nodiscard]] bool acceptLimitsIfReady(const std::vector<double>& joints,
+                                           const std::string& source,
                                            const rclcpp::Logger& logger) const;
 
     std::vector<std::string> expected_joint_names_;

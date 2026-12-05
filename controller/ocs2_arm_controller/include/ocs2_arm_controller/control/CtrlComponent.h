@@ -127,6 +127,16 @@ namespace ocs2::mobile_manipulator
                         recompile_libraries ? "true" : "false");
 
             setupInterface(task_file, lib_folder, urdf_file, frame_overrides);
+            if (interface_ && interface_->hasHomeJointReference())
+            {
+                // Keep disabled until home_1..N are loaded and validated against planning URDF limits.
+                interface_->setHomeJointReferenceEnabled(false);
+                if (!home_joint_ref_manager_.loadJointLimitsFromUrdfFile(
+                        urdf_file, joint_names_, node_->get_logger()))
+                {
+                    disableHomeJointReference("failed to load planning URDF joint limits");
+                }
+            }
 
             dual_arm_mode_ = interface_->dual_arm_;
 
@@ -269,9 +279,6 @@ namespace ocs2::mobile_manipulator
         void clearBimanualCoupling();
         /** Applied mode, reported independently of MPC policy readiness. */
         [[nodiscard]] bool isBimanualCoupled() const { return bimanual_coupled_; }
-
-        /** Sync URDF joint limits used to gate HOME joint soft-reference enable. */
-        void updateHomeJointReferenceLimitsFromURDF(const std::string& robot_description);
 
         // Get node reference
         std::shared_ptr<rclcpp_lifecycle::LifecycleNode> getNode() const { return node_; }
