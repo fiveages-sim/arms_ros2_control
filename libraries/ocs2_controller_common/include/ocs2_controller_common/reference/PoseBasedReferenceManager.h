@@ -4,10 +4,12 @@
 #include <arms_ros2_control_msgs/msg/linear_message.hpp>
 #include <arms_ros2_control_msgs/srv/execute_circle.hpp>
 #include <arms_ros2_control_msgs/srv/execute_path.hpp>
+#include <Eigen/Geometry>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
@@ -53,6 +55,12 @@ public:
     void setCurrentObservation(const SystemObservation& observation);
 
     void resetTargetStateCache();
+
+    /** Stop old arm streams and atomically reset the split controller's target caches and MPC reference. */
+    bool tryResetSplitArmTargets(const vector_t& left_pose, const vector_t& right_pose,
+                                std::optional<Eigen::Isometry3d> coupling,
+                                const std::function<void()>& reset_mpc);
+    void clearSplitArmCoupling();
 
     void setCurrentEndEffectorPoses(const vector_t& left_ee_pose, const vector_t& right_ee_pose,
                                     bool update_target_trajectory = true);
@@ -175,10 +183,12 @@ private:
 
     /** Wheel-humanoid COUPLED: after updating one arm target, set the other from the captured relative pose.
      *  Returns true if the opposite arm target was synchronized. */
-    [[nodiscard]] bool syncWheelHumanoidCoupledOppositeArmIfNeeded(bool left_target_was_updated);
+    [[nodiscard]] bool syncCoupledOppositeArmIfNeeded(bool left_target_was_updated);
 
     /** True when dual-arm wheel-humanoid is in captured BIMANUAL_COUPLED. */
-    [[nodiscard]] bool isWheelHumanoidBimanualCoupled() const;
+    [[nodiscard]] bool isBimanualCoupled() const;
+    [[nodiscard]] std::optional<Eigen::Isometry3d> getCapturedCoupling() const;
+    bool applySplitCouplingToWaypoints(std::vector<vector_t>& left, std::vector<vector_t>& right);
 
     /** True if a left-originated command arrived within kCoupledLeftLeaderTimeoutSec_. */
     [[nodiscard]] bool isCoupledLeftLeaderFresh() const;
@@ -266,8 +276,8 @@ private:
     geometry_msgs::msg::Twist left_latched_twist_{};
     geometry_msgs::msg::Twist right_latched_twist_{};
     geometry_msgs::msg::Twist body_latched_twist_{};
-    bool left_twist_active_{false};
-    bool right_twist_active_{false};
+    std::atomic<bool> left_twist_active_{false};
+    std::atomic<bool> right_twist_active_{false};
     bool body_twist_active_{false};
     std::chrono::steady_clock::time_point left_twist_stamp_{};
     std::chrono::steady_clock::time_point right_twist_stamp_{};
@@ -344,6 +354,8 @@ private:
     [[nodiscard]] bool armExternalCommandAllowed(bool is_left) const;
     void warnBlockedArmExternalCommand(bool is_left) const;
 
+    std::recursive_mutex arm_target_mutex_;
+    std::optional<Eigen::Isometry3d> split_coupling_;  // guarded by arm_target_mutex_
     std::atomic<bool> accepting_targets_{true};
     std::function<bool(bool)> arm_external_command_predicate_;
     PoseStampedHandler stamped_left_handler_;

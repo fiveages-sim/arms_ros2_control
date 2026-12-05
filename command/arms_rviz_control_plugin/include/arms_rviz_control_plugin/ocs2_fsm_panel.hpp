@@ -78,8 +78,12 @@ private:
   std::unique_ptr<QTimer> wbc_poll_timer_;
   std::chrono::steady_clock::time_point wbc_poll_started_{};
   void publishModeCommand(const std::string& cmd);
-  void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg);
-  void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);
+  void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg, bool split);
+  void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg, bool split);
+  void setupSplitModeControls();
+  void refreshSplitModeUi();
+  void onReceiveFsmState(const std_msgs::msg::Int32::SharedPtr msg);
+  bool split_mode_state_received_ = false;
 
   void refreshWbcUi();
   void updateBodyComboBox();
@@ -144,6 +148,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mode_command_pub_;
   rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr capability_sub_;
   rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr state_sub_;
+  rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_state_subscriber_;
 
   // FSM UI Elements
   std::unique_ptr<QGroupBox> button_group_;
@@ -158,6 +163,11 @@ private:
 
   // WBC UI Elements
   std::unique_ptr<QWidget> wbc_container_;  // Container that shows/hides based on mode
+  std::unique_ptr<QWidget> split_mode_container_;
+  QWidget* split_home_row_ = nullptr;
+  QWidget* split_coupling_row_ = nullptr;
+  SwitchButton* split_home_switch_ = nullptr;
+  SwitchButton* split_coupling_switch_ = nullptr;
   std::unique_ptr<QVBoxLayout> wbc_layout_;
   std::unique_ptr<QGridLayout> upper_button_layout_;
   std::unique_ptr<QHBoxLayout> body_control_layout_;

@@ -75,7 +75,7 @@ source install/setup.bash
 | 方向 | 话题 | 类型 |
 |---|---|---|
 | 发布 / 订阅 | `/fsm_command` | `std_msgs/Int32` |
-| 发布 | `mode_command` | `std_msgs/String`（WBC） |
+| 发布 | `mode_command` | `std_msgs/String`（全身及分体） |
 | 订阅 | `/ocs2_wbc_controller/wbc_capabilities` | `WbcCapability` |
 | 订阅 | `/ocs2_wbc_controller/current_state` | `WbcCurrentState` |
 
@@ -123,6 +123,34 @@ source install/setup.bash
 相对模式 UI 始终为 `x, y, z, roll, pitch, yaw`（单位随显示模式）。勾选「发送后保持输入」则相对发送后不清空数值。
 
 绝对模式会订阅 `left_current_target` / `right_current_target` 回填；相对模式不覆盖用户输入。
+
+### 分体模式的参考关节开关
+
+FSM 面板在分体/双臂模式下显示“参考关节”开关，复用全身已有控件，向
+`mode_command` 发布 `HOME_JOINT_ON` / `HOME_JOINT_OFF`。底盘、身体、头部和
+双臂耦合等全身专用控件继续隐藏。
+
+分体 OCS2 区域按“分隔线 → 参考关节 → HOLD”从上到下排列，与全身的
+“模式控件在上、HOLD 在下”一致；隐藏原状态按钮大框。
+分体区域复用全身面板的区域尺寸、居中方式及标准按钮尺寸。
+
+面板根据全身/分体选择反馈来源，复用 `WbcCapability` 和 `WbcCurrentState`：
+
+- `ocs2_arm_controller/wbc_capabilities`：读取 `has_home_joint_reference`，判断能力。
+- `ocs2_arm_controller/current_state`：读取 `home_joint_reference_enabled`，显示实际开关。
+
+分体双臂配置回报 `has_bimanual_coupling` 时，面板在 OCS2 状态显示“双臂耦合”，按
+`bimanual_state` 刷新开关。面板复用 `ARMS_COUPLED` / `ARMS_INDEPENDENT` 命令。耦合时左臂近期有指令则优先跟随左侧，左侧空闲后右臂也可带动两臂，保持开启时的相对位姿。
+
+两者均采用 reliable + transient-local；分体不使用消息中的其他全身字段。
+FSM 通过已有 `fsm_state` 同步。未收到反馈或无能力时显示灰色且不可点击；有能力时
+ON 为绿色、OFF 为红色；整组“参考关节”控件仅在 OCS2 下显示，其他 FSM 状态隐藏。
+退出再进入 OCS2 后跟随控制器恢复默认值，
+RViz 晚启动也可收到最新状态。与全身相同，后端仍可在其他活跃 FSM 状态处理 CLI
+开关命令；在 HOLD 中关闭不代表下次进入 OCS2 仍关闭，进入时会恢复 `activateDefault`。
+
+这是关节姿态软回拉开关，不触发 HOME 运动，也不改变电机使能。
+升级后构建分体控制器和本插件，并重启控制进程与 RViz；不新增自定义消息。
 
 ### 3.4 MOVEJ 关节目标（command=4）
 
