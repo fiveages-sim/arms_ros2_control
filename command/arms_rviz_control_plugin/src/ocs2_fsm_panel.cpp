@@ -457,8 +457,8 @@ namespace arms_rviz_control_plugin
         }
         wbc_available_ = true;
         fsm_state_subscriber_.reset();
-        capability_state_ = {};
-        current_wbc_state_ = {};
+        capability_state_ = arms_ros2_control_msgs::msg::WbcCapability{};
+        current_wbc_state_ = arms_ros2_control_msgs::msg::WbcCurrentState{};
         if (split_mode_container_)
         {
             split_mode_container_->hide();
@@ -812,17 +812,13 @@ namespace arms_rviz_control_plugin
             }
             if (wbc_available_)
             {
-                capability_state_.has_mobile_base = msg->has_mobile_base;
-                capability_state_.has_body_relative_constraint = msg->has_body_relative_constraint;
-                capability_state_.has_waist_lock = msg->has_waist_lock;
-                capability_state_.has_head_coupling = msg->has_head_coupling;
-                capability_state_.has_custom_joint_lock = msg->has_custom_joint_lock;
-                capability_state_.body_tracking_ee_enabled = msg->body_tracking_ee_enabled;
-                capability_state_.head_tracking_ee_enabled = msg->head_tracking_ee_enabled;
-                capability_state_.head_midpoint_gaze_enabled = msg->head_midpoint_gaze_enabled;
+                capability_state_ = *msg;
             }
-            capability_state_.has_bimanual_coupling = msg->has_bimanual_coupling;
-            capability_state_.has_home_joint_reference = msg->has_home_joint_reference;
+            else
+            {
+                capability_state_.has_bimanual_coupling = msg->has_bimanual_coupling;
+                capability_state_.has_home_joint_reference = msg->has_home_joint_reference;
+            }
             refreshWbcUi();
             refreshSplitModeUi();
         }, Qt::QueuedConnection);
@@ -835,14 +831,13 @@ namespace arms_rviz_control_plugin
             if (split == wbc_available_) return;
             if (wbc_available_)
             {
-                current_wbc_state_.base_state = msg->base_state;
-                current_wbc_state_.body_state = msg->body_state;
-                current_wbc_state_.head_state = msg->head_state;
-                current_wbc_state_.left_arm_state = msg->left_arm_state;
-                current_wbc_state_.right_arm_state = msg->right_arm_state;
+                current_wbc_state_ = *msg;
             }
-            current_wbc_state_.bimanual_state = msg->bimanual_state;
-            current_wbc_state_.home_joint_reference_enabled = msg->home_joint_reference_enabled;
+            else
+            {
+                current_wbc_state_.bimanual_state = msg->bimanual_state;
+                current_wbc_state_.home_joint_reference_enabled = msg->home_joint_reference_enabled;
+            }
             if (split) split_mode_state_received_ = true;
             refreshWbcUi();
             refreshSplitModeUi();

@@ -114,31 +114,6 @@ private:
     BODY_MODE_CUSTOM_LOCKED = 5
   };
 
-  struct CapabilityState
-  {
-    bool has_mobile_base = false;
-    bool has_body_relative_constraint = false;
-    bool has_waist_lock = false;
-    bool has_head_coupling = false;
-    bool has_custom_joint_lock = false;
-    bool has_bimanual_coupling = false;
-    bool body_tracking_ee_enabled = false;
-    bool head_tracking_ee_enabled = false;
-    bool head_midpoint_gaze_enabled = false;
-    bool has_home_joint_reference = false;
-  };
-
-  struct CurrentWbcState
-  {
-    uint8_t base_state = 0;
-    uint8_t body_state = 0;
-    uint8_t head_state = 0;
-    uint8_t bimanual_state = 0;
-    uint8_t left_arm_state = 0;
-    uint8_t right_arm_state = 0;
-    bool home_joint_reference_enabled = false;
-  };
-
   // ROS2
   rclcpp::Node::SharedPtr node_;
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr fsm_command_publisher_;
@@ -195,8 +170,8 @@ private:
   std::string current_state_ = "HOLD";
 
   // WBC state tracking
-  CapabilityState capability_state_;
-  CurrentWbcState current_wbc_state_;
+  arms_ros2_control_msgs::msg::WbcCapability capability_state_{};
+  arms_ros2_control_msgs::msg::WbcCurrentState current_wbc_state_{};
 
   // Switch pose button state
   bool switch_pose_pressed_ = false;
