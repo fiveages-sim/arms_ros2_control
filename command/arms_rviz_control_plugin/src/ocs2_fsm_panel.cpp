@@ -760,18 +760,18 @@ namespace arms_rviz_control_plugin
     void OCS2FSMPanel::refreshSplitModeUi()
     {
         if (wbc_available_ || !split_mode_container_) return;
-        split_mode_container_->setVisible(current_state_ == "OCS2");
+        const bool in_ocs2 = (current_state_ == "OCS2");
+        split_mode_container_->setVisible(in_ocs2);
+        if (!in_ocs2) return;
         split_home_row_->setVisible(capability_state_.has_home_joint_reference);
         split_coupling_row_->setVisible(capability_state_.has_bimanual_coupling);
         split_divider_->setVisible(capability_state_.has_home_joint_reference && capability_state_.has_bimanual_coupling);
-        const bool coupling_available = capability_state_.has_bimanual_coupling && split_mode_state_received_;
-        updateSwitchVisualState(split_coupling_switch_, coupling_available, isBimanualCoupled());
-        split_coupling_switch_->setClickable(coupling_available && current_state_ == "OCS2");
-
-        const bool available = capability_state_.has_home_joint_reference && split_mode_state_received_;
-        updateSwitchVisualState(split_home_switch_, available,
+        updateSwitchVisualState(split_coupling_switch_,
+                                capability_state_.has_bimanual_coupling && split_mode_state_received_,
+                                isBimanualCoupled());
+        updateSwitchVisualState(split_home_switch_,
+                                capability_state_.has_home_joint_reference && split_mode_state_received_,
                                 current_wbc_state_.home_joint_reference_enabled);
-        split_home_switch_->setClickable(available && current_state_ == "OCS2");
     }
 
     void OCS2FSMPanel::onReceiveFsmState(const std_msgs::msg::Int32::SharedPtr msg)
