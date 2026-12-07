@@ -1025,15 +1025,15 @@ namespace arms_controller_common
     Eigen::Vector3d WaistLiftingPlaner::choose_nearest_solution_of_body_joint3(
         const Eigen::Vector3d& q0, std::array<Eigen::Vector3d, 2>& solutions)
     {
-        if (std::abs(q0(0)) <= min_val &&
-            std::abs(q0(1)) <= min_val &&
-            std::abs(q0(2)) <= min_val)
+        if (std::abs(q0(0)) <= min_val && std::abs(q0(1)) <= min_val)
         {
-            if (solutions[0](0) < 0.0)
+            // Joint 3 controls pitch and does not affect whether the first two links are straight.
+            // Prefer the same folding direction even when the joint axis is reversed.
+            if (solutions[0](0) * rotation_direction_(0) < 0.0)
             {
                 return solutions[0];
             }
-            if (solutions[1](0) < 0.0)
+            if (solutions[1](0) * rotation_direction_(0) < 0.0)
             {
                 return solutions[1];
             }
