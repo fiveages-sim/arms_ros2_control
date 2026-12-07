@@ -755,7 +755,6 @@ namespace arms_rviz_control_plugin
 
         auto* main_layout = static_cast<QVBoxLayout*>(layout());
         main_layout->addWidget(split_mode_container_.get(), 0, Qt::AlignHCenter);
-        refreshSplitModeUi();
     }
 
     void OCS2FSMPanel::refreshSplitModeUi()
@@ -805,11 +804,6 @@ namespace arms_rviz_control_plugin
                     "fsm_state", rclcpp::QoS(1).transient_local(),
                     std::bind(&OCS2FSMPanel::onReceiveFsmState, this, std::placeholders::_1));
             }
-            if (split && (msg->has_home_joint_reference || msg->has_bimanual_coupling) && !split_mode_container_)
-            {
-                setupSplitModeControls();
-                setCurrentState(current_state_);
-            }
             if (wbc_available_)
             {
                 capability_state_ = *msg;
@@ -819,8 +813,20 @@ namespace arms_rviz_control_plugin
                 capability_state_.has_bimanual_coupling = msg->has_bimanual_coupling;
                 capability_state_.has_home_joint_reference = msg->has_home_joint_reference;
             }
-            refreshWbcUi();
-            refreshSplitModeUi();
+
+            if (split && (msg->has_home_joint_reference || msg->has_bimanual_coupling) && !split_mode_container_)
+            {
+                setupSplitModeControls();
+                updateButtonVisibility();
+            }
+            else if (wbc_available_)
+            {
+                refreshWbcUi();
+            }
+            else
+            {
+                refreshSplitModeUi();
+            }
         }, Qt::QueuedConnection);
     }
 
