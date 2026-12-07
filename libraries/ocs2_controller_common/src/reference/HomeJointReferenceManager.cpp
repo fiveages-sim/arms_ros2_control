@@ -186,6 +186,29 @@ bool HomeJointReferenceManager::validateAgainstJointLimits(
     return joint_limits_->validatePositions(joint_names, home_joints, context);
 }
 
+bool HomeJointReferenceManager::validateEnable(
+    const std::vector<double>& applied_joints,
+    const std::vector<std::string>& joint_names,
+    const rclcpp::Logger& logger,
+    std::string& rejection_reason) const {
+    if (applied_joints.empty()) {
+        if (!session_joints_.empty()) {
+            (void)validateAgainstJointLimits(session_joints_, joint_names, logger);
+            rejection_reason =
+                "HOME_JOINT_ON rejected: " + source_ + " violates planning URDF joint limits";
+        } else {
+            rejection_reason = "HOME_JOINT_ON rejected: no valid HOME joint reference configured";
+        }
+        return false;
+    }
+    if (!validateAgainstJointLimits(applied_joints, joint_names, logger)) {
+        rejection_reason =
+            "HOME_JOINT_ON rejected: " + source_ + " exceeds planning URDF joint limits";
+        return false;
+    }
+    return true;
+}
+
 bool HomeJointReferenceManager::resolve(const std::vector<double>& explicit_ref, int id,
                                         const rclcpp::Logger& logger, bool log_result,
                                         bool check_limits) {

@@ -39,6 +39,12 @@ public:
         const rclcpp::Logger& logger,
         const std::string& source_override = {}) const;
 
+    [[nodiscard]] bool validateEnable(
+        const std::vector<double>& applied_joints,
+        const std::vector<std::string>& joint_names,
+        const rclcpp::Logger& logger,
+        std::string& rejection_reason) const;
+
     [[nodiscard]] bool hasJointLimits() const;
 
     [[nodiscard]] bool hasHome1() const;

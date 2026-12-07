@@ -904,35 +904,10 @@ namespace ocs2::mobile_manipulator
                 return;
             }
             const auto& q_home = source->getHomeJointReference();
-            if (q_home.size() == 0)
+            const std::vector<double> joints(q_home.data(), q_home.data() + q_home.size());
+            std::string reason;
+            if (!home_joint_ref_manager_.validateEnable(joints, joint_names_, node_->get_logger(), reason))
             {
-                const auto& session = home_joint_ref_manager_.sessionJoints();
-                if (!session.empty())
-                {
-                    (void)home_joint_ref_manager_.validateAgainstJointLimits(
-                        session, joint_names_, node_->get_logger());
-                    const std::string reason =
-                        "HOME_JOINT_ON rejected: " + home_joint_ref_manager_.sourceDescription() +
-                        " violates planning URDF joint limits";
-                    disableHomeJointReference(reason.c_str());
-                }
-                else
-                {
-                    disableHomeJointReference(
-                        "HOME_JOINT_ON rejected: no valid HOME joint reference configured");
-                }
-                return;
-            }
-            std::vector<double> joints(q_home.size());
-            for (Eigen::Index i = 0; i < q_home.size(); ++i)
-            {
-                joints[static_cast<size_t>(i)] = q_home(i);
-            }
-            if (!home_joint_ref_manager_.validateAgainstJointLimits(joints, joint_names_, node_->get_logger()))
-            {
-                const std::string reason =
-                    "HOME_JOINT_ON rejected: " + home_joint_ref_manager_.sourceDescription() +
-                    " exceeds planning URDF joint limits";
                 disableHomeJointReference(reason.c_str());
                 return;
             }
