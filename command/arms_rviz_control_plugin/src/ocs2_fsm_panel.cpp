@@ -713,26 +713,38 @@ namespace arms_rviz_control_plugin
         separator->setFrameShadow(QFrame::Sunken);
         section->addWidget(separator);
 
-        const auto add_switch = [&](const QString& text, auto slot, QWidget*& row_widget)
+        auto* switches_row_widget = new QWidget(split_mode_container_.get());
+        switches_row_widget->setFixedHeight(scaled(32));
+        auto* switches_row = new QHBoxLayout(switches_row_widget);
+        switches_row->setContentsMargins(0, 0, 0, 0);
+        switches_row->setSpacing(scaled(8));
+        switches_row->addStretch();
+
+        const auto add_switch = [&](const QString& text, auto slot, QWidget*& cell_widget)
         {
-            row_widget = new QWidget(split_mode_container_.get());
-            auto* row = new QHBoxLayout(row_widget);
-            row->setContentsMargins(0, 0, 0, 0);
-            row->setSpacing(scaled(8));
-            row->addStretch();
-            auto* label = new QLabel(text, row_widget);
+            cell_widget = new QWidget(switches_row_widget);
+            auto* cell = new QHBoxLayout(cell_widget);
+            cell->setContentsMargins(0, 0, 0, 0);
+            cell->setSpacing(scaled(4));
+            auto* label = new QLabel(text, cell_widget);
             label->setStyleSheet(home_pose_label_->styleSheet());
-            auto* button = new SwitchButton(row_widget);
+            auto* button = new SwitchButton(cell_widget);
             connect(button, &SwitchButton::clicked, this, slot);
-            row->addWidget(label);
-            row->addWidget(button);
-            row->addStretch();
-            section->addWidget(row_widget);
+            cell->addWidget(label, 0, Qt::AlignVCenter);
+            cell->addWidget(button, 0, Qt::AlignVCenter);
+            switches_row->addWidget(cell_widget, 0, Qt::AlignVCenter);
             return button;
         };
-        split_home_switch_ = add_switch("参考关节", &OCS2FSMPanel::onHomePoseTrackingToggled, split_home_row_);
         split_coupling_switch_ = add_switch("双臂耦合", &OCS2FSMPanel::onBimanualToggled, split_coupling_row_);
         split_coupling_switch_->setToolTip(QString::fromUtf8("左臂指令优先。左侧空闲后，右臂指令也可带动两臂。"));
+        split_divider_ = makeVerticalDivider(switches_row_widget, scaled(32));
+        switches_row->addWidget(split_divider_, 0, Qt::AlignVCenter);
+        split_home_switch_ = add_switch("参考关节", &OCS2FSMPanel::onHomePoseTrackingToggled, split_home_row_);
+        switches_row->addStretch();
+
+        section->addStretch();
+        section->addWidget(switches_row_widget);
+        section->addStretch();
         auto* hold_button = new QPushButton("HOLD", split_mode_container_.get());
         hold_button->setStyleSheet(buttonStyle("#FF9800"));
         hold_button->setFixedHeight(scaled(28));
@@ -752,6 +764,7 @@ namespace arms_rviz_control_plugin
         split_mode_container_->setVisible(current_state_ == "OCS2");
         split_home_row_->setVisible(capability_state_.has_home_joint_reference);
         split_coupling_row_->setVisible(capability_state_.has_bimanual_coupling);
+        split_divider_->setVisible(capability_state_.has_home_joint_reference && capability_state_.has_bimanual_coupling);
         const bool coupling_available = capability_state_.has_bimanual_coupling && split_mode_state_received_;
         updateSwitchVisualState(split_coupling_switch_, coupling_available, isBimanualCoupled());
         split_coupling_switch_->setClickable(coupling_available && current_state_ == "OCS2");

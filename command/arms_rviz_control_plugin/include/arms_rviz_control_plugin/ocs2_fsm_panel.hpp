@@ -166,6 +166,7 @@ private:
   std::unique_ptr<QWidget> split_mode_container_;
   QWidget* split_home_row_ = nullptr;
   QWidget* split_coupling_row_ = nullptr;
+  QWidget* split_divider_ = nullptr;
   SwitchButton* split_home_switch_ = nullptr;
   SwitchButton* split_coupling_switch_ = nullptr;
   std::unique_ptr<QVBoxLayout> wbc_layout_;
