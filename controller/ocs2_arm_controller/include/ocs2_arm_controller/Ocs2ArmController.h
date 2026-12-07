@@ -4,8 +4,7 @@
 
 #pragma once
 
-#include <deque>
-#include <mutex>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -123,11 +122,10 @@ namespace ocs2::mobile_manipulator
         // ROS subscriptions
         rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_command_subscription_;
         rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mode_command_subscription_;
-        std::mutex mode_command_mutex_;
-        enum class ModeCommand { HomeOn, HomeOff, Couple, Decouple };
-        std::deque<ModeCommand> mode_commands_;
+        std::atomic<int> pending_home_cmd_{-1};
+        std::atomic<int> pending_coupling_cmd_{-1};
         std::optional<bool> pending_coupling_;
-        bool mode_commands_active_{false};
+        std::atomic<bool> mode_commands_active_{false};
         rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr mode_capability_publisher_;
         rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr mode_state_publisher_;
         std::optional<std::pair<bool, bool>> last_mode_capabilities_;

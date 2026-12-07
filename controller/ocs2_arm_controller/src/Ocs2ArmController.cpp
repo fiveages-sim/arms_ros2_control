@@ -70,26 +70,19 @@ namespace ocs2::mobile_manipulator
         const bool can_switch_coupling = mode_ == FSMMode::NORMAL &&
                                          current_state_->state_name == FSMStateName::OCS2 &&
                                          ctrl_interfaces_.fsm_command_ != 2;
+        if (const int home_cmd = pending_home_cmd_.exchange(-1, std::memory_order_acq_rel); home_cmd >= 0)
         {
-            std::deque<ModeCommand> commands;
+            ctrl_comp_->setHomeJointReferenceEnabled(home_cmd == 1);
+        }
+        if (const int coupling_cmd = pending_coupling_cmd_.exchange(-1, std::memory_order_acq_rel); coupling_cmd >= 0)
+        {
+            if (can_switch_coupling)
             {
-                std::lock_guard<std::mutex> lock(mode_command_mutex_);
-                commands.swap(mode_commands_);
+                pending_coupling_ = (coupling_cmd == 1);
             }
-            for (const auto command : commands)
+            else
             {
-                if (command == ModeCommand::HomeOn || command == ModeCommand::HomeOff)
-                {
-                    ctrl_comp_->setHomeJointReferenceEnabled(command == ModeCommand::HomeOn);
-                }
-                else if (can_switch_coupling)
-                {
-                    pending_coupling_ = command == ModeCommand::Couple;
-                }
-                else
-                {
-                    RCLCPP_WARN(get_node()->get_logger(), "Bimanual coupling switch requires active OCS2 state");
-                }
+                RCLCPP_WARN(get_node()->get_logger(), "Bimanual coupling switch requires active OCS2 state");
             }
         }
         if (!can_switch_coupling ||
@@ -400,29 +393,27 @@ namespace ocs2::mobile_manipulator
         mode_command_subscription_ = get_node()->create_subscription<std_msgs::msg::String>(
             "mode_command", 10, [this](const std_msgs::msg::String::SharedPtr msg)
             {
-                ModeCommand command;
-                if (msg->data == "HOME_JOINT_ON") command = ModeCommand::HomeOn;
-                else if (msg->data == "HOME_JOINT_OFF") command = ModeCommand::HomeOff;
-                else if (msg->data == "ARMS_COUPLED") command = ModeCommand::Couple;
-                else if (msg->data == "ARMS_INDEPENDENT") command = ModeCommand::Decouple;
-                else
+                const bool is_home = (msg->data == "HOME_JOINT_ON" || msg->data == "HOME_JOINT_OFF");
+                const bool is_coupling = (msg->data == "ARMS_COUPLED" || msg->data == "ARMS_INDEPENDENT");
+                if (!is_home && !is_coupling)
                 {
                     RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 5000,
                         "Split mode ignores mode_command '%s'", msg->data.c_str());
                     return;
                 }
-                std::lock_guard<std::mutex> lock(mode_command_mutex_);
-                if (!mode_commands_active_)
+                if (!mode_commands_active_.load(std::memory_order_acquire))
                 {
                     RCLCPP_WARN(get_node()->get_logger(), "Mode command rejected: controller inactive");
                     return;
                 }
-                if (mode_commands_.size() >= 32)
+                if (is_home)
                 {
-                    mode_commands_.pop_front();
-                    RCLCPP_WARN(get_node()->get_logger(), "Mode command queue full; dropping oldest request");
+                    pending_home_cmd_.store(msg->data == "HOME_JOINT_ON" ? 1 : 0, std::memory_order_release);
                 }
-                mode_commands_.push_back(command);
+                else
+                {
+                    pending_coupling_cmd_.store(msg->data == "ARMS_COUPLED" ? 1 : 0, std::memory_order_release);
+                }
             });
 
         state_list_.movej->setupSubscriptions("target_joint_position", true);
@@ -685,9 +676,16 @@ namespace ocs2::mobile_manipulator
 
     void Ocs2ArmController::setModeCommandsActive(bool active)
     {
-        std::lock_guard<std::mutex> lock(mode_command_mutex_);
-        mode_commands_active_ = active;
-        mode_commands_.clear();
+        if (!active)
+        {
+            mode_commands_active_.store(false, std::memory_order_release);
+        }
+        pending_home_cmd_.store(-1, std::memory_order_release);
+        pending_coupling_cmd_.store(-1, std::memory_order_release);
+        if (active)
+        {
+            mode_commands_active_.store(true, std::memory_order_release);
+        }
     }
 
     void Ocs2ArmController::finishOcs2Session()
