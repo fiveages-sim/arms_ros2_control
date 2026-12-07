@@ -936,13 +936,12 @@ namespace ocs2::mobile_manipulator
                 disableHomeJointReference(reason.c_str());
                 return;
             }
+            interface_->setHomeJointReferenceEnabled(true);
+            home_joint_ref_manager_.logAppliedReference(node_->get_logger(), true, joints);
+            return;
         }
-        interface_->setHomeJointReferenceEnabled(enabled);
-        if (enabled) {
-            home_joint_ref_manager_.logReferenceEnabled(node_->get_logger());
-        } else {
-            RCLCPP_INFO(node_->get_logger(), "HOME joint reference OFF");
-        }
+        interface_->setHomeJointReferenceEnabled(false);
+        RCLCPP_INFO(node_->get_logger(), "HOME joint reference OFF");
     }
 
     void CtrlComponent::setHomeJointReferenceJoints(const std::vector<double>& home_joints)

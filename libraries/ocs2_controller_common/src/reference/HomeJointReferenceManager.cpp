@@ -24,7 +24,7 @@ std::string makeLimitValidationContext(const std::string& source) {
 const std::vector<double> HomeJointReferenceManager::kEmpty{};
 
 void HomeJointReferenceManager::logAppliedReference(const rclcpp::Logger& logger, bool enabled,
-                                                    const std::vector<double>& joints, bool reset) {
+                                                    const std::vector<double>& joints, bool reset) const {
     std::ostringstream description;
     if (reset) {
         description << "reset to home_1";
@@ -47,15 +47,9 @@ void HomeJointReferenceManager::logAppliedReference(const rclcpp::Logger& logger
         description << "  " << (suffix == std::string_view::npos ? name : name.substr(suffix + 1))
                     << '=' << joints[i];
     }
-    std::lock_guard<std::mutex> lock(applied_log_mutex_);
-    applied_description_ = description.str();
+    const std::string formatted = description.str();
     RCLCPP_INFO(logger, kReferenceLogFormat,
-                enabled ? "true" : "false", applied_description_.c_str());
-}
-
-void HomeJointReferenceManager::logReferenceEnabled(const rclcpp::Logger& logger) const {
-    std::lock_guard<std::mutex> lock(applied_log_mutex_);
-    RCLCPP_INFO(logger, kReferenceLogFormat, "true", applied_description_.c_str());
+                enabled ? "true" : "false", formatted.c_str());
 }
 
 void HomeJointReferenceManager::setExpectedJointNames(std::vector<std::string> joint_names) {
