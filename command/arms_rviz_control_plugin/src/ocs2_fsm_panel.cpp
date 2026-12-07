@@ -464,13 +464,13 @@ namespace arms_rviz_control_plugin
             split_mode_container_->hide();
         }
         capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
-            "/ocs2_wbc_controller/wbc_capabilities",
+            "ocs2_wbc_controller/wbc_capabilities",
             rclcpp::QoS(1).transient_local(),
             [this](arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg) {
                 onReceiveCapability(msg, false);
             });
         state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
-            "/ocs2_wbc_controller/current_state",
+            "ocs2_wbc_controller/current_state",
             rclcpp::QoS(1).transient_local(),
             [this](arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg) {
                 onReceiveCurrentState(msg, false);
@@ -739,6 +739,8 @@ namespace arms_rviz_control_plugin
         split_divider_ = makeVerticalDivider(switches_row_widget, scaled(32));
         switches_row->addWidget(split_divider_, 0, Qt::AlignVCenter);
         split_home_switch_ = add_switch("参考关节", &OCS2FSMPanel::onHomePoseTrackingToggled, split_home_row_);
+        split_home_switch_->setToolTip(QString::fromUtf8(
+            "仅在 OCS2 中可切换；退出并重新进入后恢复配置默认值。"));
         switches_row->addStretch();
 
         section->addStretch();
@@ -771,8 +773,6 @@ namespace arms_rviz_control_plugin
         updateSwitchVisualState(split_home_switch_, available,
                                 current_wbc_state_.home_joint_reference_enabled);
         split_home_switch_->setClickable(available && current_state_ == "OCS2");
-        split_home_switch_->setToolTip(QString::fromUtf8(
-            "仅在 OCS2 中可切换；退出并重新进入后恢复配置默认值。"));
     }
 
     void OCS2FSMPanel::onReceiveFsmState(const std_msgs::msg::Int32::SharedPtr msg)
