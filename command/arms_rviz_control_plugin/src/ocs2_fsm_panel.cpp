@@ -605,7 +605,6 @@ namespace arms_rviz_control_plugin
             }
             else
             {
-                // Split OCS2 uses one compact section for mode controls and HOLD.
                 button_group_->setVisible(!split_mode_container_);
 
                 home_to_hold_btn_->setVisible(false);
@@ -752,7 +751,6 @@ namespace arms_rviz_control_plugin
         connect(hold_button, &QPushButton::clicked, this, &OCS2FSMPanel::onOCS2ToHold);
         section->addWidget(hold_button, 0, Qt::AlignHCenter);
 
-        // Use the same dimensions and centering as the full-body control section.
         auto* main_layout = static_cast<QVBoxLayout*>(layout());
         main_layout->addWidget(split_mode_container_.get(), 0, Qt::AlignHCenter);
         refreshSplitModeUi();

@@ -129,7 +129,6 @@ namespace ocs2::mobile_manipulator
             setupInterface(task_file, lib_folder, urdf_file, frame_overrides);
             if (interface_ && interface_->hasHomeJointReference())
             {
-                // Keep disabled until home_1..N are loaded and validated against planning URDF limits.
                 interface_->setHomeJointReferenceEnabled(false);
                 if (!home_joint_ref_manager_.loadJointLimitsFromUrdfFile(
                         urdf_file, joint_names_, node_->get_logger()))
@@ -272,12 +271,9 @@ namespace ocs2::mobile_manipulator
         /** Exit OCS2: q_home ← home_1, enable ← activateDefault (params themselves unchanged). */
         void resetHomeJointReferenceToHome();
 
-        /** Runtime toggle; enable validates the currently applied HOME reference first. */
         void setHomeJointReferenceEnabled(bool enabled);
-        /** False when the running solve or a target callback still owns the handoff. */
         bool trySetBimanualCoupling(bool enabled);
         void clearBimanualCoupling();
-        /** Applied mode, reported independently of MPC policy readiness. */
         [[nodiscard]] bool isBimanualCoupled() const { return bimanual_coupled_; }
 
         // Get node reference

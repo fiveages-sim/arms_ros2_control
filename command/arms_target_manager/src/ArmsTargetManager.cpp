@@ -350,7 +350,6 @@ namespace arms_ros2_control::command
         {
             right_arm_marker_->clearCommandCooldown();
         }
-        // Reset the preview from the measured poses captured when changing mode.
         refreshArmMarkersFromLatestCurrentPoses();
     }
 

@@ -127,7 +127,7 @@ namespace ocs2::mobile_manipulator
         enum class ModeCommand { HomeOn, HomeOff, Couple, Decouple };
         std::deque<ModeCommand> mode_commands_;
         std::optional<bool> pending_coupling_;
-        bool mode_commands_active_{false};  // guarded by mode_command_mutex_
+        bool mode_commands_active_{false};
         rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr mode_capability_publisher_;
         rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr mode_state_publisher_;
         std::optional<std::pair<bool, bool>> last_mode_capabilities_;

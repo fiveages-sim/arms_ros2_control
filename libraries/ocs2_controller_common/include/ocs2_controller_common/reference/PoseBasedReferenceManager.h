@@ -56,7 +56,6 @@ public:
 
     void resetTargetStateCache();
 
-    /** Stop old arm streams and atomically reset the split controller's target caches and MPC reference. */
     bool tryResetSplitArmTargets(const vector_t& left_pose, const vector_t& right_pose,
                                 std::optional<Eigen::Isometry3d> coupling,
                                 const std::function<void()>& reset_mpc);
@@ -355,7 +354,7 @@ private:
     void warnBlockedArmExternalCommand(bool is_left) const;
 
     std::recursive_mutex arm_target_mutex_;
-    std::optional<Eigen::Isometry3d> split_coupling_;  // guarded by arm_target_mutex_
+    std::optional<Eigen::Isometry3d> split_coupling_;
     std::atomic<bool> accepting_targets_{true};
     std::function<bool(bool)> arm_external_command_predicate_;
     PoseStampedHandler stamped_left_handler_;

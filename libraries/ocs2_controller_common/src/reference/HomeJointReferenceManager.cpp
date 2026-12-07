@@ -170,7 +170,7 @@ bool HomeJointReferenceManager::acceptJointVector(const std::vector<double>& joi
 
 bool HomeJointReferenceManager::acceptLimitsIfReady(
     const std::vector<double>& joints, const std::string& source,
-    const rclcpp::Logger& /*logger*/) const {
+    const rclcpp::Logger&) const {
     std::lock_guard<std::mutex> lock(limits_mutex_);
     if (!joint_limits_ || expected_joint_names_.empty()) {
         return true;
@@ -281,15 +281,9 @@ void HomeJointReferenceManager::refreshFromParameters(
     if (node->has_parameter("home_joint_reference_id")) {
         id = static_cast<int>(node->get_parameter("home_joint_reference_id").as_int());
     }
-    // Defer planning URDF limit rejection to validateAgainstJointLimits() at apply time so
-    // an out-of-limits home_1 / home_N / home_joint_reference is rejected outright rather than
-    // silently falling back to another home preset or rewriting user parameters.
-    if (resolve(explicit_ref, id, node->get_logger(), /*log_result=*/false,
-                /*check_limits=*/false)) {
+    if (resolve(explicit_ref, id, node->get_logger(), false, false)) {
         return;
     }
-    // Structurally invalid preset (missing home_N, negative id, or wrong joint count):
-    // clear session so the caller disables HOME joint reference without substituting home_1.
     session_joints_.clear();
     if (!explicit_ref.empty()) {
         source_ = "home_joint_reference";
@@ -337,8 +331,7 @@ HomeJointReferenceParamUpdate HomeJointReferenceManager::handleParameterUpdates(
         return out;
     }
 
-    if (!resolve(explicit_ref, id, node->get_logger(), /*log_result=*/true,
-                 /*check_limits=*/true)) {
+    if (!resolve(explicit_ref, id, node->get_logger(), true, true)) {
         out.rejected = true;
         out.reason =
             "invalid home_joint_reference / home_joint_reference_id "
