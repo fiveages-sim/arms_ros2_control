@@ -29,10 +29,6 @@ public:
         const rclcpp_lifecycle::LifecycleNode::SharedPtr& node,
         const std::vector<rclcpp::Parameter>& updates);
 
-    void updateJointLimitsFromURDF(const std::string& robot_description,
-                                   const std::vector<std::string>& joint_names,
-                                   const rclcpp::Logger& logger);
-
     bool loadJointLimitsFromUrdfFile(const std::string& urdf_path,
                                      const std::vector<std::string>& joint_names,
                                      const rclcpp::Logger& logger);

@@ -76,17 +76,6 @@ const std::vector<double>& HomeJointReferenceManager::home1Joints() const {
     return hasHome1() ? home_configs_[0] : kEmpty;
 }
 
-void HomeJointReferenceManager::updateJointLimitsFromURDF(
-    const std::string& robot_description,
-    const std::vector<std::string>& joint_names,
-    const rclcpp::Logger& logger) {
-    expected_joint_names_ = joint_names;
-    std::lock_guard<std::mutex> lock(limits_mutex_);
-    joint_limits_ =
-        std::make_unique<arms_controller_common::JointLimitsManager>(logger);
-    joint_limits_->parseFromURDF(robot_description, joint_names);
-}
-
 bool HomeJointReferenceManager::loadJointLimitsFromUrdfFile(
     const std::string& urdf_path,
     const std::vector<std::string>& joint_names,
