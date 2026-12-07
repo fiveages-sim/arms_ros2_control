@@ -1990,7 +1990,12 @@ namespace ocs2::controller_common
         }
         if (split_coupling_ && msg->poses.size() == 2)
         {
-            leftPoseStampedCallback(std::make_shared<geometry_msgs::msg::PoseStamped>(msg->poses.front()));
+            processPoseStamped(
+                std::make_shared<geometry_msgs::msg::PoseStamped>(msg->poses.front()),
+                [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
+                {
+                    leftPoseStampedPoseCallback(pose_msg);
+                });
             return;
         }
         if (!armExternalCommandAllowed(true) || !armExternalCommandAllowed(false))

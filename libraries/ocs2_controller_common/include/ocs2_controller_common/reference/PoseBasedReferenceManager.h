@@ -353,7 +353,7 @@ private:
     [[nodiscard]] bool armExternalCommandAllowed(bool is_left) const;
     void warnBlockedArmExternalCommand(bool is_left) const;
 
-    std::recursive_mutex arm_target_mutex_;
+    std::mutex arm_target_mutex_;
     std::optional<Eigen::Isometry3d> split_coupling_;
     std::atomic<bool> accepting_targets_{true};
     std::function<bool(bool)> arm_external_command_predicate_;
