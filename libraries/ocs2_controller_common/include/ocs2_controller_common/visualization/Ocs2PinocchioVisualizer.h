@@ -62,7 +62,10 @@ public:
         vector_t body = vector_t::Zero(7);
         vector_t head = vector_t::Zero(7);
     };
+    /** Controller thread only: uses the real-time FK workspace. */
     EndEffectorPoses computeEndEffectorPoses(const vector_t& state) const;
+    /** Visualization thread only: shares its FK workspace with trajectory drawing, not with control. */
+    EndEffectorPoses computeEndEffectorPosesForVisualization(const vector_t& state) const;
 
     void publishEndEffectorPoses(const rclcpp::Time& time, const EndEffectorPoses& poses) const;
     void publishEndEffectorPose(const rclcpp::Time& time, const vector_t& state) const;
@@ -82,6 +85,7 @@ public:
 
 private:
     void publishTrajectoryDeleteAll(const rclcpp::Time& time);
+    EndEffectorPoses computeEndEffectorPosesWithData(const vector_t& state, pinocchio::Data& data) const;
     void forwardKinematicsInto(pinocchio::Data& data, const vector_t& state) const;
     vector_t extractFramePose7(const pinocchio::Data& data, pinocchio::FrameIndex frame_id) const;
     static void fillPoseStamped(geometry_msgs::msg::PoseStamped& msg, const rclcpp::Time& time,

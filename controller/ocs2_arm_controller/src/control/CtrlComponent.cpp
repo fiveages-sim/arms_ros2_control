@@ -639,7 +639,8 @@ namespace ocs2::mobile_manipulator
         if (rec.enabled())
         {
             const double t = obs.time;
-            const vector_t lp = visualizer_->computeEndEffectorPose(obs.state);
+            const auto poses = visualizer_->computeEndEffectorPosesForVisualization(obs.state);
+            const auto& lp = poses.left;
             arms_controller_common::TrajSample ls;
             ls.stamp_sec = t;
             ls.position = {lp(0), lp(1), lp(2)};
@@ -647,7 +648,7 @@ namespace ocs2::mobile_manipulator
             rec.appendReal("left", ls);
             if (dual_arm_mode_)
             {
-                const vector_t rp = visualizer_->computeRightEndEffectorPose(obs.state);
+                const auto& rp = poses.right;
                 arms_controller_common::TrajSample rs;
                 rs.stamp_sec = t;
                 rs.position = {rp(0), rp(1), rp(2)};
@@ -660,7 +661,8 @@ namespace ocs2::mobile_manipulator
             {
                 arms_controller_common::TrajSample lps;
                 lps.stamp_sec = snap.pred_time;
-                const vector_t lpe = visualizer_->computeEndEffectorPose(snap.pred_state);
+                const auto pred_poses = visualizer_->computeEndEffectorPosesForVisualization(snap.pred_state);
+                const auto& lpe = pred_poses.left;
                 lps.position = {lpe(0), lpe(1), lpe(2)};
                 lps.quat_xyzw = {lpe(3), lpe(4), lpe(5), lpe(6)};
                 rec.appendPred("left", lps);
@@ -668,7 +670,7 @@ namespace ocs2::mobile_manipulator
                 {
                     arms_controller_common::TrajSample rps;
                     rps.stamp_sec = snap.pred_time;
-                    const vector_t rpe = visualizer_->computeRightEndEffectorPose(snap.pred_state);
+                    const auto& rpe = pred_poses.right;
                     rps.position = {rpe(0), rpe(1), rpe(2)};
                     rps.quat_xyzw = {rpe(3), rpe(4), rpe(5), rpe(6)};
                     rec.appendPred("right", rps);
