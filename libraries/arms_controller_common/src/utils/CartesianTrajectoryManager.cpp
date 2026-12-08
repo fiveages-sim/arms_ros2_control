@@ -589,6 +589,29 @@ namespace arms_controller_common
 
         current_joint_pos = solution;
         result.assign(solution.data(), solution.data() + solution.size());
+
+        auto& rec = arms_controller_common::TrajectoryRecorder::instance();
+        if (rec.enabled())
+        {
+            RobotState js(arm_kinematics_->getLeftArmJointCount(),
+                          arm_kinematics_->getRightArmJointCount());
+            if (arm_name == "right")
+            {
+                js.rightArmJoints = solution;
+            }
+            else
+            {
+                js.leftArmJoints = solution;
+            }
+            const EndEffectorPose ik_pose =
+                arm_kinematics_->computeSingleEndEffectorPose(js, arm_name);
+            arms_controller_common::TrajSample is;
+            is.stamp_sec = last_sample_stamp_;
+            is.position = {ik_pose.position(0), ik_pose.position(1), ik_pose.position(2)};
+            is.quat_xyzw = {ik_pose.quaternion.x(), ik_pose.quaternion.y(),
+                            ik_pose.quaternion.z(), ik_pose.quaternion.w()};
+            rec.appendIk(arm_name, is);
+        }
         return true;
     }
 
