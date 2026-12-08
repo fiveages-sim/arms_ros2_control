@@ -85,6 +85,14 @@ public:
     void setHeadPoseTargetOnly(const vector_t& head_pose_xyzw_7, bool update_target_trajectory = true);
     void publishCurrentTargetsFromCache();
 
+    void cacheTargetTrajectoriesSnapshot(const TargetTrajectories& target_trajectories);
+
+    [[nodiscard]] bool sampleDesiredEndEffectorPoses(
+        double time,
+        vector_t& left_pose_7_xyzw,
+        vector_t& right_pose_7_xyzw,
+        const std::optional<Eigen::Isometry3d>& coupling_override = std::nullopt) const;
+
     std::function<void()> prepareMoveJTargetFeedback(
         const arms_ros2_control_msgs::msg::LinearMessage& params);
 
@@ -263,6 +271,7 @@ private:
                                                     double time) const;
     [[nodiscard]] bool isArmReferenceBufferActive(const ArmReferenceBuffer& buffer, double time) const;
     void rebuildTargetTrajectoriesFromArmReferenceBuffers(double start_time, double end_time);
+    void publishTargetTrajectories(TargetTrajectories target_trajectories);
 
     SystemObservation current_observation_;
     bool has_observation_time_{false};
@@ -354,6 +363,7 @@ private:
     void warnBlockedArmExternalCommand(bool is_left) const;
 
     std::mutex arm_target_mutex_;
+    std::shared_ptr<const TargetTrajectories> latest_target_trajectories_;
     std::optional<Eigen::Isometry3d> split_coupling_;
     std::atomic<bool> accepting_targets_{true};
     std::function<bool(bool)> arm_external_command_predicate_;

@@ -813,7 +813,7 @@ namespace ocs2::controller_common
 
         vector_array_t input_trajectory(num_samples, vector_t::Zero(target_context_.input_dim));
         TargetTrajectories target_trajectories(time_trajectory, state_trajectory, input_trajectory);
-        referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
+        publishTargetTrajectories(std::move(target_trajectories));
         publishCurrentTargets();
     }
 
@@ -972,7 +972,7 @@ namespace ocs2::controller_common
         TargetTrajectories target_trajectories(time_trajectory, state_trajectory,
                                                input_trajectory);
 
-        referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
+        publishTargetTrajectories(std::move(target_trajectories));
     }
 
     void PoseBasedReferenceManager::updateTrajectory(
@@ -1086,6 +1086,118 @@ namespace ocs2::controller_common
             result.tail<4>() = (orientation * Eigen::Quaterniond(offset.linear())).normalized().coeffs();
             return result;
         }
+    }
+
+    void PoseBasedReferenceManager::cacheTargetTrajectoriesSnapshot(
+        const TargetTrajectories& target_trajectories)
+    {
+        std::atomic_store_explicit(
+            &latest_target_trajectories_,
+            std::make_shared<const TargetTrajectories>(target_trajectories),
+            std::memory_order_release);
+    }
+
+    void PoseBasedReferenceManager::publishTargetTrajectories(
+        TargetTrajectories target_trajectories)
+    {
+        cacheTargetTrajectoriesSnapshot(target_trajectories);
+        referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
+    }
+
+    bool PoseBasedReferenceManager::sampleDesiredEndEffectorPoses(
+        double time,
+        vector_t& left_pose_7_xyzw,
+        vector_t& right_pose_7_xyzw,
+        const std::optional<Eigen::Isometry3d>& coupling_override) const
+    {
+        const auto traj = std::atomic_load_explicit(
+            &latest_target_trajectories_, std::memory_order_acquire);
+        if (!traj || traj->timeTrajectory.empty() ||
+            traj->stateTrajectory.size() != traj->timeTrajectory.size())
+        {
+            return false;
+        }
+
+        const auto& times = traj->timeTrajectory;
+        const auto& states = traj->stateTrajectory;
+        const size_t min_dim = dual_arm_mode_ ? 14 : 7;
+        if (states.front().size() < static_cast<Eigen::Index>(min_dim))
+        {
+            return false;
+        }
+
+        auto extractPose = [&](size_t idx, size_t offset, vector_t& out) -> bool {
+            if (states[idx].size() < static_cast<Eigen::Index>(offset + 7))
+            {
+                return false;
+            }
+            out = states[idx].segment<7>(static_cast<Eigen::Index>(offset));
+            Eigen::Quaterniond q(out(6), out(3), out(4), out(5));
+            if (q.norm() < 1e-9)
+            {
+                q = Eigen::Quaterniond::Identity();
+            }
+            else
+            {
+                q.normalize();
+            }
+            out(3) = q.x();
+            out(4) = q.y();
+            out(5) = q.z();
+            out(6) = q.w();
+            return true;
+        };
+
+        auto sampleAtOffset = [&](size_t offset, vector_t& out) -> bool {
+            if (times.size() == 1 || time <= times.front())
+            {
+                return extractPose(0, offset, out);
+            }
+            if (time >= times.back())
+            {
+                return extractPose(times.size() - 1, offset, out);
+            }
+            const auto upper = std::upper_bound(times.begin(), times.end(), time);
+            const size_t idx1 = static_cast<size_t>(std::distance(times.begin(), upper));
+            const size_t idx0 = idx1 > 0 ? idx1 - 1 : 0;
+            const double t0 = times[idx0];
+            const double t1 = times[idx1];
+            vector_t p0;
+            vector_t p1;
+            if (!extractPose(idx0, offset, p0) || !extractPose(idx1, offset, p1))
+            {
+                return false;
+            }
+            const double dt = t1 - t0;
+            if (dt <= 1e-9)
+            {
+                out = p1;
+                return true;
+            }
+            out = interpolatePose7(p0, p1, (time - t0) / dt);
+            return true;
+        };
+
+        if (!sampleAtOffset(0, left_pose_7_xyzw))
+        {
+            return false;
+        }
+        if (dual_arm_mode_)
+        {
+            if (coupling_override.has_value())
+            {
+                right_pose_7_xyzw = transformCoupledPose(left_pose_7_xyzw, *coupling_override);
+            }
+            else if (!sampleAtOffset(7, right_pose_7_xyzw))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            right_pose_7_xyzw.resize(0);
+        }
+        return true;
     }
 
     std::optional<Eigen::Isometry3d> PoseBasedReferenceManager::getCapturedCoupling() const
@@ -3184,7 +3296,7 @@ namespace ocs2::controller_common
             vector_t::Zero(target_context_.input_dim));
         TargetTrajectories target_trajectories(time_trajectory, state_trajectory,
                                                input_trajectory);
-        referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
+        publishTargetTrajectories(std::move(target_trajectories));
 
 
         if (split_coupling_)
