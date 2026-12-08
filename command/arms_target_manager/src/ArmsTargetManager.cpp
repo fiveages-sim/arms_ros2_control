@@ -283,47 +283,45 @@ namespace arms_ros2_control::command
         markPendingChanges();
     }
 
-    void ArmsTargetManager::wbcStateCallback(
-        const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg)
+    void ArmsTargetManager::updateControllerState()
     {
-        if (!msg)
+        if (!rclcpp::ok(node_->get_node_base_interface()->get_context()))
         {
             return;
         }
+        const bool wbc_available = node_->count_publishers(wbc_state_subscriber_->get_topic_name()) > 0;
+        if (!wbc_available)
+        {
+            wbc_state_.reset();
+        }
+        if (node_->count_publishers(split_state_subscriber_->get_topic_name()) == 0)
+        {
+            split_state_.reset();
+        }
+
+        const auto& state = wbc_available ? wbc_state_ : split_state_;
+        if (state == applied_controller_state_)
+        {
+            return;
+        }
+        applied_controller_state_ = state;
 
         const int prev_left_arm_state = left_arm_state_;
         const int prev_right_arm_state = right_arm_state_;
-        const int prev_bimanual_state = bimanual_state_;
         const int prev_body_state = body_state_;
         const int prev_head_state = head_state_;
 
-        left_arm_state_ = msg->left_arm_state;
-        right_arm_state_ = msg->right_arm_state;
-        bimanual_state_ = msg->bimanual_state;
-        body_state_ = msg->body_state;
-        head_state_ = msg->head_state;
-        base_state_ = msg->base_state;
+        const bool use_wbc_fields = wbc_available && state;
+        left_arm_state_ = use_wbc_fields ? state->left_arm_state : ControllerState::ARM_ENABLED;
+        right_arm_state_ = use_wbc_fields ? state->right_arm_state : ControllerState::ARM_ENABLED;
+        body_state_ = use_wbc_fields ? state->body_state : ControllerState::BODY_FREE;
+        head_state_ = use_wbc_fields ? state->head_state : ControllerState::HEAD_DISABLED;
+        base_state_ = use_wbc_fields ? state->base_state : ControllerState::BASE_LOCKED;
+        updateBimanualState(state ? state->bimanual_state : ControllerState::BIMANUAL_INDEPENDENT);
 
-        if (wbc_state_callback_)
+        if (use_wbc_fields && wbc_state_callback_)
         {
-            wbc_state_callback_(msg);
-        }
-
-        const bool bimanual_state_changed = (prev_bimanual_state != bimanual_state_);
-
-        if (bimanual_state_changed)
-        {
-            if (left_arm_marker_)
-            {
-                left_arm_marker_->clearCommandCooldown();
-            }
-            if (right_arm_marker_)
-            {
-                right_arm_marker_->clearCommandCooldown();
-            }
-            // Prefer measured EE: during coupling the right arm tracks the constraint,
-            // not a possibly stale right_current_target / marker pose.
-            refreshArmMarkersFromLatestCurrentPoses();
+            wbc_state_callback_(state);
         }
 
         if (prev_left_arm_state != left_arm_state_ ||
@@ -335,6 +333,24 @@ namespace arms_ros2_control::command
             updateBodyMarkerVisibility();
             markPendingChanges();
         }
+    }
+
+    void ArmsTargetManager::updateBimanualState(int state)
+    {
+        if (bimanual_state_ == state)
+        {
+            return;
+        }
+        bimanual_state_ = state;
+        if (left_arm_marker_)
+        {
+            left_arm_marker_->clearCommandCooldown();
+        }
+        if (right_arm_marker_)
+        {
+            right_arm_marker_->clearCommandCooldown();
+        }
+        refreshArmMarkersFromLatestCurrentPoses();
     }
 
     void ArmsTargetManager::initialize(
@@ -1148,12 +1164,21 @@ namespace arms_ros2_control::command
 
     void ArmsTargetManager::createPublishersAndSubscribers()
     {
-        wbc_state_subscriber_ =
-            node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
-                "ocs2_wbc_controller/current_state",
-                10,
-                std::bind(&ArmsTargetManager::wbcStateCallback, this, std::placeholders::_1));
-
+        const auto state_qos = rclcpp::QoS(1).transient_local();
+        wbc_state_subscriber_ = node_->create_subscription<ControllerState>(
+            "ocs2_wbc_controller/current_state", state_qos,
+            [this](ControllerState::ConstSharedPtr msg)
+            {
+                wbc_state_ = std::move(msg);
+                updateControllerState();
+            });
+        split_state_subscriber_ = node_->create_subscription<ControllerState>(
+            "ocs2_arm_controller/current_state", state_qos,
+            [this](ControllerState::ConstSharedPtr msg)
+            {
+                split_state_ = std::move(msg);
+                updateControllerState();
+            });
         if (!node_->has_parameter("body_controller_name"))
         {
             node_->declare_parameter("body_controller_name", body_controller_name_);

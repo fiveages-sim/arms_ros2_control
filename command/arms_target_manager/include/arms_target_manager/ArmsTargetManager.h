@@ -111,7 +111,8 @@ namespace arms_ros2_control::command
 
         void fsmCommandCallback(std_msgs::msg::Int32::ConstSharedPtr msg);
 
-        void wbcStateCallback(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);
+        void updateControllerState();
+        void updateBimanualState(int state);
 
         void setCurrentPoseCallback(
             const std::string& armType,
@@ -186,7 +187,12 @@ namespace arms_ros2_control::command
 
         std::shared_ptr<MarkerFactory> marker_factory_;
 
-        rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr wbc_state_subscriber_;
+        using ControllerState = arms_ros2_control_msgs::msg::WbcCurrentState;
+        rclcpp::Subscription<ControllerState>::SharedPtr wbc_state_subscriber_;
+        rclcpp::Subscription<ControllerState>::SharedPtr split_state_subscriber_;
+        ControllerState::ConstSharedPtr wbc_state_;
+        ControllerState::ConstSharedPtr split_state_;
+        ControllerState::ConstSharedPtr applied_controller_state_;
         std::function<void(
             const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
             wbc_state_callback_;

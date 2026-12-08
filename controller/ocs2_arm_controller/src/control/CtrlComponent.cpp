@@ -13,6 +13,7 @@
 #include <ocs2_mpc/MPC_MRT_Interface.h>
 #include <ocs2_ros_interfaces/common/RosMsgConversions.h>
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
+#include <ocs2_mobile_manipulator/reference/HomeJointReferenceSource.h>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
@@ -177,17 +178,15 @@ namespace ocs2::mobile_manipulator
                         session, joint_names_, node_->get_logger()))
                 {
                     disableHomeJointReference(
-                        "live home_joint_reference update exceeds joint limits");
+                        "live home_joint_reference update exceeds planning URDF joint limits");
                 }
                 else
                 {
                     try
                     {
                         interface_->setHomeJointReferenceFromArmJoints(session);
-                        RCLCPP_INFO(node_->get_logger(),
-                                    "HOME joint reference applied live from %s (%zu joints)",
-                                    home_joint_ref_manager_.sourceDescription().c_str(),
-                                    session.size());
+                        home_joint_ref_manager_.logAppliedReference(
+                            node_->get_logger(), interface_->isHomeJointReferenceEnabled(), session);
                     }
                     catch (const std::exception& e)
                     {
@@ -243,9 +242,11 @@ namespace ocs2::mobile_manipulator
         }
         // Update observation state
         observation_.time = time.seconds();
+        measured_state_valid_ = true;
         for (size_t i = 0; i < joint_names_.size(); ++i)
         {
             auto value = ctrl_interfaces_.joint_position_state_interface_[i].get().get_optional();
+            measured_state_valid_ = measured_state_valid_ && value && std::isfinite(*value);
             observation_.state[i] = value.value_or(0.0);
         }
         observation_.input = vector_t::Zero(interface_->getManipulatorModelInfo().inputDim);
@@ -474,6 +475,13 @@ namespace ocs2::mobile_manipulator
         {
             ctrl_interfaces_.setJointPositionCommand(i, ctrl_interfaces_.last_sent_joint_positions_[i]);
         }
+        if (ctrl_interfaces_.control_mode_ == ControlMode::MIX)
+        {
+            for (const auto& velocity : ctrl_interfaces_.joint_velocity_command_interface_)
+            {
+                std::ignore = velocity.get().set_value(0.0);
+            }
+        }
     }
 
     void CtrlComponent::publishCachedCurrentTargets() const
@@ -496,7 +504,10 @@ namespace ocs2::mobile_manipulator
     void CtrlComponent::advanceMpc()
     {
         const auto t0 = std::chrono::steady_clock::now();
-        mpc_mrt_interface_->advanceMpc();
+        {
+            std::lock_guard lock(mpc_run_mutex_);
+            mpc_mrt_interface_->advanceMpc();
+        }
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
@@ -799,18 +810,6 @@ namespace ocs2::mobile_manipulator
         }
     }
 
-    void CtrlComponent::updateHomeJointReferenceLimitsFromURDF(
-        const std::string& robot_description)
-    {
-        home_joint_ref_manager_.updateJointLimitsFromURDF(
-            robot_description, joint_names_, node_->get_logger());
-        // Init may run before robot_description; re-apply once limits are ready.
-        if (interface_ && interface_->hasHomeJointReference())
-        {
-            applyConfiguredHomeJointReference();
-        }
-    }
-
     void CtrlComponent::disableHomeJointReference(const char* reason)
     {
         if (!interface_ || !interface_->hasHomeJointReference())
@@ -823,31 +822,124 @@ namespace ocs2::mobile_manipulator
                      reason != nullptr ? reason : "invalid home");
     }
 
+    bool CtrlComponent::trySetBimanualCoupling(bool enabled)
+    {
+        if (!interface_->hasBimanualCoupling())
+        {
+            RCLCPP_WARN(node_->get_logger(), "Bimanual coupling is unavailable in this configuration");
+            return true;
+        }
+        if (enabled == bimanual_coupled_)
+        {
+            return true;
+        }
+
+        std::unique_lock lock(mpc_run_mutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            return false;
+        }
+        if (!measured_state_valid_)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Bimanual coupling switch rejected: measured joints unavailable");
+            return true;
+        }
+        const auto poses = visualizer_->computeEndEffectorPoses(observation_.state);
+        const Eigen::Quaterniond left_orientation(poses.left.tail<4>());
+        const Eigen::Quaterniond right_orientation(poses.right.tail<4>());
+        if (!poses.left.allFinite() || !poses.right.allFinite() ||
+            left_orientation.squaredNorm() < 0.5 || right_orientation.squaredNorm() < 0.5)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Bimanual coupling switch rejected: invalid measured end-effector poses");
+            return true;
+        }
+        BimanualCouplingReference reference;
+        reference.enabled = enabled;
+        std::optional<Eigen::Isometry3d> coupling;
+        if (enabled)
+        {
+            reference.relativePosition = left_orientation.inverse() * (poses.right.head<3>() - poses.left.head<3>());
+            reference.relativeOrientation = (left_orientation.inverse() * right_orientation).normalized();
+            coupling = Eigen::Isometry3d::Identity();
+            coupling->translation() = reference.relativePosition;
+            coupling->linear() = reference.relativeOrientation.toRotationMatrix();
+        }
+        const vector_t target = (vector_t(14) << poses.left, poses.right).finished();
+        return pose_reference_manager_->tryResetSplitArmTargets(poses.left, poses.right, std::move(coupling), [&] {
+            interface_->setBimanualCouplingReference(reference);
+            mpc_mrt_interface_->reset();
+            policy_active_ = false;
+            pending_viz_has_pred_ = false;
+            mpc_mrt_interface_->setCurrentObservation(observation_);
+            mpc_mrt_interface_->resetMpcNode(TargetTrajectories({observation_.time}, {target}, {observation_.input}));
+            bimanual_coupled_ = enabled;
+        });
+    }
+
+    void CtrlComponent::clearBimanualCoupling()
+    {
+        if (bimanual_coupled_)
+        {
+            interface_->setBimanualCouplingReference({});
+            bimanual_coupled_ = false;
+        }
+        pose_reference_manager_->clearSplitArmCoupling();
+    }
+
+    void CtrlComponent::setHomeJointReferenceEnabled(bool enabled)
+    {
+        if (!interface_ || !interface_->hasHomeJointReference())
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                "HOME joint reference command rejected: homeJointReference.activate is false");
+            return;
+        }
+        if (enabled)
+        {
+            const auto source = std::dynamic_pointer_cast<HomeJointReferenceSource>(
+                interface_->getReferenceManagerPtr());
+            if (!source)
+            {
+                disableHomeJointReference("HOME_JOINT_ON rejected: reference source unavailable");
+                return;
+            }
+            const auto& q_home = source->getHomeJointReference();
+            const std::vector<double> joints(q_home.data(), q_home.data() + q_home.size());
+            std::string reason;
+            if (!home_joint_ref_manager_.validateEnable(joints, joint_names_, node_->get_logger(), reason))
+            {
+                disableHomeJointReference(reason.c_str());
+                return;
+            }
+            interface_->setHomeJointReferenceEnabled(true);
+            home_joint_ref_manager_.logAppliedReference(node_->get_logger(), true, joints);
+            return;
+        }
+        interface_->setHomeJointReferenceEnabled(false);
+        RCLCPP_INFO(node_->get_logger(), "HOME joint reference OFF");
+    }
+
     void CtrlComponent::setHomeJointReferenceJoints(const std::vector<double>& home_joints)
     {
-        if (!interface_ || home_joints.empty())
+        if (!interface_ || !interface_->hasHomeJointReference() || home_joints.empty())
         {
             return;
         }
         if (!home_joint_ref_manager_.validateAgainstJointLimits(
                 home_joints, joint_names_, node_->get_logger()))
         {
-            disableHomeJointReference("configured home exceeds joint limits");
+            const std::string reason =
+                home_joint_ref_manager_.sourceDescription() + " exceeds planning URDF joint limits";
+            disableHomeJointReference(reason.c_str());
             return;
         }
         try
         {
             interface_->setHomeJointReferenceFromArmJoints(home_joints);
-            if (interface_->hasHomeJointReference())
-            {
-                interface_->setHomeJointReferenceEnabled(
-                    interface_->homeJointReferenceDefaultEnabled());
-            }
-            RCLCPP_INFO(node_->get_logger(),
-                        "HOME joint reference set from %s (%zu joints), enabled=%s",
-                        home_joint_ref_manager_.sourceDescription().c_str(),
-                        home_joints.size(),
-                        interface_->homeJointReferenceDefaultEnabled() ? "true" : "false");
+            interface_->setHomeJointReferenceEnabled(
+                interface_->homeJointReferenceDefaultEnabled());
+            home_joint_ref_manager_.logAppliedReference(
+                node_->get_logger(), interface_->isHomeJointReferenceEnabled(), home_joints);
         }
         catch (const std::exception& e)
         {
@@ -865,12 +957,18 @@ namespace ocs2::mobile_manipulator
 
     void CtrlComponent::applyConfiguredHomeJointReference()
     {
+        if (!interface_ || !interface_->hasHomeJointReference())
+        {
+            return;
+        }
         home_joint_ref_manager_.refreshFromParameters(node_);
         const auto& session = home_joint_ref_manager_.sessionJoints();
-        if (!session.empty())
+        if (session.empty())
         {
-            setHomeJointReferenceJoints(session);
+            disableHomeJointReference("no valid HOME joint reference configured");
+            return;
         }
+        setHomeJointReferenceJoints(session);
     }
 
     void CtrlComponent::resetHomeJointReferenceToHome()
@@ -882,16 +980,14 @@ namespace ocs2::mobile_manipulator
         const auto& home_1 = home_joint_ref_manager_.home1Joints();
         if (home_1.empty() ||
             !home_joint_ref_manager_.validateAgainstJointLimits(
-                home_1, joint_names_, node_->get_logger()))
+                home_1, joint_names_, node_->get_logger(), "home_1"))
         {
-            disableHomeJointReference("home_1 exceeds joint limits on reset");
+            disableHomeJointReference("home_1 exceeds planning URDF joint limits on reset");
             return;
         }
         interface_->setHomeJointReferenceFromArmJoints(home_1);
         interface_->setHomeJointReferenceEnabled(interface_->homeJointReferenceDefaultEnabled());
-        RCLCPP_INFO(node_->get_logger(),
-                    "HOME joint reference reset to home_1 (%zu joints), enabled=%s",
-                    home_1.size(),
-                    interface_->homeJointReferenceDefaultEnabled() ? "true" : "false");
+        home_joint_ref_manager_.logAppliedReference(
+            node_->get_logger(), interface_->isHomeJointReferenceEnabled(), home_1, true);
     }
 } // namespace ocs2::mobile_manipulator
