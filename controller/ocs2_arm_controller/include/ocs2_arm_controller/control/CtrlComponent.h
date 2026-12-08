@@ -299,6 +299,7 @@ namespace ocs2::mobile_manipulator
     private:
         std::mutex mpc_run_mutex_;
         bool bimanual_coupled_{false};
+        std::optional<Eigen::Isometry3d> bimanual_coupling_cache_;
         bool measured_state_valid_{false};
 
         void setupInterface(const std::string& task_file,
@@ -335,6 +336,8 @@ namespace ocs2::mobile_manipulator
             bool has_pred{false};
             double pred_time{0.0};
             vector_t pred_state;
+            bool has_bimanual_coupling{false};
+            Eigen::Isometry3d bimanual_coupling{Eigen::Isometry3d::Identity()};
             bool has_policy_traj{false};
             std::shared_ptr<const vector_array_t> stateTrajectory;
         };

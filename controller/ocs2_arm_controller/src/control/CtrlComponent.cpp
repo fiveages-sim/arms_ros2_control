@@ -459,6 +459,10 @@ namespace ocs2::mobile_manipulator
         policy_active_ = false;
         collision_active_.store(false, std::memory_order_release);
         mpc_mrt_interface_->setCurrentObservation(observation_);
+        if (pose_reference_manager_)
+        {
+            pose_reference_manager_->cacheTargetTrajectoriesSnapshot(target_trajectories);
+        }
         mpc_mrt_interface_->resetMpcNode(target_trajectories);
         RCLCPP_INFO(node_->get_logger(),
                     "MPC reset complete; waiting for initial policy on MPC thread");
@@ -563,6 +567,11 @@ namespace ocs2::mobile_manipulator
         snap->pred_state = std::move(pending_viz_pred_state_);
         pending_viz_has_pred_ = false;
         pending_viz_pred_time_ = 0.0;
+        if (bimanual_coupled_ && bimanual_coupling_cache_.has_value())
+        {
+            snap->has_bimanual_coupling = true;
+            snap->bimanual_coupling = *bimanual_coupling_cache_;
+        }
         {
             auto traj_scope = rt_timing_.scope(&rt_timing_.eval_traj_us);
             if (visualizer_->trajectorySuppressed())
@@ -678,6 +687,33 @@ namespace ocs2::mobile_manipulator
                     rps.position = {rpe(0), rpe(1), rpe(2)};
                     rps.quat_xyzw = {rpe(3), rpe(4), rpe(5), rpe(6)};
                     rec.appendPred("right", rps);
+                }
+
+                if (pose_reference_manager_)
+                {
+                    vector_t left_target;
+                    vector_t right_target;
+                    const std::optional<Eigen::Isometry3d> coupling_override =
+                        snap.has_bimanual_coupling
+                            ? std::optional<Eigen::Isometry3d>(snap.bimanual_coupling)
+                            : std::nullopt;
+                    if (pose_reference_manager_->sampleDesiredEndEffectorPoses(
+                            t, left_target, right_target, coupling_override))
+                    {
+                        arms_controller_common::TrajSample lts;
+                        lts.stamp_sec = t;
+                        lts.position = {left_target(0), left_target(1), left_target(2)};
+                        lts.quat_xyzw = {left_target(3), left_target(4), left_target(5), left_target(6)};
+                        rec.appendTarget("left", lts);
+                        if (dual_arm_mode_ && right_target.size() >= 7)
+                        {
+                            arms_controller_common::TrajSample rts;
+                            rts.stamp_sec = t;
+                            rts.position = {right_target(0), right_target(1), right_target(2)};
+                            rts.quat_xyzw = {right_target(3), right_target(4), right_target(5), right_target(6)};
+                            rec.appendTarget("right", rts);
+                        }
+                    }
                 }
             }
         }
@@ -865,14 +901,18 @@ namespace ocs2::mobile_manipulator
             coupling->linear() = reference.relativeOrientation.toRotationMatrix();
         }
         const vector_t target = (vector_t(14) << poses.left, poses.right).finished();
+        const auto coupling_for_cache = coupling;
         return pose_reference_manager_->tryResetSplitArmTargets(poses.left, poses.right, std::move(coupling), [&] {
             interface_->setBimanualCouplingReference(reference);
             mpc_mrt_interface_->reset();
             policy_active_ = false;
             pending_viz_has_pred_ = false;
             mpc_mrt_interface_->setCurrentObservation(observation_);
-            mpc_mrt_interface_->resetMpcNode(TargetTrajectories({observation_.time}, {target}, {observation_.input}));
+            const TargetTrajectories reset_target({observation_.time}, {target}, {observation_.input});
+            pose_reference_manager_->cacheTargetTrajectoriesSnapshot(reset_target);
+            mpc_mrt_interface_->resetMpcNode(reset_target);
             bimanual_coupled_ = enabled;
+            bimanual_coupling_cache_ = enabled ? coupling_for_cache : std::nullopt;
         });
     }
 
@@ -883,6 +923,7 @@ namespace ocs2::mobile_manipulator
             interface_->setBimanualCouplingReference({});
             bimanual_coupled_ = false;
         }
+        bimanual_coupling_cache_.reset();
         pose_reference_manager_->clearSplitArmCoupling();
     }
 
