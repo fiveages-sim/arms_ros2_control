@@ -33,7 +33,9 @@ void TrajectoryRecorder::setEnabled(bool enabled, const std::string& out_dir)
         pred_right_.clear();
         real_left_.clear();
         real_right_.clear();
-        // 预留约 20 分钟 @ 25Hz = 30000 点（单缓冲 ~1.9MB，6 缓冲共 ~11MB）。
+        target_left_.clear();
+        target_right_.clear();
+        // 预留约 20 分钟 @ 25Hz = 30000 点（单缓冲 ~1.9MB，8 缓冲共 ~15MB）。
         // 超出后 vector 自动增长（不硬截断），仅可能触发一次 realloc。
         constexpr size_t kReserveSamples = 30000;
         cal_left_.reserve(kReserveSamples);
@@ -42,6 +44,8 @@ void TrajectoryRecorder::setEnabled(bool enabled, const std::string& out_dir)
         pred_right_.reserve(kReserveSamples);
         real_left_.reserve(kReserveSamples);
         real_right_.reserve(kReserveSamples);
+        target_left_.reserve(kReserveSamples);
+        target_right_.reserve(kReserveSamples);
         enabled_ = true;
     }
     else if (!enabled && enabled_)
@@ -103,6 +107,23 @@ void TrajectoryRecorder::appendReal(const std::string& arm, const TrajSample& s)
     }
 }
 
+void TrajectoryRecorder::appendTarget(const std::string& arm, const TrajSample& s)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled_)
+    {
+        return;
+    }
+    if (arm == "right")
+    {
+        target_right_.push_back(s);
+    }
+    else
+    {
+        target_left_.push_back(s);
+    }
+}
+
 void TrajectoryRecorder::writeCsv(const std::string& path, const std::vector<TrajSample>& data)
 {
     std::ofstream f(path);
@@ -158,6 +179,14 @@ void TrajectoryRecorder::flushToDiskLocked()
     if (!real_right_.empty())
     {
         writeCsv(out_dir_ + "/real_right.csv", real_right_);
+    }
+    if (!target_left_.empty())
+    {
+        writeCsv(out_dir_ + "/target_left.csv", target_left_);
+    }
+    if (!target_right_.empty())
+    {
+        writeCsv(out_dir_ + "/target_right.csv", target_right_);
     }
 }
 }  // namespace arms_controller_common

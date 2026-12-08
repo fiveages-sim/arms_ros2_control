@@ -30,6 +30,7 @@ public:
     void appendCal(const std::string& arm, const TrajSample& s);
     void appendPred(const std::string& arm, const TrajSample& s);
     void appendReal(const std::string& arm, const TrajSample& s);
+    void appendTarget(const std::string& arm, const TrajSample& s);
 
 private:
     TrajectoryRecorder() = default;
@@ -40,6 +41,6 @@ private:
     bool enabled_{false};
     std::string out_dir_;
     std::vector<TrajSample> cal_left_, cal_right_, pred_left_, pred_right_, real_left_,
-        real_right_;
+        real_right_, target_left_, target_right_;
 };
 }  // namespace arms_controller_common
