@@ -1,7 +1,15 @@
 #include "arms_controller_common/utils/WaistLiftingPlaner.h"
 #include <algorithm>
 #include <cmath>
-#include <iostream>
+#include <rclcpp/rclcpp.hpp>
+
+namespace
+{
+    rclcpp::Logger waistLogger()
+    {
+        return rclcpp::get_logger("waist_lifting_planner");
+    }
+}
 
 namespace arms_controller_common
 {
@@ -33,7 +41,7 @@ namespace arms_controller_common
             start_joint_point, end_joint_point, traj_param, period);
         if (!speedj_planner_->init(speedj_init_para))
         {
-            std::cerr << "Failed to init speedj planning" << std::endl;
+            RCLCPP_ERROR(waistLogger(), "Failed to init speedj planning");
             return false;
         }
         speedj_planner_->setRealStartTime(0.0);
@@ -156,7 +164,7 @@ namespace arms_controller_common
             if (!threeLinkPlanerEndpointIK(init_joint_angle, start_pose.x(), start_pose.y(),
                                            start_pose.z(), endpoint_joint_angle, true))
             {
-                std::cerr << "Current waist pose is not reachable by endpoint IK" << std::endl;
+                RCLCPP_ERROR(waistLogger(), "Current waist pose is not reachable by endpoint IK");
                 return false;
             }
         }
@@ -347,15 +355,11 @@ namespace arms_controller_common
             phi_ = init_phi;
             phi_fixed_z_ = init_z;
             start_pos = phi_speed_ ? init_phi : init_z;
-            std::cout << "Waist lifting speedj init: "
-                << "x=" << x_
-                << ", z=" << init_z
-                << ", phi=" << phi_
-                << ", target_speed=" << target_lifting_speed
-                << ", max_acc=" << max_lifting_acc
-                << ", max_jerk=" << max_lifting_jerk
-                << ", period=" << period
-                << std::endl;
+            RCLCPP_DEBUG(
+                waistLogger(),
+                "Waist lifting speedj init: x=%.4f, z=%.4f, phi=%.4f, target_speed=%.4f, "
+                "max_acc=%.4f, max_jerk=%.4f, period=%.4f",
+                x_, init_z, phi_, target_lifting_speed, max_lifting_acc, max_lifting_jerk, period);
         }
         else
         {
@@ -367,14 +371,11 @@ namespace arms_controller_common
             }
             phi_fixed_z_ = init_joint_angle(0);
             if (phi_speed_) start_pos = phi_;
-            std::cout << "Waist lifting speedj init: "
-                << "single_joint_lift=" << start_pos
-                << ", phi=" << phi_
-                << ", target_speed=" << target_lifting_speed
-                << ", max_acc=" << max_lifting_acc
-                << ", max_jerk=" << max_lifting_jerk
-                << ", period=" << period
-                << std::endl;
+            RCLCPP_DEBUG(
+                waistLogger(),
+                "Waist lifting speedj init: single_joint_lift=%.4f, phi=%.4f, target_speed=%.4f, "
+                "max_acc=%.4f, max_jerk=%.4f, period=%.4f",
+                start_pos, phi_, target_lifting_speed, max_lifting_acc, max_lifting_jerk, period);
         }
 
         {
@@ -556,12 +557,11 @@ namespace arms_controller_common
                             (stop_pos <= reachable_pos + 0.001);
                         if (need_stop_replan && std::abs(current_vel) > min_val)
                         {
-                            std::cout << "Waist speedj reaches deceleration point, replan to stop. "
-                                << "current_pos: " << current_pos
-                                << ", current_vel: " << current_vel
-                                << ", stop_pos: " << stop_pos
-                                << ", max_reachable_pos: " << reachable_pos
-                                << std::endl;
+                            RCLCPP_DEBUG(
+                                waistLogger(),
+                                "Waist speedj reaches deceleration point, replan to stop. "
+                                "current_pos=%.4f, current_vel=%.4f, stop_pos=%.4f, max_reachable_pos=%.4f",
+                                current_pos, current_vel, stop_pos, reachable_pos);
                             speed_mode_stop_replanned_ = true;
                             if (!initSpeedJPlannerFromState(
                                     current_pos, current_vel, 0.0, speed_mode_max_acc_,
@@ -719,21 +719,21 @@ namespace arms_controller_common
                 lift_joint_position = curr_z;
                 if (isSingleJointsOverLimts(lift_joint_position))
                 {
-                    std::cerr << "Failed single_joint lift raw limit: raw="
-                        << lift_joint_position << std::endl;
+                    RCLCPP_ERROR(waistLogger(), "Failed single_joint lift raw limit: raw=%.4f",
+                                 lift_joint_position);
                     return false;
                 }
             }
             else if (!singleJointIK(curr_z, lift_joint_position))
             {
-                std::cerr << "Failed single_joint lift IK: height=" << curr_z << std::endl;
+                RCLCPP_ERROR(waistLogger(), "Failed single_joint lift IK: height=%.4f", curr_z);
                 return false;
             }
 
             double pitch_joint_position = 0.0;
             if (!singleJointPitchIK(curr_phi, pitch_joint_position))
             {
-                std::cerr << "Failed single_joint pitch IK: phi=" << curr_phi << std::endl;
+                RCLCPP_ERROR(waistLogger(), "Failed single_joint pitch IK: phi=%.4f", curr_phi);
                 return false;
             }
 
@@ -782,7 +782,7 @@ namespace arms_controller_common
             speed_bounds_valid_ = false;
         if (std::fabs(direction) <= min_val)
         {
-            std::cerr << "single_joint_direction must be non-zero, fallback to 1.0" << std::endl;
+            RCLCPP_WARN(waistLogger(), "single_joint_direction must be non-zero, fallback to 1.0");
             single_joint_direction_ = 1.0;
         }
         else
@@ -818,7 +818,8 @@ namespace arms_controller_common
             speed_bounds_valid_ = false;
         if (std::fabs(direction) <= min_val)
         {
-            std::cerr << "single_joint_pitch_direction must be non-zero, fallback to 1.0" << std::endl;
+            RCLCPP_WARN(waistLogger(),
+                        "single_joint_pitch_direction must be non-zero, fallback to 1.0");
             single_joint_pitch_direction_ = 1.0;
         }
         else
@@ -922,7 +923,7 @@ namespace arms_controller_common
         {
             if (log_errors)
             {
-                std::cerr << "Joint singularity without inverse solution" << std::endl;
+                RCLCPP_WARN(waistLogger(), "Joint singularity without inverse solution");
             }
             return false;
         }
@@ -940,7 +941,7 @@ namespace arms_controller_common
         {
             if (log_errors)
             {
-                std::cerr << "All solutions over joint limt" << std::endl;
+                RCLCPP_WARN(waistLogger(), "All solutions over joint limit");
             }
             return false;
         }
@@ -970,8 +971,8 @@ namespace arms_controller_common
         {
             if (fabs(delta_joint(i)) > 0.05)
             {
-                std::cerr << "The inverse solution position is too far from the current point"
-                    << std::endl;
+                RCLCPP_WARN(waistLogger(),
+                            "The inverse solution position is too far from the current point");
                 return false;
             }
         }
@@ -987,9 +988,8 @@ namespace arms_controller_common
         {
             if (log_errors)
             {
-                std::cerr << "The target pose is unreachable, as it falls outside the "
-                    "working space range"
-                    << std::endl;
+                RCLCPP_WARN(waistLogger(),
+                            "The target pose is unreachable, as it falls outside the working space range");
             }
             return false;
         }

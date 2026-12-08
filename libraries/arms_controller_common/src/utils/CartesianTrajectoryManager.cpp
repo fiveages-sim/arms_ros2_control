@@ -3,7 +3,6 @@
 #include <Eigen/Geometry>
 #include <arms_ros2_control_msgs/msg/linear_message.hpp>
 #include <cmath>
-#include <iostream>
 #include <sstream>
 
 #include "../../include/arms_controller_common/utils/Kinematics.h"
@@ -44,7 +43,7 @@ namespace arms_controller_common
         if (!arm_kinematics_)
         {
             last_error_ = "kinematics is not set";
-            std::cout << last_error_ << std::endl;
+            RCLCPP_WARN(logger_, "%s", last_error_.c_str());
             return false;
         }
         arm_type_ = target_point_msg.arm_name;
@@ -63,7 +62,7 @@ namespace arms_controller_common
         else
         {
             last_error_ = "invalid arm type: " + arm_type_;
-            std::cout << last_error_ << std::endl;
+            RCLCPP_WARN(logger_, "%s", last_error_.c_str());
             return false;
         }
         Eigen::VectorXd current_joint_pos = Eigen::Map<const Eigen::VectorXd>(
@@ -82,24 +81,24 @@ namespace arms_controller_common
         if (!planner->init(init_para))
         {
             last_error_ = "Failed to initialize moveL planner";
-            std::cout << last_error_ << std::endl;
+            RCLCPP_WARN(logger_, "%s", last_error_.c_str());
             return false;
         }
         ArmKinematics::SolverType ik_tp;
         if (target_point_msg.ik_type == "BFGS")
         {
             ik_tp = ArmKinematics::SolverType::BFGS;
-            std::cout << "BFGS is set" << std::endl;
+            RCLCPP_DEBUG(logger_, "IK solver set to BFGS");
         }
         else if (target_point_msg.ik_type == "DLS")
         {
             ik_tp = ArmKinematics::SolverType::DLS;
-            std::cout << "DLS is set" << std::endl;
+            RCLCPP_DEBUG(logger_, "IK solver set to DLS");
         }
         else
         {
             ik_tp = ArmKinematics::SolverType::AUTO;
-            std::cout << "Auto is set" << std::endl;
+            RCLCPP_DEBUG(logger_, "IK solver set to AUTO");
         }
         arm_kinematics_->setSolverType(ik_tp);
         planner->setRealStartTime(0.0);
@@ -139,14 +138,14 @@ namespace arms_controller_common
         if (!arm_kinematics_)
         {
             last_error_ = "kinematics is not set";
-            std::cout << last_error_ << std::endl;
+            RCLCPP_WARN(logger_, "%s", last_error_.c_str());
             return false;
         }
         std::string error_msg;
         if (!validateCircleMsg(target_circle_msg, error_msg))
         {
             last_error_ = error_msg;
-            std::cout << last_error_ << std::endl;
+            RCLCPP_WARN(logger_, "%s", last_error_.c_str());
             return false;
         }
 
@@ -166,7 +165,7 @@ namespace arms_controller_common
         else
         {
             last_error_ = "invalid arm type: " + arm_type_;
-            std::cout << last_error_ << std::endl;
+            RCLCPP_WARN(logger_, "%s", last_error_.c_str());
             return false;
         }
         Eigen::VectorXd current_joint_pos = Eigen::Map<const Eigen::VectorXd>(
@@ -490,7 +489,7 @@ namespace arms_controller_common
     {
         if (!arm_kinematics_)
         {
-            std::cout << "kinematics is not set" << std::endl;
+            RCLCPP_WARN(logger_, "kinematics is not set");
             return {};
         }
         if (arm_name == "left")
@@ -510,7 +509,7 @@ namespace arms_controller_common
         }
         else
         {
-            std::cout << "invalid arm name: " << arm_name << std::endl;
+            RCLCPP_WARN(logger_, "invalid arm name: %s", arm_name.c_str());
             return {};
         }
     }

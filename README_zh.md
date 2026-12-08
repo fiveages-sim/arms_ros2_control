@@ -24,6 +24,7 @@ arms_ros2_control/
 │   ├── ocs2_arm_controller/      # 基于OCS2的机械臂控制器
 │   └── adaptive_gripper_controller/ # 自适应夹爪控制器
 ├── hardwares/                    # 硬件接口实现
+│   ├── motrix_ros2_control/      # MotrixSim 进程内硬件接口
 │   ├── topic_based_ros2_control/ # 基于话题的硬件接口
 │   └── unitree_ros2_control/    # Unitree机器人硬件接口
 ├── command/                      # 命令输入实现
@@ -212,6 +213,15 @@ colcon build --packages-up-to ocs2_arm_controller cr5_description arms_teleop ad
 - 适用于任何硬件的通用接口
 - 基于话题的通信
 - 易于与自定义硬件集成
+
+#### MotrixSim 硬件接口
+
+[`motrix_ros2_control`](https://github.com/fiveages-sim/motrix-ros2-control) 子模块为 MotrixSim 提供进程内 `ros2_control` `SystemInterface` 插件（`motrix_ros2_control/MotrixSystem`）、`MotrixControlManager` C ABI / ctypes 宿主封装与 `motrix_emit_control` 配置生成器。
+
+**特性：**
+
+- 零拷贝 `float64` 关节共享缓冲区绑定（`read()`/`write()` 热路径无锁、无内存分配）
+- 进程内 `ControllerManager` 与 `/clock` 发布，支持自动拉起宿主机 `robot_state_publisher` / `arms_target_manager`
 
 #### Unitree硬件接口
 

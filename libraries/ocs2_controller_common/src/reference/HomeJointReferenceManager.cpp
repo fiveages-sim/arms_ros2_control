@@ -6,15 +6,11 @@
 #include <utility>
 
 #include <rclcpp/logging.hpp>
+#include <rcutils/logging.h>
 
 namespace ocs2::controller_common {
 
 namespace {
-constexpr char kReferenceLogFormat[] =
-    "\n------------------------------------------------------------\n"
-    "HOME joint reference enabled=%s; %s\n"
-    "------------------------------------------------------------";
-
 std::string makeLimitValidationContext(const std::string& source) {
     const std::string label = source.empty() ? "home_1" : source;
     return "HOME joint reference (" + label + ", planning URDF)";
@@ -25,31 +21,40 @@ const std::vector<double> HomeJointReferenceManager::kEmpty{};
 
 void HomeJointReferenceManager::logAppliedReference(const rclcpp::Logger& logger, bool enabled,
                                                     const std::vector<double>& joints, bool reset) const {
-    std::ostringstream description;
+    std::string summary;
     if (reset) {
-        description << "reset to home_1";
+        summary = "reset to home_1";
     } else if (source_ == "home_joint_reference") {
-        description << "source=home_joint_reference (explicit vector)";
+        summary = "source=home_joint_reference (explicit vector)";
     } else {
-        description << "source=" << source_ << " (home_joint_reference unset, id="
-                    << resolved_id_ << ')';
+        summary = "source=" + source_ + " (home_joint_reference unset, id=" +
+                  std::to_string(resolved_id_) + ')';
     }
-    description << "\n  q_home (rad):";
-    std::string_view previous_group;
-    for (size_t i = 0; i < joints.size(); ++i) {
-        const std::string_view name = expected_joint_names_.at(i);
-        const auto suffix = name.find("_joint");
-        const auto group = suffix == std::string_view::npos ? name : name.substr(0, suffix);
-        if (i == 0 || group != previous_group) {
-            description << "\n    " << group << ':';
-            previous_group = group;
+
+    if (!reset && enabled) {
+        RCLCPP_INFO(logger, "HOME joint reference enabled=true; %s", summary.c_str());
+    } else {
+        RCLCPP_DEBUG(logger, "HOME joint reference enabled=%s; %s",
+                     enabled ? "true" : "false", summary.c_str());
+    }
+
+    if (rcutils_logging_logger_is_enabled_for(logger.get_name(), RCUTILS_LOG_SEVERITY_DEBUG)) {
+        std::ostringstream description;
+        description << "HOME joint reference q_home (rad):";
+        std::string_view previous_group;
+        for (size_t i = 0; i < joints.size(); ++i) {
+            const std::string_view name = expected_joint_names_.at(i);
+            const auto suffix = name.find("_joint");
+            const auto group = suffix == std::string_view::npos ? name : name.substr(0, suffix);
+            if (i == 0 || group != previous_group) {
+                description << "\n    " << group << ':';
+                previous_group = group;
+            }
+            description << "  " << (suffix == std::string_view::npos ? name : name.substr(suffix + 1))
+                        << '=' << joints[i];
         }
-        description << "  " << (suffix == std::string_view::npos ? name : name.substr(suffix + 1))
-                    << '=' << joints[i];
+        RCLCPP_DEBUG(logger, "%s", description.str().c_str());
     }
-    const std::string formatted = description.str();
-    RCLCPP_INFO(logger, kReferenceLogFormat,
-                enabled ? "true" : "false", formatted.c_str());
 }
 
 void HomeJointReferenceManager::setExpectedJointNames(std::vector<std::string> joint_names) {

@@ -57,7 +57,7 @@ sudo dpkg -i ros-jazzy-arms-ros2-control_2.0.0_amd64.deb
 
 | 包名 | 适用场景 |
 |------|----------|
-| `ros-jazzy-arms-ros2-control` | WBC 完整栈：`lina_planning`、`ocs2_humanoid`、`ocs2_wbc_controller`、command、controllers、公共库、`topic_based_ros2_control` 等（amd64 + arm64）；`Provides: arms-ros2-control-jazzy` |
+| `ros-jazzy-arms-ros2-control` | WBC 完整栈：`lina_planning`、`ocs2_humanoid`、`ocs2_wbc_controller`、command、controllers、公共库、`topic_based_ros2_control`、`motrix_ros2_control` 等（amd64 + arm64）；`Provides: arms-ros2-control-jazzy` |
 | `ros-jazzy-arms-ros2-control-full` | 上表 + `gripper_hardware_common` + `marvin_ros2_control` + `modbus_ros2_control` + `can_ros2_control` + `juxie_ros2_control` + `rokae_ros2_control` + `ht_ros2_control` + `arx_ros2_control` + `inex_ros2_control` + `eyou_canfd_ros2_control` + `wuji_ros2_control`（amd64 + arm64） |
 
 运行时依赖：`ros-jazzy-ocs2`、`ros-jazzy-robot-descriptions-common`（旧 OCS2 包名见 `ros-jazzy-ocs2` 的 `Provides` 字段）。
@@ -85,9 +85,10 @@ full 包额外声明 `ros-jazzy-ruckig` 依赖：`eyou_canfd_ros2_control` 的 C
     - **Repository access**：All repositories（或至少下列每一个）
     - **Permissions → Repository → Contents: Read-only**（克隆子模块只需读；没有 Contents 读权限时 Git 会报 `Write access not granted`）
     - 组织若启用 **SAML SSO**：到 [Fine-grained tokens](https://github.com/settings/tokens?type=beta) 对该 PAT 点 **Configure SSO → Authorize**
-  - 子模块仓库：`lina_planning`、`ocs2-humanoid`、`ocs2-wbc-controller`；full 另需 `marvin-ros2-control`、`modbus-ros2-control`、`can-ros2-control`、`juxie-ros2-control`、`rokae-ros2-control`、`ht-ros2-control`、`arx-ros2-control`、`inex-ros2-control`、`eyou_canfd_ros2_control`、`wuji-ros2-control`
+  - 子模块仓库：`lina_planning`、`ocs2-humanoid`、`ocs2-wbc-controller`、`motrix-ros2-control`；full 另需 `marvin-ros2-control`、`modbus-ros2-control`、`can-ros2-control`、`juxie-ros2-control`、`rokae-ros2-control`、`ht-ros2-control`、`arx-ros2-control`、`inex-ros2-control`、`eyou_canfd_ros2_control`、`wuji-ros2-control`
 - Workflow 只 **按需** `git submodule update` 上述路径；不克隆 dobot / eyou / unitree 等未打包子模块
 - **`topic_based_ros2_control`** 为 monorepo 内 vendored 源码（非子模块），standard / full 两种 deb 均包含
+- **`motrix_ros2_control`**：`hardwares/motrix_ros2_control` 子模块，MotrixSim 进程内 `ros2_control` 硬件接口与宿主管理器，standard / full 两种 deb 均包含并校验 `share/motrix_ros2_control` 与 `lib/libmotrix_ros2_control.so`。
 - CI 容器无 `ssh`：子模块 URL 改为 **仅** `https://x-access-token:<PAT>@github.com/...`（不要同时设 `http.extraHeader: Authorization`，否则会 `Duplicate header` / 400）
 - **`full` bundle**：构建前删除误提交的 `libKine.so` / `libMarvinSDK.so`，按 runner 架构从源码重编 Marvin SDK。`marvin_ros2_control` 的 CMake 排除上游 `SDK_PYTHON/MarvinPlatform_*`（桌面端 ELF，约 27MB）；打 deb 后校验不得包含该文件
 - **`arx_ros2_control`**：vendored 预编译库按架构选择 `external/arx5-sdk/lib/{x86_64,aarch64}`；`libarx_lift_src.so` 与独立 `libsoem.so` 目前仅 x86_64 入库，aarch64 上 CMake 会跳过 Lift2S / 跳过 SOEM（不阻塞 arm64 CI）
