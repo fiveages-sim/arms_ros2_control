@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <functional>
@@ -357,10 +358,15 @@ namespace ocs2::mobile_manipulator
         std::atomic_bool collision_active_{false};
         /** Published via atomic_store/load only (RT → viz handoff, no mutex). */
         std::shared_ptr<VisualizationSnapshot> visualization_snapshot_;
-        /** RT-only staging for pred samples; folded into snapshot in requestVisualizationUpdate(). */
-        bool pending_viz_has_pred_{false};
-        double pending_viz_pred_time_{0.0};
-        vector_t pending_viz_pred_state_;
+        struct PendingPredSample
+        {
+            double time{0.0};
+            vector_t state;
+        };
+        static constexpr size_t kPendingPredRingCapacity = 16;
+        std::array<PendingPredSample, kPendingPredRingCapacity> pending_viz_pred_ring_;
+        size_t pending_viz_pred_head_{0};
+        size_t pending_viz_pred_count_{0};
 
         // Configuration
         std::string robot_name_;

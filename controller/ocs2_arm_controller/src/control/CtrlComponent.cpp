@@ -311,6 +311,7 @@ namespace ocs2::mobile_manipulator
 
         if (!policy_active_)
         {
+            pending_viz_pred_count_ = 0;
             RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
                                  "Policy not ready (no active MRT policy yet), holding");
             holdLastSentPositions();
@@ -330,9 +331,18 @@ namespace ocs2::mobile_manipulator
                 future_time, policy.timeTrajectory_, policy.stateTrajectory_);
             future_input = LinearInterpolation::interpolate(
                 future_time, policy.timeTrajectory_, policy.inputTrajectory_);
-            pending_viz_has_pred_ = true;
-            pending_viz_pred_time_ = future_time;
-            pending_viz_pred_state_ = future_state;
+            const size_t tail =
+                (pending_viz_pred_head_ + pending_viz_pred_count_) % kPendingPredRingCapacity;
+            pending_viz_pred_ring_[tail].time = future_time;
+            pending_viz_pred_ring_[tail].state = future_state;
+            if (pending_viz_pred_count_ == kPendingPredRingCapacity)
+            {
+                pending_viz_pred_head_ = (pending_viz_pred_head_ + 1) % kPendingPredRingCapacity;
+            }
+            else
+            {
+                ++pending_viz_pred_count_;
+            }
         }
 
         auto cmd_scope = rt_timing_.scope(&rt_timing_.eval_cmd_us);
@@ -457,6 +467,7 @@ namespace ocs2::mobile_manipulator
         // blocking here runs inside controller_manager::update and causes overruns.
         mpc_mrt_interface_->reset();
         policy_active_ = false;
+        pending_viz_pred_count_ = 0;
         collision_active_.store(false, std::memory_order_release);
         mpc_mrt_interface_->setCurrentObservation(observation_);
         if (pose_reference_manager_)
@@ -562,11 +573,57 @@ namespace ocs2::mobile_manipulator
         auto snap = std::make_shared<VisualizationSnapshot>();
         snap->observation = observation_;
         snap->collision_state = buildCollisionState();
-        snap->has_pred = pending_viz_has_pred_;
-        snap->pred_time = pending_viz_pred_time_;
-        snap->pred_state = std::move(pending_viz_pred_state_);
-        pending_viz_has_pred_ = false;
-        pending_viz_pred_time_ = 0.0;
+        const double dt = ctrl_interfaces_.frequency_ > 0
+            ? 1.0 / static_cast<double>(ctrl_interfaces_.frequency_)
+            : 0.002;
+        const double obs_time = observation_.time;
+        while (pending_viz_pred_count_ >= 2 &&
+               pending_viz_pred_ring_[(pending_viz_pred_head_ + 1) % kPendingPredRingCapacity].time <= obs_time)
+        {
+            pending_viz_pred_head_ = (pending_viz_pred_head_ + 1) % kPendingPredRingCapacity;
+            --pending_viz_pred_count_;
+        }
+        if (pending_viz_pred_count_ > 0)
+        {
+            const size_t last_idx =
+                (pending_viz_pred_head_ + pending_viz_pred_count_ - 1) % kPendingPredRingCapacity;
+            if (obs_time - pending_viz_pred_ring_[last_idx].time > 1.5 * dt)
+            {
+                pending_viz_pred_count_ = 0;
+            }
+            else
+            {
+                const auto& first = pending_viz_pred_ring_[pending_viz_pred_head_];
+                if (std::abs(first.time - obs_time) <= 0.25 * dt)
+                {
+                    snap->has_pred = true;
+                    snap->pred_time = obs_time;
+                    snap->pred_state = first.state;
+                }
+                else if (pending_viz_pred_count_ >= 2)
+                {
+                    const size_t next_idx = (pending_viz_pred_head_ + 1) % kPendingPredRingCapacity;
+                    const auto& second = pending_viz_pred_ring_[next_idx];
+                    if (std::abs(second.time - obs_time) <= 0.25 * dt)
+                    {
+                        pending_viz_pred_head_ = next_idx;
+                        --pending_viz_pred_count_;
+                        snap->has_pred = true;
+                        snap->pred_time = obs_time;
+                        snap->pred_state = second.state;
+                    }
+                    else if (first.time < obs_time && obs_time < second.time &&
+                             first.state.size() == second.state.size() &&
+                             second.time > first.time + 1e-9)
+                    {
+                        const double alpha = (obs_time - first.time) / (second.time - first.time);
+                        snap->has_pred = true;
+                        snap->pred_time = obs_time;
+                        snap->pred_state = (1.0 - alpha) * first.state + alpha * second.state;
+                    }
+                }
+            }
+        }
         if (bimanual_coupled_ && bimanual_coupling_cache_.has_value())
         {
             snap->has_bimanual_coupling = true;
@@ -906,7 +963,7 @@ namespace ocs2::mobile_manipulator
             interface_->setBimanualCouplingReference(reference);
             mpc_mrt_interface_->reset();
             policy_active_ = false;
-            pending_viz_has_pred_ = false;
+            pending_viz_pred_count_ = 0;
             mpc_mrt_interface_->setCurrentObservation(observation_);
             const TargetTrajectories reset_target({observation_.time}, {target}, {observation_.input});
             pose_reference_manager_->cacheTargetTrajectoriesSnapshot(reset_target);
