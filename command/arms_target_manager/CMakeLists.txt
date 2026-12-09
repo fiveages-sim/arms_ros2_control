@@ -143,6 +143,9 @@ ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 if (BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
 
+    ament_add_gtest(test_target_router test/test_target_router.cpp)
+    target_link_libraries(test_target_router ${PROJECT_NAME})
+
     ament_add_gtest(test_vr_math test/test_vr_math.cpp)
     target_link_libraries(test_vr_math ${PROJECT_NAME})
 
