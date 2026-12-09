@@ -28,9 +28,9 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/int32.hpp>
 
-#include "arms_target_manager/vr/Action.h"
-#include "arms_target_manager/core/FsmClient.h"
 #include "arms_target_manager/core/HandCommandBus.h"
+#include "arms_target_manager/core/StateTopics.h"
+#include "arms_target_manager/vr/Action.h"
 #include "arms_target_manager/vr/InputHub.h"
 #include "arms_target_manager/vr/VrMapping.h"
 #include "arms_target_manager/vr/VrSession.h"
@@ -170,19 +170,24 @@ namespace arms_ros2_control::command::vr
             VrSession* session{nullptr};
             ChassisTeleop* chassis{nullptr};
             Gripper* gripper{nullptr};
-            FsmClient* fsm{nullptr};
             GripCombo* grips{nullptr};
+
+            /** 当前 FSM 状态（装配根从 fsm_state 转发）。 */
+            std::function<FsmState()> fsm_state;
+            /** 发一条 fsm_command（装配根持有唯一出口）。 */
+            std::function<void(int32_t)> send_fsm_command;
         };
 
         explicit ActionRouter(Deps deps);
 
         /**
-         * @brief 接入 FSM 统一入口
+         * @brief 接入 FSM 的状态读取与命令出口
          *
-         * 装配根构造时 FSM 客户端尚未创建（节点先建门面再注入），
-         * 因此必须提供这个后置注入点，否则 11/12 永远拿不到出口。
+         * 装配根先建动作路由、后建状态订阅，因此需要这个后置注入点。
+         * 未注入时 11/12 会打 WARN 并忽略。
          */
-        void attachFsm(FsmClient* fsm);
+        void bindFsm(std::function<FsmState()> fsm_state,
+                     std::function<void(int32_t)> send_fsm_command);
 
         /**
          * @brief 执行一个已通过允许性检查的动作

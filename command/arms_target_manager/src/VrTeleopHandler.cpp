@@ -310,6 +310,62 @@ namespace arms_ros2_control::command
         session_deps.missing_skeleton = [this]() { return missingSkeleton(); };
         session_->bind(std::move(session_deps));
 
+        // ---- FSM / WBC 状态 ----
+        //
+        // 两条订阅都由本类持有，状态推给会话与动作路由：
+        //   fsm_state       —— 会话判定 OCS2，动作路由据此把"前进/后退"翻成命令号；
+        //   current_state   —— 会话判定 WBC 模式（身体/头部/底盘/耦合）。
+        // fsm_command 的出口也在本类，VR 是这条话题的唯一写者。
+        const std::string fsm_state_topic =
+            stringParam(node_.get(), "fsm_state_topic", "fsm_state");
+        const std::string fsm_command_topic =
+            stringParam(node_.get(), "fsm_command_topic", "fsm_command");
+        const std::string wbc_controller =
+            stringParam(node_.get(), "wbc_controller_name", "ocs2_wbc_controller");
+
+        auto fsm_command_publisher =
+            node_->create_publisher<std_msgs::msg::Int32>(fsm_command_topic, 10);
+        fsm_command_pub_ = std::make_unique<arms_controller_common::FSMCommandPublisher>(
+            node_, fsm_command_publisher);
+
+        fsm_state_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
+            fsm_state_topic, stateTopicQos(),
+            [this](const std_msgs::msg::Int32::SharedPtr msg)
+            {
+                if (msg)
+                {
+                    onFsmState(msg->data);
+                }
+            });
+        wbc_state_sub_ =
+            node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
+                wbcStateTopic(wbc_controller), stateTopicQos(),
+                [this](const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg)
+                {
+                    onWbcState(msg);
+                });
+        wbc_capability_sub_ =
+            node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
+                wbcCapabilityTopic(wbc_controller), stateTopicQos(),
+                [this](const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg)
+                {
+                    onWbcCapability(msg);
+                });
+
+        // 动作路由构造时 fsm_state 还没有订阅，这里把状态读取与命令出口回填进去。
+        if (action_router_)
+        {
+            action_router_->bindFsm(
+                [this]() { return fsm_state_; },
+                [this](int32_t command)
+                {
+                    if (fsm_command_pub_)
+                    {
+                        fsm_command_pub_->publishCommand(command);
+                    }
+                });
+        }
+
         // ---- 启动 ----
         optical_->start();
         topology_->start();
@@ -337,37 +393,52 @@ namespace arms_ros2_control::command
     // 装配
     // =========================================================================
 
-    void VrTeleopHandler::attachFsmClient(FsmClient* client)
+    /**
+     * @brief 收到控制器报的 FSM 状态
+     *
+     * 非法值丢弃；只有真的变化才通知会话，避免每帧重复触发状态迁移。
+     */
+    void VrTeleopHandler::onFsmState(int32_t code)
     {
-        fsm_ = client;
+        if (code < 0 || code > static_cast<int32_t>(FsmState::MoveJ))
+        {
+            RCLCPP_WARN_THROTTLE(
+                node_->get_logger(), *node_->get_clock(), 5000,
+                "🕹️ 忽略非法的 fsm_state 值 %d", code);
+            return;
+        }
+
+        const auto next = static_cast<FsmState>(code);
+        const FsmState previous = fsm_state_;
+        fsm_state_ = next;
         if (session_)
         {
-            session_->attachFsm(client);
+            session_->setFsmState(next);
         }
-        // 动作路由持有自己的出口指针：构造时 FSM 客户端还不存在，
-        // 这里必须回填，否则 11/12 会一直报「未接入 FsmClient」。
-        if (action_router_)
-        {
-            action_router_->attachFsm(client);
-        }
-        if (!client)
+        if (previous == next)
         {
             return;
         }
-        fsm_token_ = client->observe(
-            [this](FsmState from, FsmState to) { onFsmTransition(from, to); });
         RCLCPP_INFO(node_->get_logger(),
-                    "🕹️ VR 已接入 FsmClient（当前 %s，%s）",
-                    client->stateName(),
-                    client->hasReceivedState() ? "已收到控制器状态" : "等待控制器状态");
+                    "🕹️ FSM：%s → %s", fsmStateName(previous), fsmStateName(next));
+        onFsmTransition(previous, next);
     }
 
-    void VrTeleopHandler::attachHumanoidModeClient(HumanoidModeClient* client)
+    void VrTeleopHandler::onWbcState(
+        const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr& msg)
     {
-        mode_client_ = client;
-        if (session_)
+        if (session_ && msg)
         {
-            session_->attachModeClient(client);
+            session_->onWbcState(*msg);
+        }
+    }
+
+    void VrTeleopHandler::onWbcCapability(
+        const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr& msg)
+    {
+        if (session_ && msg)
+        {
+            session_->onCapability(*msg);
         }
     }
 
@@ -611,7 +682,7 @@ namespace arms_ros2_control::command
                 session_->dropUpdateLatch();
                 RCLCPP_INFO(node_->get_logger(),
                             "🕹️ FSM 已离开 OCS2（%s）：自动回到存储态",
-                            fsm_ ? fsm_->stateName() : "unknown");
+                            fsmStateName(fsm_state_));
             }
         }
 

@@ -40,8 +40,6 @@ add_library(${PROJECT_NAME} SHARED
         src/core/TargetRouter.cpp
         src/core/PoseTargetSink.cpp
         src/core/HandCommandBus.cpp
-        src/core/FsmClient.cpp
-        src/core/HumanoidModeClient.cpp
         # detail：与 ROS 无关的纯计算
         src/detail/PoseFilters.cpp
         # vr：类型/运行时 → 会话 → 映射 → 输入，单向依赖

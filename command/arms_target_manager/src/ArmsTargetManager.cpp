@@ -66,19 +66,19 @@ namespace arms_ros2_control::command
     {
         return scene_ &&
             scene_->mode() == MarkerState::Continuous &&
-            current_controller_state_ != static_cast<int32_t>(FsmState::MoveJ);
+            fsm_state_ != FsmState::MoveJ;
     }
 
             bool ArmsTargetManager::shouldShowBodyMarker() const
     {
-        return (current_controller_state_ == static_cast<int32_t>(FsmState::Ocs2)) &&
+        return fsm_state_ == FsmState::Ocs2 &&
             (body_state_ == arms_ros2_control_msgs::msg::WbcCurrentState::BODY_TRACKING) &&
             head_state_ != arms_ros2_control_msgs::msg::WbcCurrentState::HEAD_FORWARD;
     }
 
     bool ArmsTargetManager::isBaseTracking() const
     {
-        return (current_controller_state_ == static_cast<int32_t>(FsmState::Ocs2)) &&
+        return fsm_state_ == FsmState::Ocs2 &&
             (base_state_ == arms_ros2_control_msgs::msg::WbcCurrentState::BASE_TRACKING);
     }
 
@@ -93,7 +93,7 @@ namespace arms_ros2_control::command
     bool ArmsTargetManager::shouldShowWbcHeadMarker() const
     {
         return scene_ && scene_->headEnabled() &&
-            current_controller_state_ == static_cast<int32_t>(FsmState::Ocs2) &&
+            fsm_state_ == FsmState::Ocs2 &&
             head_state_ == arms_ros2_control_msgs::msg::WbcCurrentState::HEAD_TRACKING;
     }
 
@@ -106,9 +106,9 @@ namespace arms_ros2_control::command
     {
         MarkerScene::Snapshot snapshot;
         snapshot.mode = scene_ ? scene_->mode() : MarkerState::SingleShot;
-        snapshot.movej = current_controller_state_ ==
-            static_cast<int32_t>(FsmState::MoveJ);
-        snapshot.enable_interaction = isStateDisabled(current_controller_state_);
+        snapshot.movej = fsm_state_ == FsmState::MoveJ;
+        snapshot.enable_interaction =
+            isStateDisabled(static_cast<int32_t>(fsm_state_));
         snapshot.show[markerIndex(MarkerId::ArmLeft)] = shouldShowLeftArmMarker();
         snapshot.show[markerIndex(MarkerId::ArmRight)] = shouldShowRightArmMarker();
         snapshot.show[markerIndex(MarkerId::Head)] = shouldShowWbcHeadMarker();
@@ -543,7 +543,7 @@ namespace arms_ros2_control::command
 
     void ArmsTargetManager::togglePublishMode()
     {
-        if (current_controller_state_ == static_cast<int32_t>(FsmState::MoveJ))
+        if (fsm_state_ == FsmState::MoveJ)
         {
             RCLCPP_WARN(node_->get_logger(),
                         "Continuous publish is not available in MOVEJ; use 发送目标 for a one-shot IK MoveL");
@@ -677,18 +677,44 @@ namespace arms_ros2_control::command
         }
     }
 
-                        void ArmsTargetManager::createPublishersAndSubscribers()
+    void ArmsTargetManager::createPublishersAndSubscribers()
     {
-        // WBC 模式状态改由 HumanoidModeClient 统一订阅并推送（见 attachHumanoidModeClient），
-        // 这里不再自己建 current_state 订阅，避免同一进程重复订阅与两份缓存。
-        //
+        // FSM 与 WBC 模式各自一条订阅，本类直接持有状态。
+        // 早先这两条由 FsmClient / HumanoidModeClient 两个包装类持有，但它们都只有
+        // 少数几个消费者，却要引入 attach + observer token 的整套生命周期仪式。
+        fsm_state_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
+            stringParam(node_.get(), "fsm_state_topic", "fsm_state"),
+            stateTopicQos(),
+            [this](const std_msgs::msg::Int32::SharedPtr msg)
+            {
+                if (msg)
+                {
+                    onFsmState(msg->data);
+                }
+            });
+
+        const std::string wbc_controller =
+            stringParam(node_.get(), "wbc_controller_name", "ocs2_wbc_controller");
+        wbc_state_sub_ =
+            node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
+                wbcStateTopic(wbc_controller), stateTopicQos(),
+                [this](const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg)
+                {
+                    wbcStateCallback(msg);
+                });
+
+        RCLCPP_INFO(node_->get_logger(),
+                    "🕹️ 状态订阅：%s（默认 %s）、%s",
+                    stringParam(node_.get(), "fsm_state_topic", "fsm_state").c_str(),
+                    fsmStateName(fsm_state_), wbcStateTopic(wbc_controller).c_str());
+
         // 胸部关节目标只在“禁止自动更新”的状态下才需要驱动双臂显示：
         // 那些状态下控制器直接驱动关节，末端 marker 必须跟着走。
         if (scene_)
         {
             scene_->watchBodyJointTarget(
                 body_controller_name_,
-                [this]() { return isStateDisabled(current_controller_state_); });
+                [this]() { return isStateDisabled(static_cast<int32_t>(fsm_state_)); });
         }
     }
 
@@ -708,78 +734,51 @@ namespace arms_ros2_control::command
             SourceId::ControlInput);
     }
 
-    void ArmsTargetManager::attachFsmClient(FsmClient* client)
+    /**
+     * @brief 收到控制器报的 FSM 状态
+     *
+     * 非法值直接丢弃；与当前值相同时不做任何事，避免重复重建 marker。
+     * 状态只认 fsm_state：控制器的 checkChange() 才是唯一真相，它还可能因为
+     * 碰撞检测主动把机器拉回 HOLD。
+     */
+    void ArmsTargetManager::onFsmState(int32_t code)
     {
-        fsm_ = client;
-        if (!fsm_)
+        if (code < 0 || code > static_cast<int32_t>(FsmState::MoveJ))
+        {
+            RCLCPP_WARN_THROTTLE(
+                node_->get_logger(), *node_->get_clock(), 5000,
+                "🕹️ 忽略非法的 fsm_state 值 %d", code);
+            return;
+        }
+
+        const bool first = !has_fsm_state_;
+        has_fsm_state_ = true;
+
+        const auto next = static_cast<FsmState>(code);
+        if (next == fsm_state_ && !first)
         {
             return;
         }
 
-        // 先同步一次当前状态：晚启动时 FsmClient 可能已经收到过 fsm_state。
-        applyFsmState(fsm_->state());
-
-        fsm_observer_token_ = fsm_->observe(
-            [this](FsmState /*from*/, FsmState to)
-            {
-                applyFsmState(to);
-            });
-
         RCLCPP_INFO(node_->get_logger(),
-                    "🕹️ ArmsTargetManager 已接入 FsmClient（当前 %s，%s）",
-                    fsmStateName(fsm_->state()),
-                    fsm_->hasReceivedState() ? "已收到控制器状态" : "等待控制器状态");
-    }
-
-    void ArmsTargetManager::attachHumanoidModeClient(HumanoidModeClient* client)
-    {
-        mode_client_ = client;
-        if (!mode_client_)
-        {
-            return;
-        }
-
-        // 先同步一次：晚启动时 client 可能已经收到过 current_state。
-        if (mode_client_->hasState())
-        {
-            wbcStateCallback(
-                std::make_shared<arms_ros2_control_msgs::msg::WbcCurrentState>(
-                    mode_client_->state()));
-        }
-
-        mode_state_observer_token_ = mode_client_->observeState(
-            [this](const arms_ros2_control_msgs::msg::WbcCurrentState& msg)
-            {
-                wbcStateCallback(
-                    std::make_shared<arms_ros2_control_msgs::msg::WbcCurrentState>(msg));
-            });
-
-        RCLCPP_INFO(node_->get_logger(),
-                    "🕹️ ArmsTargetManager 已接入 HumanoidModeClient（%s）",
-                    mode_client_->hasState() ? "已收到控制器模式" : "等待控制器模式");
+                    "🕹️ FSM：%s → %s",
+                    fsmStateName(fsm_state_), fsmStateName(next));
+        applyFsmState(next);
     }
 
     /**
      * @brief 把 FSM 状态应用到 marker 形态、菜单与可见性
-     *
-     * 取代了以前“自己订阅 fsm_command 再推断”的做法：状态现在由 FsmClient 推送。
      */
     void ArmsTargetManager::applyFsmState(FsmState state)
     {
-        const int32_t next = static_cast<int32_t>(state);
-        int32_t previous = next;
-        {
-            std::lock_guard<std::mutex> lock(state_update_mutex_);
-            previous = current_controller_state_;
-            current_fsm_state_ = fsmStateName(state);
-            current_controller_state_ = next;
-        }
+        const FsmState previous = fsm_state_;
+        fsm_state_ = state;
 
         // 进入 OCS2 是「期望位姿重新成为真值」的时刻：上一轮遗留的拖动预览、
         // 最后一次发布值都作废，统一对齐到机器人当前实测位姿。
         // 这样单次发送与切换到连续发布都不会再把 marker 甩回旧位置，RViz 手工
         // 操作与 VR 看到的是同一个期望位姿。
-        if (state == FsmState::Ocs2 && previous != next)
+        if (state == FsmState::Ocs2 && previous != state)
         {
             const int synced = resetTargetsToMeasured();
             RCLCPP_INFO(node_->get_logger(),
@@ -946,7 +945,7 @@ namespace arms_ros2_control::command
                 node_->get_logger(), *node_->get_clock(), 5000,
                 "🕹️ 腰部摇杆被忽略：FSM=%s、身体状态=%d（需要 %d=跟随）、头部状态=%d"
                 "（%d=HEAD_FORWARD 时腰部由旧式头部耦合约束接管）",
-                current_fsm_state_.c_str(), body_state_,
+                fsmStateName(fsm_state_), body_state_,
                 arms_ros2_control_msgs::msg::WbcCurrentState::BODY_TRACKING,
                 head_state_,
                 arms_ros2_control_msgs::msg::WbcCurrentState::HEAD_FORWARD);

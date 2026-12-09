@@ -709,6 +709,12 @@ namespace arms_ros2_control::command::vr
     {
         mirror_latch_ = node_->create_publisher<std_msgs::msg::Bool>(
             "teleop/mirror_mode", rclcpp::QoS(1).transient_local());
+
+        // mode_command：VR 是这条话题的唯一写者。话题名可由参数覆盖，
+        // 便于多机器人命名空间或测试时换名。
+        const std::string mode_topic =
+            stringParam(node_, "mode_command_topic", "mode_command");
+        mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>(mode_topic, 10);
     }
 
     void VrSession::bind(Deps deps)
@@ -721,36 +727,22 @@ namespace arms_ros2_control::command::vr
         }
     }
 
-    void VrSession::attachFsm(FsmClient* fsm)
+    void VrSession::setFsmState(FsmState state)
     {
-        deps_.fsm = fsm;
+        fsm_state_ = state;
     }
 
-    void VrSession::attachModeClient(HumanoidModeClient* client)
+    void VrSession::expectMode(std::string what,
+                               std::function<bool(const WbcStateMsg&)> satisfied,
+                               std::chrono::milliseconds timeout)
     {
-        deps_.mode_client = client;
-        if (!client)
+        if (!satisfied)
         {
             return;
         }
-        if (client->hasCapability())
-        {
-            onCapability(client->capability());
-        }
-        // 客户端只在状态变化时发布，晚注册的观察者必须主动回放一次缓存值。
-        if (client->hasState())
-        {
-            onWbcState(client->state());
-        }
-        caps_token_ = client->observeCapability(
-            [this](const arms_ros2_control_msgs::msg::WbcCapability& msg)
-            { onCapability(msg); });
-        state_token_ = client->observeState(
-            [this](const WbcStateMsg& msg) { onWbcState(msg); });
-
-        RCLCPP_INFO(node_->get_logger(),
-                    "🕹️ 会话已接入 HumanoidModeClient（%s）",
-                    client->hasCapability() ? "已收到能力声明" : "等待能力声明");
+        expectation_ = PendingExpectation{
+            std::move(what), std::move(satisfied),
+            std::chrono::steady_clock::now() + timeout};
     }
 
     // ---- 只读查询 ----
@@ -762,7 +754,7 @@ namespace arms_ros2_control::command::vr
 
     bool VrSession::ocs2() const
     {
-        return deps_.fsm != nullptr && deps_.fsm->isOcs2();
+        return fsm_state_ == FsmState::Ocs2;
     }
 
     bool VrSession::armPaused(Side side) const
@@ -1481,16 +1473,11 @@ namespace arms_ros2_control::command::vr
         syncBaseForWholeBody();
 
         // 控制器可能静默忽略不支持的 BODY_TRACKING，登记一次期望便于排查。
-        if (deps_.mode_client)
-        {
-            deps_.mode_client->expect(
-                HumanoidModeClient::Expectation{
-                    "全身模式进入：BODY_TRACKING",
-                    [](const WbcStateMsg& state)
-                    {
-                        return state.body_state == WbcStateMsg::BODY_TRACKING;
-                    }});
-        }
+        expectMode("全身模式进入：BODY_TRACKING",
+                   [](const WbcStateMsg& state)
+                   {
+                       return state.body_state == WbcStateMsg::BODY_TRACKING;
+                   });
 
         RCLCPP_INFO(node_->get_logger(),
                     "🕹️🦴 [case 30] 全身遥操作已开启：身体=跟随、头部=跟踪；"
@@ -1606,6 +1593,34 @@ namespace arms_ros2_control::command::vr
         onBaseChanged(msg.base_state);
         updateArmPhase(Side::Left, msg.left_arm_state);
         updateArmPhase(Side::Right, msg.right_arm_state);
+        checkExpectation(msg);
+    }
+
+    /**
+     * @brief 检查待确认的模式请求
+     *
+     * 只在收到控制器状态时检查，不额外开定时器：控制器不发状态时本来也没有
+     * 任何可确认的东西，超时的意义仅限于"发了命令却一直等不到"。
+     */
+    void VrSession::checkExpectation(const WbcStateMsg& msg)
+    {
+        if (!expectation_)
+        {
+            return;
+        }
+        if (expectation_->satisfied(msg))
+        {
+            expectation_.reset();
+            return;
+        }
+        if (std::chrono::steady_clock::now() < expectation_->deadline)
+        {
+            return;
+        }
+        RCLCPP_WARN(node_->get_logger(),
+                    "🕹️ WBC 模式请求未生效：%s（控制器可能不支持，或没有外部 TF）",
+                    expectation_->what.c_str());
+        expectation_.reset();
     }
 
     void VrSession::onCapability(const arms_ros2_control_msgs::msg::WbcCapability& msg)
@@ -1812,14 +1827,16 @@ namespace arms_ros2_control::command::vr
 
     bool VrSession::publishCommand(const std::string& command)
     {
-        if (!deps_.mode_client)
+        if (!mode_command_pub_)
         {
             RCLCPP_WARN(node_->get_logger(),
-                        "🕹️ WBC 模式命令 %s 被忽略：未接入 HumanoidModeClient",
-                        command.c_str());
+                        "🕹️ WBC 模式命令 %s 被忽略：发布器未建立", command.c_str());
             return false;
         }
-        return deps_.mode_client->publishCommand(command);
+        std_msgs::msg::String msg;
+        msg.data = command;
+        mode_command_pub_->publish(msg);
+        return true;
     }
 
 } // namespace arms_ros2_control::command::vr

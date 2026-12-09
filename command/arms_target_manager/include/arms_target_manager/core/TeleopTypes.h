@@ -7,7 +7,8 @@
 //     SourceId    —— 谁在提交（VR / RViz / 摇杆键盘 / 程序）；
 //     Priority    —— 优先级，数值越大越优先；
 //     Intent      —— 一次提交的全部参数（通道、来源、位姿、坐标系、租约）；
-//     Verdict     —— 提交结果与拒绝原因。
+//     Verdict     —— 提交结果与拒绝原因；
+//     FsmState    —— 控制器状态机状态与英文名。
 //
 // 注意：
 //   这里只放词汇，不包含任何 ROS 调用，也不包含业务逻辑。
@@ -24,6 +25,41 @@
 
 namespace arms_ros2_control::command
 {
+    /**
+     * 控制器 FSM 状态。数值与控制器 publishCurrentFsmState() 一一对应，
+     * 也与历史 fsm_command 的 command 号一致（100 除外，那是特殊命令）。
+     *
+     * 本节点只订阅 fsm_state 读它，不在本地推断：控制器的 checkChange() 才是
+     * 唯一真相，它还可能因为碰撞检测主动把机器拉回 HOLD。
+     */
+    enum class FsmState : int32_t
+    {
+        Reset = 0,
+        Home = 1,
+        Hold = 2,
+        Ocs2 = 3,
+        MoveJ = 4,
+    };
+
+    /** 状态枚举 ↔ 英文名。日志与界面统一用这一份，避免各处各写一套。 */
+    inline const char* fsmStateName(FsmState state) noexcept
+    {
+        switch (state)
+        {
+            case FsmState::Reset:
+                return "RESET";
+            case FsmState::Home:
+                return "HOME";
+            case FsmState::Hold:
+                return "HOLD";
+            case FsmState::Ocs2:
+                return "OCS2";
+            case FsmState::MoveJ:
+                return "MOVEJ";
+        }
+        return "UNKNOWN";
+    }
+
     /** 左右两侧。用于替代代码里到处出现的 "left"/"right" 字符串。 */
     enum class Side : uint8_t
     {

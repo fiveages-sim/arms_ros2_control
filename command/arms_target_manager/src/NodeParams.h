@@ -35,10 +35,6 @@ namespace arms_ros2_control::command
         double control_input_rate{50.0};
         double publish_rate{20.0};
         double marker_update_interval{0.05};
-        std::string fsm_state_topic{"fsm_state"};
-        std::string fsm_command_topic{"fsm_command"};
-        std::string wbc_controller_name{"ocs2_wbc_controller"};
-        std::string mode_command_topic{"mode_command"};
         std::vector<std::string> hand_controllers;
     };
 

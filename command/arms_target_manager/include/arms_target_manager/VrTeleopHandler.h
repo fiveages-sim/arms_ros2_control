@@ -7,7 +7,8 @@
 //   ③ 把设备回调转发到对应模块（不做业务判断）；
 //   ④ 维护 100 ms 的 HUD 上报与超时推进。
 //
-// 输入：teleop/*（相对名，跟随节点命名空间） 设备话题、TF、FSM 与 WBC 统一入口、ArmsTargetManager 的实测位姿转发。
+// 输入：teleop/*（相对名，跟随节点命名空间） 设备话题、TF、fsm_state、
+//       <controller>/current_state、<controller>/wbc_capabilities、ArmsTargetManager 的实测位姿转发。
 // 输出：全部目标经 TargetRouter；夹爪经 HandCommandBus；模式经 teleop/mode_state。
 // 注意：本类不允许新增业务分支。需要新行为时加在 Session（状态）或 Mapping（目标）。
 //
@@ -21,12 +22,16 @@
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/int32.hpp>
 #include <tf2_ros/buffer.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 
+#include <arms_controller_common/utils/FSMCommandPublisher.h>
+#include <arms_ros2_control_msgs/msg/wbc_capability.hpp>
+#include <arms_ros2_control_msgs/msg/wbc_current_state.hpp>
+
+#include "arms_target_manager/core/StateTopics.h"
 #include "arms_target_manager/vr/Action.h"
-#include "arms_target_manager/core/FsmClient.h"
-#include "arms_target_manager/core/HumanoidModeClient.h"
 #include "arms_target_manager/vr/VrInput.h"
 #include "arms_target_manager/vr/VrMapping.h"
 #include "arms_target_manager/vr/VrRuntime.h"
@@ -70,12 +75,6 @@ namespace arms_ros2_control::command
         VrTeleopHandler(const VrTeleopHandler&) = delete;
         VrTeleopHandler& operator=(const VrTeleopHandler&) = delete;
 
-        /** 接入 FSM 统一入口；未接入时一律按 HOLD 处理。 */
-        void attachFsmClient(FsmClient* client);
-
-        /** 接入 WBC 模式统一入口；未接入时模式命令会被忽略并打 WARN。 */
-        void attachHumanoidModeClient(HumanoidModeClient* client);
-
         /**
          * @brief 机器人实测末端位姿（由目标管理器的现有订阅转发，不重复建订阅）
          *
@@ -111,7 +110,11 @@ namespace arms_ros2_control::command
         void enable();
         void tick();
         void publishModeState(bool force);
+        void onFsmState(int32_t code);
         void onFsmTransition(FsmState from, FsmState to);
+        void onWbcState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr& msg);
+        void onWbcCapability(
+            const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr& msg);
         void onTopologyChanged(vr::Topology next);
         void suspendNormalState();
         void resumeNormalState();
@@ -162,10 +165,15 @@ namespace arms_ros2_control::command
         std::string ee_frame_;
         bool ee_ready_{false};
 
-        // 统一入口
-        FsmClient* fsm_{nullptr};
-        uint64_t fsm_token_{0};
-        HumanoidModeClient* mode_client_{nullptr};
+        // 状态：fsm_state 与 WBC 模式各自一条订阅，本类持有状态并转发给会话。
+        // fsm_command 由本类唯一持有出口（VR 是这条话题的唯一写者）。
+        rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_state_sub_;
+        rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr
+            wbc_state_sub_;
+        rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr
+            wbc_capability_sub_;
+        std::unique_ptr<arms_controller_common::FSMCommandPublisher> fsm_command_pub_;
+        FsmState fsm_state_{FsmState::Hold};
 
         rclcpp::TimerBase::SharedPtr report_timer_;
 

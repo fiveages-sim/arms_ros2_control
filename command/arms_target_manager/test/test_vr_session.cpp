@@ -27,8 +27,6 @@
 #include <arms_ros2_control_msgs/msg/wbc_capability.hpp>
 #include <arms_ros2_control_msgs/msg/wbc_current_state.hpp>
 
-#include "arms_target_manager/core/FsmClient.h"
-#include "arms_target_manager/core/HumanoidModeClient.h"
 #include "arms_target_manager/vr/VrRuntime.h"
 #include "arms_target_manager/vr/VrSession.h"
 
@@ -42,8 +40,7 @@
 namespace
 {
     using arms_ros2_control::command::Action;
-    using arms_ros2_control::command::FsmClient;
-    using arms_ros2_control::command::HumanoidModeClient;
+    using arms_ros2_control::command::FsmState;
     using arms_ros2_control::command::Side;
     using namespace arms_ros2_control::command::vr;
     using WbcState = arms_ros2_control_msgs::msg::WbcCurrentState;
@@ -72,8 +69,9 @@ namespace
     /**
      * @brief 会话层测试台
      *
-     * 提供真实的 FsmClient / HumanoidModeClient（用假话题驱动）与会话所需的全部依赖，
+     * 直接驱动会话的状态入口（setFsmState / onWbcState / onCapability），
      * 拓扑、缺骨架、命令出口都用可替换的回调注入，因此用例之间互不影响。
+     * 命令出口仍走真实话题：会话自己发 mode_command，这里订阅回来断言。
      */
     class SessionHarness
     {
@@ -101,27 +99,13 @@ namespace
             grips_ = std::make_unique<GripCombo>(node_.get());
             session_ = std::make_unique<VrSession>(node_.get());
 
-            fsm_ = std::make_unique<FsmClient>(node_, "fsm_state", "fsm_command");
-            mode_client_ =
-                std::make_unique<HumanoidModeClient>(node_, "test_controller", "mode_command");
-
-            // 假控制器的状态与命令通道。
-            fsm_pub_ = node_->create_publisher<std_msgs::msg::Int32>(
-                "fsm_state", rclcpp::QoS(1).reliable().transient_local());
-            wbc_pub_ = node_->create_publisher<WbcState>(
-                "test_controller/current_state", rclcpp::QoS(1).reliable().transient_local());
-            caps_pub_ = node_->create_publisher<arms_ros2_control_msgs::msg::WbcCapability>(
-                "wbc_capabilities", rclcpp::QoS(1).reliable().transient_local());
+            // 会话是 mode_command 的唯一写者；这里订阅回来断言真正发出去的字符串。
             command_sub_ = node_->create_subscription<std_msgs::msg::String>(
                 "mode_command", 20,
                 [this](const std_msgs::msg::String::SharedPtr msg)
                 { commands_.push_back(msg->data); });
 
             executor_->add_node(node_);
-
-            // 初始状态：控制器报「锁定 + 身体自由 + 双臂使能 + 头部关闭」。
-            publishWbc();
-            publishCaps();
 
             VrSession::Deps deps;
             deps.handles = &handles_;
@@ -147,8 +131,10 @@ namespace
             };
             deps.missing_skeleton = [this]() { return missing_; };
             session_->bind(std::move(deps));
-            session_->attachFsm(fsm_.get());
-            session_->attachModeClient(mode_client_.get());
+
+            // 初始状态：控制器报「锁定 + 身体自由 + 双臂使能 + 头部关闭」。
+            publishWbc();
+            publishCaps();
             spin(30);
         }
 
@@ -166,10 +152,8 @@ namespace
 
         void publishFsm(int32_t state)
         {
-            std_msgs::msg::Int32 msg;
-            msg.data = state;
-            fsm_pub_->publish(msg);
-            spin(30);
+            session_->setFsmState(static_cast<FsmState>(state));
+            spin(10);
         }
 
         /** 按需改写 WBC 状态并发布（默认值见构造函数）。 */
@@ -187,16 +171,16 @@ namespace
             {
                 mutate(msg);
             }
-            wbc_pub_->publish(msg);
-            spin(30);
+            session_->onWbcState(msg);
+            spin(10);
         }
 
-        void publishCaps()
+        void publishCaps(bool has_home_joint_reference = true)
         {
             arms_ros2_control_msgs::msg::WbcCapability caps;
-            caps.has_home_joint_reference = true;
-            caps_pub_->publish(caps);
-            spin(20);
+            caps.has_home_joint_reference = has_home_joint_reference;
+            session_->onCapability(caps);
+            spin(10);
         }
 
         void setStick(Side side, double x, double y)
@@ -252,8 +236,6 @@ namespace
         std::unique_ptr<Rebaser> rebaser_;
         std::unique_ptr<GripCombo> grips_;
         std::unique_ptr<VrSession> session_;
-        std::unique_ptr<FsmClient> fsm_;
-        std::unique_ptr<HumanoidModeClient> mode_client_;
 
         std::string ee_frame_;
         std::string follow_frame_;
@@ -268,9 +250,6 @@ namespace
         int suspend_calls{0};
         int resume_calls{0};
 
-        rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr fsm_pub_;
-        rclcpp::Publisher<WbcState>::SharedPtr wbc_pub_;
-        rclcpp::Publisher<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr caps_pub_;
         rclcpp::Subscription<std_msgs::msg::String>::SharedPtr command_sub_;
 
     private:
@@ -562,10 +541,7 @@ TEST(VrSession, HomeJointRejectedWithoutCapability)
     harness.session_->setEnabled(true);
     harness.publishFsm(kOcs2);
 
-    arms_ros2_control_msgs::msg::WbcCapability caps;
-    caps.has_home_joint_reference = false;
-    harness.caps_pub_->publish(caps);
-    harness.spin(30);
+    harness.publishCaps(/*has_home_joint_reference=*/false);
 
     EXPECT_FALSE(harness.session_->requestWbcToggle(WbcTarget::HomeJoint, "test"));
 }

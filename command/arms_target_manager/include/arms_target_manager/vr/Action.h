@@ -19,6 +19,8 @@
 #include <optional>
 #include <string_view>
 
+#include "arms_target_manager/core/TeleopTypes.h"
+
 namespace arms_ros2_control::command
 {
     /** 可被触发的动作。新增功能时在这里加一项。 */
@@ -115,6 +117,56 @@ namespace arms_ros2_control::command
         {29, 0, 0, Action::MirrorProfileToggle},
         {30, 0, 0, Action::WholeBodyToggle},
     };
+
+    /** FSM 的用户意图。"前进/后退"比"发数字 3"好读，也让设备层与协议解耦。 */
+    enum class FsmIntent : uint8_t
+    {
+        Next, ///< HOME → HOLD → OCS2
+        Back, ///< OCS2/MOVEJ → HOLD → HOME（HOME 下再按 = 切换预设姿态）
+    };
+
+    /**
+     * @brief 把用户意图翻译成控制器接受的命令号
+     *
+     * 协议只接受绝对命令号（1=HOME 2=HOLD 3=OCS2 4=MOVEJ 100=切预设姿态），
+     * 因此这张表必须知道当前状态。它**不是**本地推断状态：状态只认 fsm_state，
+     * 这里只决定发哪个数字，发出去之后仍然要等控制器回报才更新界面。
+     *
+     * @param current 当前状态（来自 fsm_state）
+     * @param intent 用户意图
+     * @return 命令号；当前状态下没有对应的合法命令时返回 nullopt
+     */
+    inline std::optional<int32_t> planFsmCommand(FsmState current, FsmIntent intent)
+    {
+        switch (intent)
+        {
+            case FsmIntent::Next:
+                // HOME → HOLD → OCS2。已在 OCS2 / MOVEJ 时没有"更前"的状态，
+                // MOVEJ 必须先回 HOLD 才能进 OCS2。
+                if (current == FsmState::Home)
+                {
+                    return 2;
+                }
+                if (current == FsmState::Hold)
+                {
+                    return 3;
+                }
+                return std::nullopt;
+
+            case FsmIntent::Back:
+                if (current == FsmState::Ocs2 || current == FsmState::MoveJ)
+                {
+                    return 2;
+                }
+                if (current == FsmState::Hold)
+                {
+                    return 1;
+                }
+                // HOME 下"后退"改为切换预设姿态（状态不变）。
+                return 100;
+        }
+        return std::nullopt;
+    }
 
     /** 编号 → 动作。找不到返回 None。 */
     inline Action decodeAction(int32_t code, ModifierMask held = 0)

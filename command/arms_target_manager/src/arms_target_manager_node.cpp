@@ -18,8 +18,6 @@
 #include "arms_target_manager/ArmsTargetManager.h"
 #include "arms_target_manager/ControlInputHandler.h"
 #include "arms_target_manager/VrTeleopHandler.h"
-#include "arms_target_manager/core/FsmClient.h"
-#include "arms_target_manager/core/HumanoidModeClient.h"
 
 using namespace arms_ros2_control::command;
 
@@ -73,8 +71,6 @@ namespace
         std::shared_ptr<ArmsTargetManager> target_manager;
         std::shared_ptr<ControlInputHandler> control_handler;
         std::shared_ptr<VrTeleopHandler> vr_handler;
-        std::shared_ptr<FsmClient> fsm_client;
-        std::shared_ptr<HumanoidModeClient> mode_client;
         rclcpp::Subscription<arms_ros2_control_msgs::msg::Inputs>::SharedPtr
             control_subscription;
     };
@@ -125,15 +121,10 @@ namespace
                     }
                 });
 
-        // FSM 统一入口：一个 fsm_state 订阅 + 一个 fsm_command 发布器。
-        assembly.fsm_client = std::make_shared<FsmClient>(
-            node, params.manager.fsm_state_topic, params.manager.fsm_command_topic);
-        assembly.target_manager->attachFsmClient(assembly.fsm_client.get());
-
-        // WBC 模式统一入口：一个 current_state / capabilities 订阅 + 一个命令发布器。
-        assembly.mode_client = std::make_shared<HumanoidModeClient>(
-            node, params.manager.wbc_controller_name, params.manager.mode_command_topic);
-        assembly.target_manager->attachHumanoidModeClient(assembly.mode_client.get());
+        // FSM 与 WBC 模式各自订阅自己的状态话题，不再有独立的客户端对象：
+        //   门面（marker 显示）读 fsm_state + current_state；
+        //   VR 装配根读 fsm_state + current_state + wbc_capabilities，并持有
+        //   fsm_command / mode_command 两个出口。话题名与 QoS 见 core/StateTopics.h。
 
         if (!params.vr.enable_vr)
         {
@@ -145,11 +136,8 @@ namespace
             params.vr.thumbstick_linear_scale, params.vr.thumbstick_angular_scale,
             params.vr.pose_scale, params.vr.vr_follow_frame,
             params.vr.absolute_options);
-        assembly.vr_handler->attachFsmClient(assembly.fsm_client.get());
-        assembly.vr_handler->attachHumanoidModeClient(assembly.mode_client.get());
-
         // 实测位姿经目标管理器已有的订阅转发给 VR；注册即回放最近一帧。
-        // WBC 模式状态由会话直接订阅 HumanoidModeClient，不再经过门面缓存。
+        // WBC 模式状态由 VR 装配根自己订阅，不经过门面缓存。
         std::weak_ptr<VrTeleopHandler> vr_weak = assembly.vr_handler;
         assembly.target_manager->setCurrentPoseCallback(
             "left",

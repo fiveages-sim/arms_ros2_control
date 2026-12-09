@@ -44,8 +44,6 @@
 
 #include "arms_target_manager/ArmsTargetManager.h"
 #include "arms_target_manager/VrTeleopHandler.h"
-#include "arms_target_manager/core/FsmClient.h"
-#include "arms_target_manager/core/HumanoidModeClient.h"
 
 #include "vr_test_env.h"
 
@@ -58,8 +56,6 @@
 namespace
 {
     using arms_ros2_control::command::ArmsTargetManager;
-    using arms_ros2_control::command::FsmClient;
-    using arms_ros2_control::command::HumanoidModeClient;
     using arms_ros2_control::command::VrTeleopHandler;
     using arms_ros2_control::command::vr::Side;
     using WbcState = arms_ros2_control_msgs::msg::WbcCurrentState;
@@ -364,6 +360,10 @@ namespace
             right_stamped_pub_ = sut_->create_publisher<geometry_msgs::msg::PoseStamped>(
                 "right_target/stamped", 1);
 
+            // 假控制器的名字要在门面与 VR 装配根构造前就定好：
+            // 它们各自订阅 <controller>/current_state 与 /wbc_capabilities。
+            sut_->declare_parameter("wbc_controller_name", std::string("test_wbc"));
+
             manager_ = std::make_shared<ArmsTargetManager>(
                 sut_, /*dualArmMode=*/true, /*frameId=*/"world",
                 /*markerFixedFrame=*/"world", /*publishRate=*/20.0,
@@ -372,22 +372,12 @@ namespace
             manager_->initialize(left_target_pub_, left_stamped_pub_,
                                  right_target_pub_, right_stamped_pub_);
 
-            fsm_ = std::make_shared<FsmClient>(sut_, "fsm_state", "fsm_command");
-            manager_->attachFsmClient(fsm_.get());
-
-            mode_client_ = std::make_shared<HumanoidModeClient>(
-                sut_, "test_wbc", "mode_command");
-            manager_->attachHumanoidModeClient(mode_client_.get());
-
             vr_ = std::make_shared<VrTeleopHandler>(
                 sut_, manager_.get(),
                 std::vector<std::string>{"left_hand_controller",
                                          "right_hand_controller"},
                 /*stickLinear=*/0.005, /*stickAngular=*/0.05,
                 /*poseScale=*/1.0, /*vrFollowFrame=*/"world");
-            vr_->attachFsmClient(fsm_.get());
-            vr_->attachHumanoidModeClient(mode_client_.get());
-
             std::weak_ptr<VrTeleopHandler> weak = vr_;
             manager_->setCurrentPoseCallback(
                 "left",
@@ -664,8 +654,6 @@ namespace
 
         // 被测系统
         std::shared_ptr<ArmsTargetManager> manager_;
-        std::shared_ptr<FsmClient> fsm_;
-        std::shared_ptr<HumanoidModeClient> mode_client_;
         std::shared_ptr<VrTeleopHandler> vr_;
 
         rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr left_target_pub_;
@@ -897,9 +885,9 @@ TEST(VrTeleop, EnteringOcs2AlignsExpectationToMeasured)
 /**
  * @brief 11 / 12 必须真的发到 fsm_command 上
  *
- * 回归用例：动作路由在构造时 FsmClient 还不存在，`attachFsmClient` 曾经漏了回填
- * 动作路由的指针，导致真实设备上按 11/12 只打
- * 「FSM 请求被忽略：未接入 FsmClient」，而状态机与门面都正常。
+ * 回归用例：动作路由构造时 fsm_state 订阅还不存在，装配根必须在构造末尾把
+ * 状态读取与命令出口回填进去（`ActionRouter::bindFsm`）。漏掉回填时真实设备上
+ * 按 11/12 只会打「FSM 请求被忽略：装配根没有注入状态/出口」，而状态机与门面都正常。
  * 光看日志无法区分"没接入"和"状态不允许"，所以必须断言话题上真的收到了命令。
  */
 TEST(VrTeleop, FsmButtonsReachCommandTopic)
@@ -912,7 +900,7 @@ TEST(VrTeleop, FsmButtonsReachCommandTopic)
     harness.clearFsmCommands();
     harness.sendButton(kEvFsmNext);
     ASSERT_TRUE(harness.waitFor([&] { return !harness.fsmCommands().empty(); }))
-        << "按 11 后 fsm_command 上没有任何命令：动作路由可能没拿到 FsmClient";
+        << "按 11 后 fsm_command 上没有任何命令：动作路由可能没拿到状态/出口";
     EXPECT_EQ(harness.fsmCommands().front(), kFsmOcs2);
 
     // OCS2 下"后退"= 回 HOLD。

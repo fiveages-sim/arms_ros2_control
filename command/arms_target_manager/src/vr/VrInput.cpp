@@ -573,11 +573,6 @@ namespace arms_ros2_control::command::vr
         }
     }
 
-    void ActionRouter::attachFsm(FsmClient* fsm)
-    {
-        deps_.fsm = fsm;
-    }
-
     void ActionRouter::dispatch(Action action, int32_t code)
     {
         switch (action)
@@ -690,15 +685,35 @@ namespace arms_ros2_control::command::vr
         (void)code;
     }
 
+    void ActionRouter::bindFsm(std::function<FsmState()> fsm_state,
+                               std::function<void(int32_t)> send_fsm_command)
+    {
+        deps_.fsm_state = std::move(fsm_state);
+        deps_.send_fsm_command = std::move(send_fsm_command);
+    }
+
     void ActionRouter::onFsm(bool forward)
     {
-        if (!deps_.fsm)
+        if (!deps_.fsm_state || !deps_.send_fsm_command)
         {
             RCLCPP_WARN(deps_.node->get_logger(),
-                        "🕹️ FSM 请求被忽略：未接入 FsmClient");
+                        "🕹️ FSM 请求被忽略：装配根没有注入状态/出口");
             return;
         }
-        deps_.fsm->request(forward ? FsmIntent::Next : FsmIntent::Back);
+        const FsmState current = deps_.fsm_state();
+        const FsmIntent intent = forward ? FsmIntent::Next : FsmIntent::Back;
+        const auto command = planFsmCommand(current, intent);
+        if (!command)
+        {
+            RCLCPP_WARN(deps_.node->get_logger(),
+                        "🕹️ FSM 请求被忽略：当前状态 %s 无法%s",
+                        fsmStateName(current), forward ? "前进" : "后退");
+            return;
+        }
+        deps_.send_fsm_command(*command);
+        RCLCPP_INFO(deps_.node->get_logger(),
+                    "🕹️ FSM 请求：%s %s → command=%d（等待控制器确认）",
+                    fsmStateName(current), forward ? "前进" : "后退", *command);
     }
 
     void ActionRouter::onChassis()

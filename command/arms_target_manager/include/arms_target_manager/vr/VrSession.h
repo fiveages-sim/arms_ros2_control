@@ -4,8 +4,8 @@
 // 角色：整个 VR 遥操作只有这里能写模式锁存。其它模块一律只读。
 //       进入/退出更新、暂停/恢复手臂、全身模式进出都收敛成单一入口，
 //       光学握手、WBC 回读、FSM 变化只负责“何时调用”，不复制状态迁移。
-// 输入：HumanoidModeClient（WBC 回读 + 命令出口）、FsmClient（OCS2 判定）、
-//       TopologyWatcher（主控制器拓扑）、OpticalHandshake（合同帧事件）。
+// 输入：装配根转发的 WBC 模式状态与能力声明、FSM 状态、TopologyWatcher（主控制器拓扑）、
+//       OpticalHandshake（合同帧事件）。
 // 输出：模式锁存、teleop/mirror_mode、teleop/mode_state、mode_command。
 // 注意：
 //   * 新增按键 = Action 枚举 + kModeRules 的允许集合 + ActionRouter 的一个分支；
@@ -30,10 +30,11 @@
 #include <controller_manager_msgs/srv/list_controllers.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 
+#include "arms_target_manager/core/StateTopics.h"
+#include "arms_target_manager/core/TeleopTypes.h"
 #include "arms_target_manager/vr/Action.h"
-#include "arms_target_manager/core/FsmClient.h"
-#include "arms_target_manager/core/HumanoidModeClient.h"
 #include "arms_target_manager/vr/VrRuntime.h"
 #include "arms_target_manager/vr/VrTypes.h"
 
@@ -277,8 +278,6 @@ namespace arms_ros2_control::command::vr
             Rebaser* rebaser{nullptr};
             TargetLedger* ledger{nullptr};
             OpticalHandshake* optical{nullptr};
-            HumanoidModeClient* mode_client{nullptr};
-            FsmClient* fsm{nullptr};
             GripCombo* grips{nullptr};
 
             std::function<Topology()> topology;         ///< 当前主控制器拓扑
@@ -296,16 +295,12 @@ namespace arms_ros2_control::command::vr
         /** 注入依赖；必须在所有模块构造完成后调用一次。 */
         void bind(Deps deps);
 
-        /** 接入 FSM 统一入口（可在 bind 之后随时调用）。 */
-        void attachFsm(FsmClient* fsm);
-
         /**
-         * @brief 接入 WBC 模式统一入口
+         * @brief 控制器报的 FSM 状态（由装配根从 fsm_state 转发）
          *
-         * 注册状态与能力观察者；VR 侧从此只读这一份回读值，
-         * 不再去 ArmsTargetManager 的兼容缓存里取。
+         * 会话只读它判断"现在是不是 OCS2"，不在本地推断状态。
          */
-        void attachModeClient(HumanoidModeClient* client);
+        void setFsmState(FsmState state);
 
         // ---- 只读查询 ----
 
@@ -411,6 +406,18 @@ namespace arms_ros2_control::command::vr
 
         /** @brief 控制器推送模式状态。 */
         void onWbcState(const WbcStateMsg& msg);
+
+        /**
+         * @brief 登记一条"我请求了某个模式，等控制器确认"的期望
+         *
+         * 控制器可能静默拒绝（不支持的模式、没有外部 TF 时强制锁底盘），
+         * 超时未满足会打 WARN 并丢弃，避免"按了没反应却没有任何线索"。
+         * 检查发生在每帧 onWbcState，不额外开定时器。
+         */
+        void expectMode(std::string what,
+                        std::function<bool(const WbcStateMsg&)> satisfied,
+                        std::chrono::milliseconds timeout =
+                            std::chrono::milliseconds(800));
         /** @brief 能力声明（静态）。 */
         void onCapability(const arms_ros2_control_msgs::msg::WbcCapability& msg);
         /** @brief FSM 状态变化后的兜底。 */
@@ -464,6 +471,7 @@ namespace arms_ros2_control::command::vr
         }
 
         bool publishCommand(const std::string& command);
+        void checkExpectation(const WbcStateMsg& msg);
         void updateArmPhase(Side side, int arm_state);
         /**
          * @brief 完成一次单臂恢复
@@ -502,8 +510,20 @@ namespace arms_ros2_control::command::vr
 
         WbcRequester requester_;
         Deps deps_;
-        uint64_t state_token_{0};
-        uint64_t caps_token_{0};
+        FsmState fsm_state_{FsmState::Hold};
+
+        /** 模式命令出口。VR 是 mode_command 的唯一写者。 */
+        rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mode_command_pub_;
+
+        /** 待确认的模式请求（最多一条：同一时刻只可能有一个模式切换在等确认）。 */
+        struct PendingExpectation
+        {
+            std::string what;
+            std::function<bool(const WbcStateMsg&)> satisfied;
+            std::chrono::steady_clock::time_point deadline;
+        };
+        std::optional<PendingExpectation> expectation_;
+
         rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr mirror_latch_;
     };
 

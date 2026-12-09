@@ -31,8 +31,7 @@
 #include <arms_ros2_control_msgs/msg/wbc_current_state.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include "arms_target_manager/marker/MarkerScene.h"
-#include "arms_target_manager/core/FsmClient.h"
-#include "arms_target_manager/core/HumanoidModeClient.h"
+#include "arms_target_manager/core/StateTopics.h"
 #include "arms_target_manager/core/TargetRouter.h"
 
 namespace arms_ros2_control::command
@@ -142,27 +141,12 @@ namespace arms_ros2_control::command
          */
         void setArmVrActive(bool is_left, bool active);
 
-        /**
-         * 接入 FSM 统一入口。
-         *
-         * 接入后本类不再自己订阅 fsm_command 也不再推断状态：
-         * `current_fsm_state_` / `current_controller_state_` 变成为兼容旧代码保留的
-         * 缓存，由 FsmClient 的状态变化回调刷新。
-         */
-        void attachFsmClient(FsmClient* client);
+        /** 当前 FSM 状态（只读；来源是控制器的 fsm_state）。 */
+        [[nodiscard]] FsmState fsmState() const { return fsm_state_; }
 
-        /** 当前 FSM 统一入口（未接入时返回 nullptr）。 */
-        [[nodiscard]] FsmClient* fsmClient() const { return fsm_; }
-
-        /**
-         * 接入 WBC 模式统一入口。
-         *
-         * 接入后本类不再自己订阅 `<controller>/current_state`，
-         * 而是由 HumanoidModeClient 推送；`wbcStateCallback` 的逻辑保持不变。
-         */
-        void attachHumanoidModeClient(HumanoidModeClient* client);
-
-        void wbcStateCallback(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);
+        /** 收到控制器报的 WBC 模式状态。 */
+        void wbcStateCallback(
+            const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);
 
         /**
          * 转发某条通道的实测位姿消息（复用 marker 已有的订阅，不重复建订阅）。
@@ -181,7 +165,10 @@ namespace arms_ros2_control::command
 
         void createPublishersAndSubscribers();
 
-        /** 把 FSM 状态应用到 marker 形态、菜单和可见性（旧 fsmCommandCallback 的动作）。 */
+        /** 收到控制器报的 FSM 状态；只有真的变化才应用。 */
+        void onFsmState(int32_t code);
+
+        /** 把 FSM 状态应用到 marker 形态、菜单和可见性。 */
         void applyFsmState(FsmState state);
 
         [[nodiscard]] bool isBimanualCoupled() const;
@@ -274,16 +261,16 @@ namespace arms_ros2_control::command
         rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr tf_sub_;
         rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr tf_static_sub_;
 
-        mutable std::mutex state_update_mutex_;
-        int32_t current_controller_state_ = 2;
-        std::string current_fsm_state_ = "HOLD";
         std::vector<int32_t> disable_auto_update_states_;
-        // FSM 统一入口。状态变化由它推送，本类不再自行订阅与推断。
-        FsmClient* fsm_{nullptr};
-        uint64_t fsm_observer_token_{0};
-        // WBC 模式统一入口。状态变化由它推送，本类不再自行订阅。
-        HumanoidModeClient* mode_client_{nullptr};
-        uint64_t mode_state_observer_token_{0};
+
+        // FSM：只订阅 fsm_state，不在本地推断状态。
+        rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_state_sub_;
+        FsmState fsm_state_{FsmState::Hold};
+        bool has_fsm_state_{false};
+
+        // WBC 模式：只订阅 current_state，状态由控制器算好。
+        rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr
+            wbc_state_sub_;
 
         int left_arm_state_{1};
         int right_arm_state_{1};

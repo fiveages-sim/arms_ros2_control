@@ -86,14 +86,13 @@ namespace arms_ros2_control::command
         params.manager.publish_rate = node->declare_parameter("publish_rate", 20.0);
         params.manager.marker_update_interval =
             node->declare_parameter("marker_update_interval", 0.05);
-        params.manager.fsm_state_topic =
-            node->declare_parameter("fsm_state_topic", std::string("fsm_state"));
-        params.manager.fsm_command_topic =
-            node->declare_parameter("fsm_command_topic", std::string("fsm_command"));
-        params.manager.wbc_controller_name =
-            node->declare_parameter("wbc_controller_name", std::string("ocs2_wbc_controller"));
-        params.manager.mode_command_topic =
-            node->declare_parameter("mode_command_topic", std::string("mode_command"));
+        // 状态话题名与控制器名不在本文件消费（门面与 VR 装配根各自订阅，
+        // 用 core/StateTopics.h 的 stringParam() 读同一个参数），但必须在这里声明：
+        // 只有声明过的参数才会接受命令行 / YAML 覆盖。
+        node->declare_parameter("fsm_state_topic", std::string("fsm_state"));
+        node->declare_parameter("fsm_command_topic", std::string("fsm_command"));
+        node->declare_parameter("wbc_controller_name", std::string("ocs2_wbc_controller"));
+        node->declare_parameter("mode_command_topic", std::string("mode_command"));
         params.manager.hand_controllers = node->declare_parameter(
             "hand_controllers", std::vector<std::string>());
 
