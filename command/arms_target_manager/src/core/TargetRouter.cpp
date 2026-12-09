@@ -160,7 +160,7 @@ namespace arms_ros2_control::command
         }
 
         const auto now = std::chrono::steady_clock::now();
-        const auto lease = intent.lease.count() > 0 ? intent.lease : st.policy.lease;
+        const auto lease = intent.lease.count() > 0 ? intent.lease : kLease;
         const SourceId previous_owner = ownership_.currentOwner(intent.channel);
 
         const Verdict claimed =
@@ -175,14 +175,14 @@ namespace arms_ros2_control::command
         if (previous_owner != intent.source && intent.source != SourceId::Rviz)
         {
             // 自动控制重新接管：从最后一次实际发出的位置平滑过渡。
-            st.sink.startHandover(st.policy.handover_ramp);
+            st.sink.startHandover(kHandoverRamp);
         }
 
         st.sink.recordCommand(pose);
 
         if (intent.source == SourceId::Rviz)
         {
-            st.sink.holdEcho(st.policy.echo_hold_after_manual);
+            st.sink.holdEcho(kEchoHoldAfterManual);
         }
 
         if (!intent.publish)
@@ -193,10 +193,11 @@ namespace arms_ros2_control::command
         }
 
         PoseTargetSink::Options options;
-        options.stamped = intent.one_shot;
+        // 单次（stamped）发送只经由 publishNow()，submit() 恒走连续目标。
+        options.stamped = false;
         options.manual = intent.source == SourceId::Rviz;
-        options.handover = st.policy.handover_ramp;
-        options.echo_hold = st.policy.echo_hold_after_manual;
+        options.handover = kHandoverRamp;
+        options.echo_hold = kEchoHoldAfterManual;
 
         if (!st.sink.publish(pose, options))
         {
@@ -221,23 +222,12 @@ namespace arms_ros2_control::command
         }
     }
 
-    void TargetRouter::releaseAll(SourceId source)
-    {
-        for (size_t i = 0; i < static_cast<size_t>(Channel::Count); ++i)
-        {
-            release(static_cast<Channel>(i), source);
-        }
-    }
 
     void TargetRouter::setBlocked(Channel channel, SourceId source, bool blocked)
     {
         ownership_.setBlocked(channel, source, blocked);
     }
 
-    bool TargetRouter::isBlocked(Channel channel, SourceId source) const
-    {
-        return ownership_.isBlocked(channel, source);
-    }
 
     bool TargetRouter::canWrite(Channel channel, SourceId source) const
     {
@@ -252,14 +242,14 @@ namespace arms_ros2_control::command
         auto& st = state(channel);
         PoseTargetSink::Options options;
         options.stamped = stamped;
-        options.echo_hold = st.policy.echo_hold_after_manual;
+        options.echo_hold = kEchoHoldAfterManual;
         if (!st.sink.republish(options))
         {
             return false;
         }
         if (ownership_.currentOwner(channel) == SourceId::Rviz)
         {
-            st.sink.holdEcho(st.policy.echo_hold_after_manual);
+            st.sink.holdEcho(kEchoHoldAfterManual);
         }
         return true;
     }
@@ -339,10 +329,6 @@ namespace arms_ros2_control::command
         state(channel).sink.setView(std::move(view));
     }
 
-    void TargetRouter::clearView(Channel channel)
-    {
-        state(channel).sink.clearView();
-    }
 
     bool TargetRouter::refreshViewFromLastCommand(Channel channel)
     {
@@ -362,20 +348,8 @@ namespace arms_ros2_control::command
         }
     }
 
-    std::optional<geometry_msgs::msg::Pose> TargetRouter::lastCommand(Channel channel) const
-    {
-        return state(channel).sink.lastCommand();
-    }
 
-    std::optional<geometry_msgs::msg::Pose> TargetRouter::lastPublished(Channel channel) const
-    {
-        return state(channel).sink.lastPublished();
-    }
 
-    Ownership TargetRouter::ownership(Channel channel) const
-    {
-        return ownership_.ownership(channel, std::chrono::steady_clock::now());
-    }
 
     bool TargetRouter::hasPublisher(Channel channel) const
     {

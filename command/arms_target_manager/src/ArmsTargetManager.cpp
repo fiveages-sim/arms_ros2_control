@@ -157,37 +157,11 @@ namespace arms_ros2_control::command
                 SourceId::ControlInput, active);
         }
     }
-
-        int ArmsTargetManager::getCurrentBodyState() const
-    {
-        return body_state_;
-    }
-
-    int ArmsTargetManager::getCurrentBaseState() const
-    {
-        return base_state_;
-    }
-
-    int ArmsTargetManager::getCurrentBimanualState() const
-    {
-        return bimanual_state_;
-    }
-
-    int ArmsTargetManager::getCurrentLeftArmState() const
-    {
-        return left_arm_state_;
-    }
-
-    int ArmsTargetManager::getCurrentRightArmState() const
-    {
-        return right_arm_state_;
-    }
-
             /**
      * @brief 收到 WBC 模式状态
      *
-     * 更新本地缓存、转给上层注册的回调（VR 靠它做门控），
-     * 并在双臂耦合状态变化时清理 marker 命令冷却。
+     * 更新本地缓存，并在 WBC 状态变化时刷新 marker 显示：
+     * 耦合状态变化要用实测位姿重锚，其余变化只需重建形态。
      */
     void ArmsTargetManager::wbcStateCallback(
         const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg)
@@ -210,11 +184,6 @@ namespace arms_ros2_control::command
         body_state_ = msg->body_state;
         head_state_ = msg->head_state;
         base_state_ = msg->base_state;
-
-        if (wbc_state_callback_)
-        {
-            wbc_state_callback_(msg);
-        }
 
         const bool bimanual_state_changed = (prev_bimanual_state != bimanual_state_);
 
@@ -943,20 +912,11 @@ namespace arms_ros2_control::command
         }
     }
 
-    void ArmsTargetManager::setWbcStateCallback(
-        std::function<void(
-            const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
-            callback)
-    {
-        wbc_state_callback_ = std::move(callback);
-    }
-
     bool ArmsTargetManager::isStateDisabled(int32_t state) const
     {
         return std::find(disable_auto_update_states_.begin(), disable_auto_update_states_.end(), state) !=
             disable_auto_update_states_.end();
     }
-
 
     /**
      * @brief 按增量移动胸部 marker

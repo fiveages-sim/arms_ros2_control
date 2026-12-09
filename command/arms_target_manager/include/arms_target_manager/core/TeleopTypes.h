@@ -7,8 +7,7 @@
 //     SourceId    —— 谁在提交（VR / RViz / 摇杆键盘 / 程序）；
 //     Priority    —— 优先级，数值越大越优先；
 //     Intent      —— 一次提交的全部参数（通道、来源、位姿、坐标系、租约）；
-//     Verdict     —— 提交结果与拒绝原因；
-//     ChannelPolicy —— 每个通道的租约、回显抑制与交接过渡时长。
+//     Verdict     —— 提交结果与拒绝原因。
 //
 // 注意：
 //   这里只放词汇，不包含任何 ROS 调用，也不包含业务逻辑。
@@ -50,7 +49,6 @@ namespace arms_ros2_control::command
         Vr = 1,            // VR 手柄 / 全身骨架
         Rviz = 2,          // RViz 里拖动 marker 或菜单发送
         ControlInput = 3,  // 摇杆 / 键盘的 control_input 速度流
-        External = 4,      // 其它程序化调用（兼容旧接口）
     };
 
     /**
@@ -59,9 +57,8 @@ namespace arms_ros2_control::command
      */
     enum class Priority : uint8_t
     {
-        Low = 10,
         Normal = 20,
-        High = 30,
+        High = 30,   // 手动拖动（Rviz）
     };
 
     /**
@@ -82,7 +79,6 @@ namespace arms_ros2_control::command
         std::string frame;
 
         std::chrono::milliseconds lease{0};
-        bool one_shot{false};
         /** false 表示只更新显示与内部记录，不真的发话题（兼容旧的“仅可视化”调用）。 */
         bool publish{true};
     };
@@ -129,22 +125,12 @@ namespace arms_ros2_control::command
                code == VerdictCode::ManualOverride;
     }
 
-    /** 每个目标通道的策略。默认值与旧实现保持一致。 */
-    struct ChannelPolicy
-    {
-        /** 一次提交默认获得多长的控制权。 */
-        std::chrono::milliseconds lease{500};
-        /** 手动拖动以后，多久之内不接受控制器回传的目标刷新显示。 */
-        std::chrono::milliseconds echo_hold_after_manual{1000};
-        /** 从手动拖动交还给自动控制时的过渡时间。 */
-        std::chrono::milliseconds handover_ramp{400};
-    };
 
-    /** 当前谁在控制某个通道。 */
+    /** 当前谁在控制某个通道。priority 只在 owner 有效时才有意义。 */
     struct Ownership
     {
         SourceId owner{SourceId::None};
-        Priority priority{Priority::Low};
+        Priority priority{Priority::Normal};
         std::chrono::steady_clock::time_point until{};
         bool active{false};
     };

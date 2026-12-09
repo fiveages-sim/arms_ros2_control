@@ -142,13 +142,6 @@ namespace arms_ros2_control::command
          * 允许随时手工干预（跟踪中拖拽会被 VR 下一帧覆盖）。
          */
         void setArmVrActive(bool is_left, bool active);
-        int getCurrentBodyState() const;
-        int getCurrentHeadState() const { return head_state_; }
-        int getCurrentBaseState() const;
-        int getCurrentBimanualState() const;
-        int getCurrentLeftArmState() const;
-        int getCurrentRightArmState() const;
-        const std::string& getCurrentFsmState() const { return current_fsm_state_; }
 
         /**
          * 接入 FSM 统一入口。
@@ -182,11 +175,6 @@ namespace arms_ros2_control::command
             const std::string& armType,
             std::function<void(const geometry_msgs::msg::PoseStamped::ConstSharedPtr&)> callback);
 
-        void setWbcStateCallback(
-            std::function<void(
-                const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
-                callback);
-
 
     private:
         void handleMarkerFeedback(
@@ -212,9 +200,6 @@ namespace arms_ros2_control::command
         /** RViz 交互 marker 的显示场景（服务器、marker、菜单与节流）。 */
         std::unique_ptr<MarkerScene> scene_;
 
-        std::function<void(
-            const arms_ros2_control_msgs::msg::WbcCurrentState::ConstSharedPtr&)>
-            wbc_state_callback_;
         std::unique_ptr<MeasuredPoseBridge> measured_poses_;
 
         /**

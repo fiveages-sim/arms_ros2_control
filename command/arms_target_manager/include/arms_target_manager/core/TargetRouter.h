@@ -83,15 +83,12 @@ namespace arms_ros2_control::command
          * @brief 交还该来源持有的所有通道
          * @param source 交还方（例如 VR 失能时一次性清掉）
          */
-        void releaseAll(SourceId source);
-
         /**
          * @brief 屏蔽或解除屏蔽某个来源对某通道的写入
          *
          * 用于“这条通道现在不该被它写”的场景（例如全身跟踪期间屏蔽速度流）。
          */
         void setBlocked(Channel channel, SourceId source, bool blocked);
-        [[nodiscard]] bool isBlocked(Channel channel, SourceId source) const;
         [[nodiscard]] bool canWrite(Channel channel, SourceId source) const;
 
         // ---- 发送与显示 ----
@@ -126,7 +123,6 @@ namespace arms_ros2_control::command
 
         /** 注册显示回调：目标更新时把位姿交回 marker（marker 自己不发布）。 */
         void setView(Channel channel, PoseTargetSink::ViewFn view);
-        void clearView(Channel channel);
 
         /** 用最近一次命令刷新显示，返回是否真的刷新了。 */
         bool refreshViewFromLastCommand(Channel channel);
@@ -138,12 +134,6 @@ namespace arms_ros2_control::command
 
         // ---- 查询 ----
 
-        /** 最近一次收到的命令位姿（控制坐标系），没有则为空。 */
-        std::optional<geometry_msgs::msg::Pose> lastCommand(Channel channel) const;
-        /** 最近一次真正发出去的位姿（控制坐标系），没有则为空。 */
-        std::optional<geometry_msgs::msg::Pose> lastPublished(Channel channel) const;
-        /** 当前控制权快照（谁在写、租约是否有效）。 */
-        [[nodiscard]] Ownership ownership(Channel channel) const;
         /** 该通道是否已绑定发布器（单臂模式下的右臂为 false）。 */
         [[nodiscard]] bool hasPublisher(Channel channel) const;
 
@@ -151,17 +141,24 @@ namespace arms_ros2_control::command
         [[nodiscard]] const std::string& markerFrame() const { return config_.marker_frame; }
 
     private:
+        // 通道策略。历史上这三个值是 ChannelPolicy 结构体的默认字段，
+        // 但从没有任何配置入口改过它们，因此直接写成常量。
+        /** 一次提交默认获得多长的控制权。 */
+        static constexpr std::chrono::milliseconds kLease{500};
+        /** 手动拖动以后，多久之内不接受控制器回传的目标刷新显示。 */
+        static constexpr std::chrono::milliseconds kEchoHoldAfterManual{1000};
+        /** 从手动拖动交还给自动控制时的过渡时间。 */
+        static constexpr std::chrono::milliseconds kHandoverRamp{400};
+
         struct ChannelState
         {
-            ChannelPolicy policy;
             PoseTargetSink sink;
             std::uint64_t accepted{0};
             std::uint64_t rejected{0};
             const char* last_reason{"ok"};
 
             ChannelState(const Config& config, Channel channel)
-                : policy{}
-                  , sink(config.control_frame, config.marker_frame)
+                : sink(config.control_frame, config.marker_frame)
             {
                 (void)channel;
             }
