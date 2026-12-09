@@ -32,7 +32,6 @@
 #include <nav_msgs/msg/path.hpp>
 #include "arms_target_manager/marker/MarkerScene.h"
 #include "arms_target_manager/core/FsmClient.h"
-#include "arms_target_manager/core/MeasuredPoseBridge.h"
 #include "arms_target_manager/core/HumanoidModeClient.h"
 #include "arms_target_manager/core/TargetRouter.h"
 
@@ -200,17 +199,46 @@ namespace arms_ros2_control::command
         /** RViz 交互 marker 的显示场景（服务器、marker、菜单与节流）。 */
         std::unique_ptr<MarkerScene> scene_;
 
-        std::unique_ptr<MeasuredPoseBridge> measured_poses_;
+        /**
+         * 实测位姿槽位。`*_current_pose` 每条话题只在这里订阅一次，
+         * 同一帧既刷新显示、又缓存给模式边界，也转发给 VR（见 setCurrentPoseCallback）。
+         *
+         * 早先这是独立的 MeasuredPoseBridge 类，但它只有本类一个使用者，
+         * 而本类又要另存一份缓存用于 resetTargetsToMeasured()，等于同一份数据
+         * 存两遍。合进本类后订阅点、缓存与转发都只有一处。
+         */
+        enum class MeasuredSlot : std::size_t
+        {
+            ArmLeft = 0,
+            ArmRight,
+            Body,
+            Head,
+            Count,
+        };
+        static constexpr std::size_t kMeasuredSlotCount =
+            static_cast<std::size_t>(MeasuredSlot::Count);
 
         /**
-         * 最近一帧实测位姿（按 MeasuredSource 索引）。
-         *
-         * 只用于模式边界把目标对齐到“机器人现在在哪”：订阅与分发仍然只有
-         * MeasuredPoseBridge 一处，这里不建新订阅。
+         * @brief 为某个槽位建立订阅
+         * @param slot 槽位
+         * @param topic 实测位姿话题
          */
-        std::array<std::optional<geometry_msgs::msg::PoseStamped>,
-                   kMeasuredSourceCount>
+        void subscribeMeasured(MeasuredSlot slot, const std::string& topic);
+
+        /** 最近一帧实测位姿，按 MeasuredSlot 索引；未收到时为 nullopt。 */
+        std::array<std::optional<geometry_msgs::msg::PoseStamped>, kMeasuredSlotCount>
             measured_{};
+
+        /** 实测位姿的订阅。必须持住，否则 create_subscription 的返回值析构即退订。 */
+        std::array<rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr,
+                   kMeasuredSlotCount>
+            measured_subscriptions_{};
+
+        /** 实测位姿的外部转发（VR 用），由 setCurrentPoseCallback 注册。 */
+        std::array<std::function<void(
+                       const geometry_msgs::msg::PoseStamped::ConstSharedPtr&)>,
+                   kMeasuredSlotCount>
+            measured_forward_{};
 
         // 目标汇聚：所有输入源都提交到 router_，由它决定谁在写、写什么、何时显示。
         std::unique_ptr<TargetRouter> router_;

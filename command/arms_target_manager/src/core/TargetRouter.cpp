@@ -109,7 +109,7 @@ namespace arms_ros2_control::command
             std::chrono::milliseconds(100),
             [this]()
             {
-                ownership_.expire(std::chrono::steady_clock::now());
+                expireArbiters(std::chrono::steady_clock::now());
             });
 
         RCLCPP_INFO(
@@ -161,10 +161,10 @@ namespace arms_ros2_control::command
 
         const auto now = std::chrono::steady_clock::now();
         const auto lease = intent.lease.count() > 0 ? intent.lease : kLease;
-        const SourceId previous_owner = ownership_.currentOwner(intent.channel);
+        const SourceId previous_owner = currentOwner(intent.channel);
 
         const Verdict claimed =
-            ownership_.claim(intent.channel, intent.source, intent.priority, lease, now);
+            claim(intent.channel, intent.source, intent.priority, lease, now);
         if (!claimed.accepted)
         {
             st.rejected++;
@@ -213,8 +213,12 @@ namespace arms_ros2_control::command
 
     void TargetRouter::release(Channel channel, SourceId source)
     {
-        const bool was_owner = ownership_.currentOwner(channel) == source;
-        ownership_.release(channel, source);
+        const bool was_owner = currentOwner(channel) == source;
+        if (was_owner)
+        {
+            arbiter(channel).owner = SourceId::None;
+            arbiter(channel).until = std::chrono::steady_clock::time_point{};
+        }
         if (was_owner)
         {
             // 显式交还后不再保留这条来源的旧目标，避免菜单发到过期值。
@@ -225,13 +229,115 @@ namespace arms_ros2_control::command
 
     void TargetRouter::setBlocked(Channel channel, SourceId source, bool blocked)
     {
-        ownership_.setBlocked(channel, source, blocked);
+        auto& a = arbiter(channel);
+        const std::uint8_t mask = static_cast<std::uint8_t>(1u << static_cast<std::uint8_t>(source));
+        if (blocked)
+        {
+            a.blocked_mask |= mask;
+            // 屏蔽掉当前持有者时同时收回控制权，否则它还能继续写。
+            if (a.owner == source)
+            {
+                a.owner = SourceId::None;
+                a.until = std::chrono::steady_clock::time_point{};
+            }
+        }
+        else
+        {
+            a.blocked_mask &= static_cast<std::uint8_t>(~mask);
+        }
     }
 
 
     bool TargetRouter::canWrite(Channel channel, SourceId source) const
     {
-        return ownership_.canWrite(channel, source, std::chrono::steady_clock::now());
+const auto now = std::chrono::steady_clock::now();
+        if (blocked(channel, source))
+        {
+            return false;
+        }
+        const auto& a = arbiter(channel);
+        if (a.owner == SourceId::None || now >= a.until)
+        {
+            return true;
+        }
+        return a.owner == source;
+    }
+
+    /**
+     * @brief 申请（或续期）某通道的控制权
+     *
+     * 同级已被别人占着时返回 Busy；对方优先级更高时返回 LowerPriority
+     * （对方是手动拖动时额外区分为 ManualOverride，便于上层提示）。
+     */
+    Verdict TargetRouter::claim(Channel channel, SourceId source, Priority priority,
+                                std::chrono::milliseconds lease,
+                                std::chrono::steady_clock::time_point now)
+    {
+        if (source == SourceId::None)
+        {
+            return {false, VerdictCode::NoSource, "no_source"};
+        }
+        if (blocked(channel, source))
+        {
+            return {false, VerdictCode::Blocked, "blocked"};
+        }
+
+        auto& a = arbiter(channel);
+        if (a.owner != SourceId::None && now >= a.until)
+        {
+            // 只清持有信息，不动屏蔽掩码。
+            a.owner = SourceId::None;
+            a.until = std::chrono::steady_clock::time_point{};
+        }
+
+        if (a.owner != SourceId::None && a.owner != source)
+        {
+            const auto incoming = static_cast<std::uint8_t>(priority);
+            const auto current = static_cast<std::uint8_t>(a.priority);
+            if (incoming < current)
+            {
+                const bool manual = current == static_cast<std::uint8_t>(Priority::High);
+                return {false,
+                        manual ? VerdictCode::ManualOverride : VerdictCode::LowerPriority,
+                        manual ? "manual_override" : "lower_priority"};
+            }
+            if (incoming == current)
+            {
+                return {false, VerdictCode::Busy, "busy"};
+            }
+        }
+
+        a.owner = source;
+        a.priority = priority;
+        a.until = now + lease;
+        return {true, VerdictCode::Ok, "ok"};
+    }
+
+    bool TargetRouter::blocked(Channel channel, SourceId source) const
+    {
+        const std::uint8_t mask =
+            static_cast<std::uint8_t>(1u << static_cast<std::uint8_t>(source));
+        return (arbiter(channel).blocked_mask & mask) != 0;
+    }
+
+    SourceId TargetRouter::currentOwner(Channel channel) const
+    {
+        return arbiter(channel).owner;
+    }
+
+    bool TargetRouter::expireArbiters(std::chrono::steady_clock::time_point now)
+    {
+        bool changed = false;
+        for (auto& a : arbiters_)
+        {
+            if (a.owner != SourceId::None && now >= a.until)
+            {
+                a.owner = SourceId::None;
+                a.until = std::chrono::steady_clock::time_point{};
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     /**
@@ -247,7 +353,7 @@ namespace arms_ros2_control::command
         {
             return false;
         }
-        if (ownership_.currentOwner(channel) == SourceId::Rviz)
+        if (currentOwner(channel) == SourceId::Rviz)
         {
             st.sink.holdEcho(kEchoHoldAfterManual);
         }

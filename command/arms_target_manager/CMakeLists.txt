@@ -38,10 +38,8 @@ add_library(${PROJECT_NAME} SHARED
         src/NodeParams.cpp
         # core：与具体设备无关的公共能力
         src/core/TargetRouter.cpp
-        src/core/ChannelOwnership.cpp
         src/core/InputHub.cpp
         src/core/PoseTargetSink.cpp
-        src/core/MeasuredPoseBridge.cpp
         src/core/HandCommandBus.cpp
         src/core/FsmClient.cpp
         src/core/HumanoidModeClient.cpp

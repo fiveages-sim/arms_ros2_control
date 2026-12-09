@@ -126,13 +126,5 @@ namespace arms_ros2_control::command
     }
 
 
-    /** 当前谁在控制某个通道。priority 只在 owner 有效时才有意义。 */
-    struct Ownership
-    {
-        SourceId owner{SourceId::None};
-        Priority priority{Priority::Normal};
-        std::chrono::steady_clock::time_point until{};
-        bool active{false};
-    };
 
 } // namespace arms_ros2_control::command

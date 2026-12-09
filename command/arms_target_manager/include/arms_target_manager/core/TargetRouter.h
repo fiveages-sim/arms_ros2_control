@@ -4,8 +4,8 @@
 // 所有输入源（VR、RViz 拖拽、摇杆/键盘、程序调用）都只提交 Intent，
 // 由这里决定“谁可以写”“写到哪里”“什么时候显示”。
 //
-// 内部由三块拼成，各自只有一件事：
-//   ChannelOwnership  谁在写、还能写多久
+// 内部由两块拼成，各自只有一件事：
+//   ChannelArbiter    谁在写、还能写多久（本文件内的一个结构体）
 //   PoseTargetSink    怎么发、怎么显示、怎么平滑
 //   本类              把两者串起来，并处理双臂合成与状态报告
 //
@@ -23,7 +23,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <tf2_ros/buffer.hpp>
 
-#include "arms_target_manager/core/ChannelOwnership.h"
 #include "arms_target_manager/core/PoseTargetSink.h"
 #include "arms_target_manager/core/TeleopTypes.h"
 
@@ -170,6 +169,52 @@ namespace arms_ros2_control::command
             return channels_[static_cast<size_t>(channel)];
         }
 
+        // ---- 控制权仲裁 ----
+        //
+        // 早先这是一个独立的 ChannelOwnership 类，但它只有本类一个使用者，
+        // 加一层纯转发的 API 并没有换来任何可替换性。规则本身只有三条：
+        //   ① Rviz(High) 可以抢占一切；同级之间不允许互相抢占；
+        //   ② 租约到期自动交还，因此"停止下发"就等于交还，不需要显式 release；
+        //   ③ 某个来源可以被硬屏蔽（当前只有 control_input 速度流用它）。
+        // 被屏蔽的来源用位掩码记录：比 map<SourceId,bool> 省掉动态分配，
+        // 也避免"每个通道一个空 map"的隐式成本。
+
+        /** 每条通道的仲裁记录。 */
+        struct Arbiter
+        {
+            SourceId owner{SourceId::None};
+            Priority priority{Priority::Normal};
+            std::chrono::steady_clock::time_point until{};
+            /** 被屏蔽的来源位掩码（按 SourceId 取值做位）。 */
+            std::uint8_t blocked_mask{0};
+        };
+
+        Arbiter& arbiter(Channel channel)
+        {
+            return arbiters_[static_cast<size_t>(channel)];
+        }
+        const Arbiter& arbiter(Channel channel) const
+        {
+            return arbiters_[static_cast<size_t>(channel)];
+        }
+
+        /**
+         * @brief 申请（或续期）某通道的控制权
+         * @return 被拒时 Verdict 说明原因；被接受时 accepted=true
+         */
+        Verdict claim(Channel channel, SourceId source, Priority priority,
+                      std::chrono::milliseconds lease,
+                      std::chrono::steady_clock::time_point now);
+
+        /** 该来源是否被屏在通道外（不区分它是不是当前持有者）。 */
+        [[nodiscard]] bool blocked(Channel channel, SourceId source) const;
+
+        /** 当前持有者；租约过期后仍返回旧值，用于判断"是否发生了交接"。 */
+        [[nodiscard]] SourceId currentOwner(Channel channel) const;
+
+        /** 回收所有已过期的控制权，返回是否有变化。 */
+        bool expireArbiters(std::chrono::steady_clock::time_point now);
+
         bool transformBetween(const geometry_msgs::msg::Pose& pose,
                               const std::string& from,
                               const std::string& to,
@@ -181,7 +226,7 @@ namespace arms_ros2_control::command
         Config config_;
 
         std::array<ChannelState, static_cast<size_t>(Channel::Count)> channels_;
-        ChannelOwnership ownership_;
+        std::array<Arbiter, static_cast<size_t>(Channel::Count)> arbiters_;
 
         rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr dual_publisher_;
         rclcpp::TimerBase::SharedPtr expiry_timer_;

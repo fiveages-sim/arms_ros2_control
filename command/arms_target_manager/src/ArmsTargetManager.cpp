@@ -282,70 +282,16 @@ namespace arms_ros2_control::command
             node_, tf_buffer_, marker_fixed_frame_, dual_arm_mode_,
             marker_update_interval_, std::move(scene_ports));
 
-        // 实测位姿只订阅一次：显示刷新与 VR 控制基准共用同一帧。
-        measured_poses_ = std::make_unique<MeasuredPoseBridge>(node_);
-        measured_poses_->subscribe(MeasuredSource::ArmLeft, "left_current_pose");
+        // 实测位姿每条话题只订阅一次：显示刷新、模式边界缓存与 VR 转发共用同一帧。
+        subscribeMeasured(MeasuredSlot::ArmLeft, "left_current_pose");
         if (dual_arm_mode_)
         {
-            measured_poses_->subscribe(MeasuredSource::ArmRight, "right_current_pose");
+            subscribeMeasured(MeasuredSlot::ArmRight, "right_current_pose");
         }
-        measured_poses_->subscribe(MeasuredSource::Body, "body_current_pose");
+        subscribeMeasured(MeasuredSlot::Body, "body_current_pose");
         // 头部实测位姿只用于模式边界的期望位姿对齐（进入 OCS2 时把“期望”拉回实测）。
-        // VR 侧另有一条订阅喂 InputHub，两条互不影响：这里不参与任何映射计算。
-        measured_poses_->subscribe(MeasuredSource::Head, "head_current_pose");
-        measured_poses_->addCallback(
-            MeasuredSource::ArmLeft,
-            [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
-            {
-                if (msg)
-                {
-                    // 缓存一帧供模式边界对齐用（显示仍由 scene_ 负责，互不影响）。
-                    measured_[measuredIndex(MeasuredSource::ArmLeft)] = *msg;
-                }
-                if (scene_)
-                {
-                    scene_->updateArmFromMeasured(true, msg);
-                }
-            });
-        if (dual_arm_mode_)
-        {
-            measured_poses_->addCallback(
-                MeasuredSource::ArmRight,
-                [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
-                {
-                    if (msg)
-                    {
-                        measured_[measuredIndex(MeasuredSource::ArmRight)] = *msg;
-                    }
-                    if (scene_)
-                    {
-                        scene_->updateArmFromMeasured(false, msg);
-                    }
-                });
-        }
-        measured_poses_->addCallback(
-            MeasuredSource::Body,
-            [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
-            {
-                if (msg)
-                {
-                    measured_[measuredIndex(MeasuredSource::Body)] = *msg;
-                }
-                if (scene_)
-                {
-                    scene_->updateBodyFromMeasured(msg);
-                }
-            });
-        measured_poses_->addCallback(
-            MeasuredSource::Head,
-            [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
-            {
-                if (msg)
-                {
-                    // 只缓存，不改显示：头部 marker 的位姿由 sink 的回显/预览决定。
-                    measured_[measuredIndex(MeasuredSource::Head)] = *msg;
-                }
-            });
+        // VR 侧另有一条订阅喂 InputHub（vr::DeviceInput），两条互不影响。
+        subscribeMeasured(MeasuredSlot::Head, "head_current_pose");
 
         // 显示层只负责“把目标画出来”，发布与回显规则都在 router_ 里。
         router_->setView(Channel::ArmLeft,
@@ -861,9 +807,9 @@ namespace arms_ros2_control::command
         }
 
         int synced = 0;
-        const auto apply = [this, &synced](Channel channel, MeasuredSource source)
+        const auto apply = [this, &synced](Channel channel, MeasuredSlot slot)
         {
-            const auto& measured = measured_[measuredIndex(source)];
+            const auto& measured = measured_[static_cast<std::size_t>(slot)];
             if (!measured)
             {
                 return;
@@ -873,13 +819,13 @@ namespace arms_ros2_control::command
                 ++synced;
             }
         };
-        apply(Channel::ArmLeft, MeasuredSource::ArmLeft);
+        apply(Channel::ArmLeft, MeasuredSlot::ArmLeft);
         if (dual_arm_mode_)
         {
-            apply(Channel::ArmRight, MeasuredSource::ArmRight);
+            apply(Channel::ArmRight, MeasuredSlot::ArmRight);
         }
-        apply(Channel::Body, MeasuredSource::Body);
-        apply(Channel::Head, MeasuredSource::Head);
+        apply(Channel::Body, MeasuredSlot::Body);
+        apply(Channel::Head, MeasuredSlot::Head);
 
         if (synced == 0 && scene_)
         {
@@ -894,22 +840,89 @@ namespace arms_ros2_control::command
         const std::string& armType,
         std::function<void(const geometry_msgs::msg::PoseStamped::ConstSharedPtr&)> callback)
     {
-        if (!measured_poses_)
-        {
-            return;
-        }
+        std::optional<MeasuredSlot> slot;
         if (armType == "left")
         {
-            measured_poses_->addCallback(MeasuredSource::ArmLeft, std::move(callback));
+            slot = MeasuredSlot::ArmLeft;
         }
         else if (armType == "right" && dual_arm_mode_)
         {
-            measured_poses_->addCallback(MeasuredSource::ArmRight, std::move(callback));
+            slot = MeasuredSlot::ArmRight;
         }
         else if (armType == "body")
         {
-            measured_poses_->addCallback(MeasuredSource::Body, std::move(callback));
+            slot = MeasuredSlot::Body;
         }
+        if (!slot || !callback)
+        {
+            return;
+        }
+
+        const std::size_t index = static_cast<std::size_t>(*slot);
+        measured_forward_[index] = std::move(callback);
+
+        // 晚注册：已经有缓存帧时立刻回放一次，否则消费者要等下一帧才有数据。
+        if (measured_[index])
+        {
+            measured_forward_[index](
+                std::make_shared<geometry_msgs::msg::PoseStamped>(*measured_[index]));
+        }
+    }
+
+    /**
+     * @brief 为某个槽位建立实测位姿订阅
+     *
+     * 一帧到达时做三件事，顺序固定：先缓存（模式边界要用），再刷新显示
+     * （显示有自己的 30 Hz 节流），最后转发给外部（VR 需要每一帧）。
+     */
+    void ArmsTargetManager::subscribeMeasured(MeasuredSlot slot,
+                                              const std::string& topic)
+    {
+        const std::size_t index = static_cast<std::size_t>(slot);
+        if (topic.empty() || measured_subscriptions_[index])
+        {
+            return;
+        }
+
+        measured_subscriptions_[index] =
+            node_->create_subscription<geometry_msgs::msg::PoseStamped>(
+                topic, 10,
+                [this, slot](const geometry_msgs::msg::PoseStamped::ConstSharedPtr msg)
+                {
+                    if (!msg)
+                    {
+                        return;
+                    }
+                    const std::size_t i = static_cast<std::size_t>(slot);
+                    measured_[i] = *msg;
+
+                    if (scene_)
+                    {
+                        switch (slot)
+                        {
+                            case MeasuredSlot::ArmLeft:
+                                scene_->updateArmFromMeasured(true, msg);
+                                break;
+                            case MeasuredSlot::ArmRight:
+                                scene_->updateArmFromMeasured(false, msg);
+                                break;
+                            case MeasuredSlot::Body:
+                                scene_->updateBodyFromMeasured(msg);
+                                break;
+                            case MeasuredSlot::Head:
+                            case MeasuredSlot::Count:
+                                // 头部只缓存：marker 位姿由 sink 的回显/预览决定。
+                                break;
+                        }
+                    }
+
+                    if (measured_forward_[i])
+                    {
+                        measured_forward_[i](msg);
+                    }
+                });
+
+        RCLCPP_INFO(node_->get_logger(), "🕹️ 实测位姿订阅：%s", topic.c_str());
     }
 
     bool ArmsTargetManager::isStateDisabled(int32_t state) const
