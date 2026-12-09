@@ -4,7 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <iostream>
+#include <rclcpp/rclcpp.hpp>
 
 namespace arms_controller_common
 {
@@ -150,7 +150,8 @@ void TrajectoryRecorder::writeCsv(const std::string& path, const std::vector<Tra
     std::ofstream f(path);
     if (!f.is_open())
     {
-        std::cerr << "[TrajectoryRecorder] failed to open CSV for write: " << path << std::endl;
+        RCLCPP_ERROR(rclcpp::get_logger("trajectory_recorder"),
+                     "Failed to open CSV for write: %s", path.c_str());
         return;
     }
     f << "timestamp_sec,timestamp_nanosec,position_x,position_y,position_z,"
@@ -173,8 +174,8 @@ void TrajectoryRecorder::flushToDiskLocked()
     std::filesystem::create_directories(out_dir_, ec);
     if (ec)
     {
-        std::cerr << "[TrajectoryRecorder] failed to create directory: " << out_dir_
-                  << " (" << ec.message() << ")" << std::endl;
+        RCLCPP_ERROR(rclcpp::get_logger("trajectory_recorder"),
+                     "Failed to create directory: %s (%s)", out_dir_.c_str(), ec.message().c_str());
         return;
     }
     if (!cal_left_.empty())

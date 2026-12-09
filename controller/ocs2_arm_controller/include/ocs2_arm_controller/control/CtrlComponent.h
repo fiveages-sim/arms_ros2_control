@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <ocs2_controller_common/logging/Ros2LogBridge.h>
 #include <ocs2_controller_common/reference/HomeJointReferenceManager.h>
 #include <ocs2_controller_common/reference/PoseBasedReferenceManager.h>
 #include <ocs2_controller_common/rt/RtCycleTiming.h>
@@ -119,6 +120,7 @@ namespace ocs2::mobile_manipulator
                 auto_declare("right_ee_frame", info_frames.eeFrame1);
             const bool recompile_libraries = auto_declare(
                 "recompile_libraries", info_frames.recompileLibraries.value_or(true));
+            controller_common::installRos2LogSink();
             FrameOverrides frame_overrides;
             frame_overrides.baseFrame = base_frame;
             frame_overrides.eeFrame = left_ee_frame;

@@ -136,6 +136,13 @@ namespace ocs2::controller_common
             if (q1.norm() < 1e-9) q1 = q0; else q1.normalize();
             return 2.0 * std::acos(std::clamp(std::abs(q0.dot(q1)), 0.0, 1.0));
         }
+
+        bool isZeroTwist(const geometry_msgs::msg::Twist& twist)
+        {
+            return std::abs(twist.linear.x) < 1e-9 && std::abs(twist.linear.y) < 1e-9 &&
+                   std::abs(twist.linear.z) < 1e-9 && std::abs(twist.angular.x) < 1e-9 &&
+                   std::abs(twist.angular.y) < 1e-9 && std::abs(twist.angular.z) < 1e-9;
+        }
     } // namespace
 
     PoseBasedReferenceManager::PoseBasedReferenceManager(
@@ -178,6 +185,8 @@ namespace ocs2::controller_common
         {
             left_twist_active_ = false;
             right_twist_active_ = false;
+            body_twist_active_ = false;
+            head_twist_active_ = false;
         }
     }
 
@@ -290,6 +299,10 @@ namespace ocs2::controller_common
             "left_target/twist", 1,
             [this](const geometry_msgs::msg::Twist::SharedPtr msg) { leftTwistCallback(msg); });
 
+        left_twist_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+            "left_target/twist/stamped", 1,
+            [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) { leftTwistStampedCallback(msg); });
+
         left_relative_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
             "left_target/relative", 1,
             [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) { leftRelativeCallback(msg); });
@@ -308,6 +321,10 @@ namespace ocs2::controller_common
             right_twist_subscriber_ = node->create_subscription<geometry_msgs::msg::Twist>(
                 "right_target/twist", 1,
                 [this](const geometry_msgs::msg::Twist::SharedPtr msg) { rightTwistCallback(msg); });
+
+            right_twist_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "right_target/twist/stamped", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) { rightTwistStampedCallback(msg); });
 
             right_relative_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
                 "right_target/relative", 1,
@@ -420,11 +437,31 @@ namespace ocs2::controller_common
                 [this](const geometry_msgs::msg::Twist::SharedPtr msg) {
                     bodyTwistCallback(msg);
                 });
+            body_twist_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "body_target/twist/stamped", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
+                    bodyTwistStampedCallback(msg);
+                });
         }
         if (target_context_.head_target_enabled)
         {
             head_target_publisher_ = node->create_publisher<geometry_msgs::msg::PoseStamped>(
                 "head_current_target", 1);
+            head_relative_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "head_target/relative", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
+                    headRelativeCallback(msg);
+                });
+            head_twist_subscriber_ = node->create_subscription<geometry_msgs::msg::Twist>(
+                "head_target/twist", 1,
+                [this](const geometry_msgs::msg::Twist::SharedPtr msg) {
+                    headTwistCallback(msg);
+                });
+            head_twist_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "head_target/twist/stamped", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
+                    headTwistStampedCallback(msg);
+                });
         }
     }
 
@@ -833,6 +870,8 @@ namespace ocs2::controller_common
         }
 
         const vector_t previous_body_target_state = body_pose_7_xyzw_;
+        body_twist_active_ = false;
+        body_latched_twist_ = geometry_msgs::msg::Twist{};
         body_pose_7_xyzw_ = body_pose_xyzw_7.head<7>();
 
         if (update_target_trajectory)
@@ -856,6 +895,8 @@ namespace ocs2::controller_common
         {
             return;
         }
+        head_twist_active_ = false;
+        head_latched_twist_ = geometry_msgs::msg::Twist{};
         head_pose_7_xyzw_ = head_pose_xyzw_7.head<7>();
         const double t = current_observation_.time;
         resetArmReferenceBuffer(head_reference_buffer_, head_pose_7_xyzw_, t);
@@ -1640,6 +1681,15 @@ namespace ocs2::controller_common
                 body_latched_twist_ = geometry_msgs::msg::Twist{};
             }
         }
+        if (head_twist_active_)
+        {
+            const double age = std::chrono::duration<double>(now - head_twist_stamp_).count();
+            if (age > kTwistTimeoutSec_)
+            {
+                head_twist_active_ = false;
+                head_latched_twist_ = geometry_msgs::msg::Twist{};
+            }
+        }
     }
 
     void PoseBasedReferenceManager::integrateLatchedTwists(double dt)
@@ -1687,6 +1737,12 @@ namespace ocs2::controller_common
             body_pose_7_xyzw_ = integrateTwistVelocity(body_pose_7_xyzw_, body_latched_twist_, dt);
             updated = true;
         }
+        if (head_twist_active_ && target_context_.head_target_enabled)
+        {
+            resetArmReferenceBuffer(head_reference_buffer_, head_pose_7_xyzw_, t);
+            head_pose_7_xyzw_ = integrateTwistVelocity(head_pose_7_xyzw_, head_latched_twist_, dt);
+            updated = true;
+        }
         if (updated)
         {
             if (anyReferenceBufferActive(t))
@@ -1699,6 +1755,42 @@ namespace ocs2::controller_common
             }
             publishCurrentTargets();
         }
+    }
+
+    void PoseBasedReferenceManager::latchLeftTwist(
+        const geometry_msgs::msg::Twist& twist_base)
+    {
+        left_latched_twist_ = twist_base;
+        left_twist_stamp_ = std::chrono::steady_clock::now();
+        left_twist_active_ = !isZeroTwist(twist_base);
+        if (left_twist_active_)
+        {
+            markLeftCouplingCommand();
+        }
+    }
+
+    void PoseBasedReferenceManager::latchRightTwist(
+        const geometry_msgs::msg::Twist& twist_base)
+    {
+        right_latched_twist_ = twist_base;
+        right_twist_stamp_ = std::chrono::steady_clock::now();
+        right_twist_active_ = !isZeroTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::latchBodyTwist(
+        const geometry_msgs::msg::Twist& twist_base)
+    {
+        body_latched_twist_ = twist_base;
+        body_twist_stamp_ = std::chrono::steady_clock::now();
+        body_twist_active_ = !isZeroTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::latchHeadTwist(
+        const geometry_msgs::msg::Twist& twist_base)
+    {
+        head_latched_twist_ = twist_base;
+        head_twist_stamp_ = std::chrono::steady_clock::now();
+        head_twist_active_ = !isZeroTwist(twist_base);
     }
 
     void PoseBasedReferenceManager::leftTwistCallback(
@@ -1716,17 +1808,7 @@ namespace ocs2::controller_common
             warnBlockedArmExternalCommand(true);
             return;
         }
-        left_latched_twist_ = *msg;
-        left_twist_stamp_ = std::chrono::steady_clock::now();
-        const bool is_zero =
-            std::abs(msg->linear.x) < 1e-9 && std::abs(msg->linear.y) < 1e-9 &&
-            std::abs(msg->linear.z) < 1e-9 && std::abs(msg->angular.x) < 1e-9 &&
-            std::abs(msg->angular.y) < 1e-9 && std::abs(msg->angular.z) < 1e-9;
-        left_twist_active_ = !is_zero;
-        if (left_twist_active_)
-        {
-            markLeftCouplingCommand();
-        }
+        latchLeftTwist(*msg);
     }
 
     void PoseBasedReferenceManager::rightTwistCallback(
@@ -1744,29 +1826,107 @@ namespace ocs2::controller_common
             warnBlockedArmExternalCommand(false);
             return;
         }
-        right_latched_twist_ = *msg;
-        right_twist_stamp_ = std::chrono::steady_clock::now();
-        const bool is_zero =
-            std::abs(msg->linear.x) < 1e-9 && std::abs(msg->linear.y) < 1e-9 &&
-            std::abs(msg->linear.z) < 1e-9 && std::abs(msg->angular.x) < 1e-9 &&
-            std::abs(msg->angular.y) < 1e-9 && std::abs(msg->angular.z) < 1e-9;
-        right_twist_active_ = !is_zero;
+        latchRightTwist(*msg);
     }
 
     void PoseBasedReferenceManager::bodyTwistCallback(
         const geometry_msgs::msg::Twist::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets() || !target_context_.body_target_enabled)
         {
             return;
         }
-        body_latched_twist_ = *msg;
-        body_twist_stamp_ = std::chrono::steady_clock::now();
-        const bool is_zero =
-            std::abs(msg->linear.x) < 1e-9 && std::abs(msg->linear.y) < 1e-9 &&
-            std::abs(msg->linear.z) < 1e-9 && std::abs(msg->angular.x) < 1e-9 &&
-            std::abs(msg->angular.y) < 1e-9 && std::abs(msg->angular.z) < 1e-9;
-        body_twist_active_ = !is_zero;
+        latchBodyTwist(*msg);
+    }
+
+    void PoseBasedReferenceManager::headTwistCallback(
+        const geometry_msgs::msg::Twist::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.head_target_enabled)
+        {
+            return;
+        }
+        latchHeadTwist(*msg);
+    }
+
+    void PoseBasedReferenceManager::leftTwistStampedCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        if (!armExternalCommandAllowed(true))
+        {
+            left_twist_active_ = false;
+            left_latched_twist_ = geometry_msgs::msg::Twist{};
+            warnBlockedArmExternalCommand(true);
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        latchLeftTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::rightTwistStampedCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        if (!armExternalCommandAllowed(false))
+        {
+            right_twist_active_ = false;
+            right_latched_twist_ = geometry_msgs::msg::Twist{};
+            warnBlockedArmExternalCommand(false);
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        latchRightTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::bodyTwistStampedCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.body_target_enabled)
+        {
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        latchBodyTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::headTwistStampedCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.head_target_enabled)
+        {
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        latchHeadTwist(twist_base);
     }
 
     bool PoseBasedReferenceManager::twistStampedToBaseTwist(
@@ -1780,7 +1940,7 @@ namespace ocs2::controller_common
         }
         if (!tf_buffer_)
         {
-            RCLCPP_WARN(logger_, "Cannot transform relative twist from %s: TF buffer unavailable",
+            RCLCPP_WARN(logger_, "Cannot transform stamped twist from %s: TF buffer unavailable",
                         msg.header.frame_id.c_str());
             return false;
         }
@@ -1802,7 +1962,7 @@ namespace ocs2::controller_common
         }
         catch (const tf2::TransformException& ex)
         {
-            RCLCPP_WARN(logger_, "Cannot transform relative twist from %s to %s: %s",
+            RCLCPP_WARN(logger_, "Cannot transform stamped twist from %s to %s: %s",
                         msg.header.frame_id.c_str(), base_frame_.c_str(), ex.what());
             return false;
         }
@@ -1845,7 +2005,8 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::bodyRelativeCallback(
         const geometry_msgs::msg::TwistStamped::SharedPtr msg)
     {
-        if (!shouldAcceptExternalTargets())
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.body_target_enabled)
         {
             return;
         }
@@ -1856,6 +2017,23 @@ namespace ocs2::controller_common
         }
         const vector_t goal = composeTwistDelta(body_pose_7_xyzw_, twist_base);
         applyBodyAbsoluteTarget(goal, true);
+    }
+
+    void PoseBasedReferenceManager::headRelativeCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.head_target_enabled)
+        {
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        const vector_t goal = composeTwistDelta(head_pose_7_xyzw_, twist_base);
+        applyHeadAbsoluteTarget(goal, true);
     }
 
     void PoseBasedReferenceManager::leftPoseStampedPoseCallback(

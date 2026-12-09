@@ -44,15 +44,20 @@ ros2 launch ocs2_arm_controller demo.launch.py robot:=cr5
 | `left_target` | `geometry_msgs/Pose` | 立即绝对 | VR / marker 连续 |
 | `left_target/stamped` | `geometry_msgs/PoseStamped` | 绝对 **moveL**；`frame_id` 非 base 则 TF→base | RViz 绝对 |
 | `left_target/twist` | `geometry_msgs/Twist` | **速度流**（m/s、rad/s），latch + `dt` 积分 | **手柄 / VR 臂摇杆** |
+| `left_target/twist/stamped` | `geometry_msgs/TwistStamped` | 带坐标系**速度流**（m/s、rad/s），回调 TF→base + latch + `dt` 积分 | **Python API / 按末端或指定系速度控制** |
 | `left_target/relative` | `geometry_msgs/TwistStamped` | **一次相对位移**（m、rad）+ moveL；`frame_id` 选坐标系 | **RViz 相对基座/末端** |
 | `left_current_target` | `PoseStamped` | 当前指令目标反馈（`frame_id`=base） | RViz / 可视化 |
 | `body_target` | `geometry_msgs/Pose` | 立即绝对（需 `body_target_enabled`） | VR / marker |
 | `body_target/stamped` | `geometry_msgs/PoseStamped` | 绝对 **moveL** | RViz 身体绝对（TRACKING） |
 | `body_target/twist` | `geometry_msgs/Twist` | **速度流**（m/s、rad/s），latch + `dt` 积分 | **VR BODY_TRACKING 摇杆** |
+| `body_target/twist/stamped` | `geometry_msgs/TwistStamped` | 带坐标系身体**速度流**（m/s、rad/s），回调 TF→base + latch + `dt` 积分 | **按 `body_frame` 等指定系身体速度控制** |
 | `body_target/relative` | `geometry_msgs/TwistStamped` | **一次相对位移** + moveL；`frame_id`=base/`body_frame` | **RViz 相对基座/身体** |
 | `body_current_target` | `PoseStamped` | 身体当前指令目标反馈 | RViz / marker |
 | `head_target` | `geometry_msgs/Pose` | WBC Head 6D 最终目标连续更新 | full-body Head marker |
 | `head_target/stamped` | `geometry_msgs/PoseStamped` | WBC Head 6D 插值目标 | full-body Head marker 单次发送 |
+| `head_target/twist` | `geometry_msgs/Twist` | 头部**速度流**（m/s、rad/s），latch + `dt` 积分 | **连续头部速度控制** |
+| `head_target/twist/stamped` | `geometry_msgs/TwistStamped` | 带坐标系头部**速度流**（m/s、rad/s），回调 TF→base + latch + `dt` 积分 | **按 `head_frame` 等指定系头部速度控制** |
+| `head_target/relative` | `geometry_msgs/TwistStamped` | **一次相对位移** + moveL；`frame_id` 选坐标系 | **头部笛卡尔相对点动** |
 | `head_current_target` | `geometry_msgs/PoseStamped` | WBC Head 最终目标回写；本节点只订阅 | Head marker |
 
 **MOVEJ 下同一 stamped 话题**：`PoseBasedReferenceManager` 是 `left/right/dual_target/stamped` 与 TF buffer 的唯一持有者。FSM 为 OCS2 时写入参考缓冲；非 OCS2 时转给 `StateMoveJ` 走 `startLinearTrajectory`（lina MoveL + 逐点 IK），语义同 `execute_linear`。vel/acc/jerk 留空则用控制器 `cartesian_defaults`（默认 `max_linear_velocity=0.25`，`ik_type=AUTO`，`time_mode=false`）。无 `lina_planning` 时 MOVEJ 侧为 no-op。
@@ -70,8 +75,8 @@ ros2 launch ocs2_arm_controller demo.launch.py robot:=cr5
 
 要点：
 
-- `relative` 用 **TwistStamped**：`twist` 为位移增量；`header.frame_id` 为表达该增量的坐标系（base / EE link / 其它 TF）。非 base 时控制器将 `linear`/`angular` TF 旋到 base 再合成。
-- `twist` 话题仍为裸 `Twist`（速度语义，仅基座）。
+- `relative` 用 **TwistStamped**：`twist` 为位移增量；`header.frame_id` 为表达该增量的坐标系（base / EE link / 其它 TF）。非 base 时控制器将 `linear`/`angular` TF 旋到 base 再合成（走 MoveL）。
+- `twist` 话题仍为裸 `Twist`（速度语义，仅基座）；`twist/stamped` 为带坐标系 `TwistStamped`（速度语义，回调内将 `linear`/`angular` 按 `header.frame_id` 经 TF 旋到 base，与 `twist` 共用 latch + `0.2s` 超时 + `dt` 积分）。
 - `angular.{x,y,z}` 对应 roll / pitch / yaw（合成：`R' = RΔ(yaw)·RΔ(pitch)·RΔ(roll)·R`）。
 - `left_current_pose` / `left_current_target` 的 `frame_id` 是 **base（或 WBC 轮式 world）**，不是 EE link 名。
 
