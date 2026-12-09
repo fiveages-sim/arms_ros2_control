@@ -675,11 +675,27 @@ namespace arms_ros2_control::command
 
     std::vector<std::string> VrTeleopHandler::missingSkeleton() const
     {
+        // 与全身映射实际读取的关节一一对应：躯干、双臂（含肩，它是尺度链起点）、
+        // 人体基坐标系。缺哪个就报哪个，便于现场区分“头显没开”与“头显卡了”。
         std::vector<std::string> missing;
-        const Caps required = capOf(InputCap::SkeletonCore) |
-                              capOf(InputCap::SkeletonArms) |
-                              capOf(InputCap::Footprint);
-        (void)input_->hub().requireFresh(required, &missing);
+        const InputHub& hub = input_->hub();
+        const auto require = [&hub, &missing](Joint joint, const char* name)
+        {
+            if (!hub.jointFresh(joint))
+            {
+                missing.emplace_back(name);
+            }
+        };
+        require(Joint::Pelvis, "骨盆");
+        require(Joint::Spine3, "脊柱");
+        require(Joint::HandLeft, "左手");
+        require(Joint::HandRight, "右手");
+        require(Joint::ShoulderLeft, "左肩");
+        require(Joint::ShoulderRight, "右肩");
+        if (!hub.footprintFresh())
+        {
+            missing.emplace_back("人体基坐标系");
+        }
         return missing;
     }
 

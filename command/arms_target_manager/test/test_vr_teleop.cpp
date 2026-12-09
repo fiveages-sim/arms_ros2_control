@@ -68,7 +68,7 @@ namespace
     constexpr int32_t kFsmHold = 2;
     constexpr int32_t kFsmOcs2 = 3;
 
-    /** 事件编号（与 core/Action.h 的绑定表一致）。 */
+    /** 事件编号（与 vr/Action.h 的绑定表一致）。 */
     constexpr int32_t kEvArmLeft = 3;
     constexpr int32_t kEvUpdate = 4;
     constexpr int32_t kEvMirror = 7;

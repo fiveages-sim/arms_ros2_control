@@ -31,7 +31,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
 
-#include "arms_target_manager/core/Action.h"
+#include "arms_target_manager/vr/Action.h"
 #include "arms_target_manager/core/FsmClient.h"
 #include "arms_target_manager/core/HumanoidModeClient.h"
 #include "arms_target_manager/vr/VrRuntime.h"

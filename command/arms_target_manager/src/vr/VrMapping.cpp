@@ -718,7 +718,7 @@ namespace arms_ros2_control::command::vr
                 "（确认全身追踪已开启、骨盆/双踝/双足数据齐备）");
             return false;
         }
-        if (!deps_.hub->fresh(InputCap::Footprint))
+        if (!deps_.hub->footprintFresh())
         {
             RCLCPP_WARN_THROTTLE(
                 node()->get_logger(), *node()->get_clock(), 3000,

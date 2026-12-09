@@ -4,7 +4,7 @@
 // 角色：
 //   DeviceInput  把 teleop/* 全部设备话题收进来，写 InputHub（唯一输入真值），
 //                再按需转发给上层；上层只看到值，不看到消息类型。
-//   ActionRouter 把「动作」变成一次状态变更。编号→动作的翻译在 core/Action.h，
+//   ActionRouter 把「动作」变成一次状态变更。编号→动作的翻译在 vr/Action.h，
 //                模式允许性在 VrSession::allows，这里只负责执行。
 //   Gripper      夹爪/灵巧手命令出口（比例与开关两种模式 + 接管点逻辑）。
 //
@@ -28,10 +28,10 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/int32.hpp>
 
-#include "arms_target_manager/core/Action.h"
+#include "arms_target_manager/vr/Action.h"
 #include "arms_target_manager/core/FsmClient.h"
 #include "arms_target_manager/core/HandCommandBus.h"
-#include "arms_target_manager/core/InputHub.h"
+#include "arms_target_manager/vr/InputHub.h"
 #include "arms_target_manager/vr/VrMapping.h"
 #include "arms_target_manager/vr/VrSession.h"
 #include "arms_target_manager/vr/VrTypes.h"

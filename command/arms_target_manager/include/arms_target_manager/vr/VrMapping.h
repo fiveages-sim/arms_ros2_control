@@ -36,7 +36,7 @@
 
 #include <arms_controller_common/utils/PoseRamp.h>
 
-#include "arms_target_manager/core/InputHub.h"
+#include "arms_target_manager/vr/InputHub.h"
 #include "arms_target_manager/core/TargetRouter.h"
 #include "arms_target_manager/vr/VrRuntime.h"
 #include "arms_target_manager/vr/VrSession.h"

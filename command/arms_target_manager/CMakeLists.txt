@@ -38,7 +38,6 @@ add_library(${PROJECT_NAME} SHARED
         src/NodeParams.cpp
         # core：与具体设备无关的公共能力
         src/core/TargetRouter.cpp
-        src/core/InputHub.cpp
         src/core/PoseTargetSink.cpp
         src/core/HandCommandBus.cpp
         src/core/FsmClient.cpp
@@ -46,6 +45,7 @@ add_library(${PROJECT_NAME} SHARED
         # detail：与 ROS 无关的纯计算
         src/detail/PoseFilters.cpp
         # vr：类型/运行时 → 会话 → 映射 → 输入，单向依赖
+        src/vr/InputHub.cpp
         src/vr/VrRuntime.cpp
         src/vr/VrSession.cpp
         src/vr/VrMapping.cpp

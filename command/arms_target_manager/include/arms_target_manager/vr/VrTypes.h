@@ -21,7 +21,7 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
-#include "arms_target_manager/core/Action.h"
+#include "arms_target_manager/vr/Action.h"
 #include "arms_target_manager/core/TeleopTypes.h"
 
 namespace arms_ros2_control::command::vr

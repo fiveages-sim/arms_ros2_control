@@ -175,7 +175,7 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        hub_.setHand(side == Side::Left, toSample(*msg));
+        // 手柄位姿是"来一帧用一帧"，不落库：回调直接分发。
         if (callbacks_.on_hand)
         {
             callbacks_.on_hand(side, toPose(*msg));
@@ -188,7 +188,7 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        hub_.setHead(toSample(*msg));
+        // 头显位姿同上，不留缓存。
         if (callbacks_.on_head)
         {
             callbacks_.on_head(toPose(*msg));
@@ -211,12 +211,7 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        StickSample sample;
-        sample.left = Eigen::Vector2d(msg->linear.x, msg->linear.y);
-        sample.right = Eigen::Vector2d(msg->angular.x, msg->angular.y);
-        sample.left_grip = msg->linear.z > 0.5;
-        sample.right_grip = msg->angular.z > 0.5;
-        hub_.setSticks(sample);
+        // 摇杆/握把每帧直接交给 ActionRouter 与映射层，不留缓存。
         if (callbacks_.on_sticks)
         {
             callbacks_.on_sticks(*msg);
@@ -229,13 +224,9 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        TriggerSample sample;
-        sample.left = msg->linear.x;
-        sample.right = msg->angular.x;
-        hub_.setTriggers(sample);
         if (callbacks_.on_triggers)
         {
-            callbacks_.on_triggers(sample.left, sample.right);
+            callbacks_.on_triggers(msg->linear.x, msg->angular.x);
         }
     }
 
