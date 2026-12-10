@@ -136,6 +136,13 @@ namespace ocs2::controller_common
             if (q1.norm() < 1e-9) q1 = q0; else q1.normalize();
             return 2.0 * std::acos(std::clamp(std::abs(q0.dot(q1)), 0.0, 1.0));
         }
+
+        bool isZeroTwist(const geometry_msgs::msg::Twist& twist)
+        {
+            return std::abs(twist.linear.x) < 1e-9 && std::abs(twist.linear.y) < 1e-9 &&
+                   std::abs(twist.linear.z) < 1e-9 && std::abs(twist.angular.x) < 1e-9 &&
+                   std::abs(twist.angular.y) < 1e-9 && std::abs(twist.angular.z) < 1e-9;
+        }
     } // namespace
 
     PoseBasedReferenceManager::PoseBasedReferenceManager(
@@ -178,6 +185,8 @@ namespace ocs2::controller_common
         {
             left_twist_active_ = false;
             right_twist_active_ = false;
+            body_twist_active_ = false;
+            head_twist_active_ = false;
         }
     }
 
@@ -290,6 +299,10 @@ namespace ocs2::controller_common
             "left_target/twist", 1,
             [this](const geometry_msgs::msg::Twist::SharedPtr msg) { leftTwistCallback(msg); });
 
+        left_twist_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+            "left_target/twist/stamped", 1,
+            [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) { leftTwistStampedCallback(msg); });
+
         left_relative_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
             "left_target/relative", 1,
             [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) { leftRelativeCallback(msg); });
@@ -308,6 +321,10 @@ namespace ocs2::controller_common
             right_twist_subscriber_ = node->create_subscription<geometry_msgs::msg::Twist>(
                 "right_target/twist", 1,
                 [this](const geometry_msgs::msg::Twist::SharedPtr msg) { rightTwistCallback(msg); });
+
+            right_twist_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "right_target/twist/stamped", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) { rightTwistStampedCallback(msg); });
 
             right_relative_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
                 "right_target/relative", 1,
@@ -420,11 +437,31 @@ namespace ocs2::controller_common
                 [this](const geometry_msgs::msg::Twist::SharedPtr msg) {
                     bodyTwistCallback(msg);
                 });
+            body_twist_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "body_target/twist/stamped", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
+                    bodyTwistStampedCallback(msg);
+                });
         }
         if (target_context_.head_target_enabled)
         {
             head_target_publisher_ = node->create_publisher<geometry_msgs::msg::PoseStamped>(
                 "head_current_target", 1);
+            head_relative_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "head_target/relative", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
+                    headRelativeCallback(msg);
+                });
+            head_twist_subscriber_ = node->create_subscription<geometry_msgs::msg::Twist>(
+                "head_target/twist", 1,
+                [this](const geometry_msgs::msg::Twist::SharedPtr msg) {
+                    headTwistCallback(msg);
+                });
+            head_twist_stamped_subscriber_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+                "head_target/twist/stamped", 1,
+                [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
+                    headTwistStampedCallback(msg);
+                });
         }
     }
 
@@ -833,6 +870,8 @@ namespace ocs2::controller_common
         }
 
         const vector_t previous_body_target_state = body_pose_7_xyzw_;
+        body_twist_active_ = false;
+        body_latched_twist_ = geometry_msgs::msg::Twist{};
         body_pose_7_xyzw_ = body_pose_xyzw_7.head<7>();
 
         if (update_target_trajectory)
@@ -856,6 +895,8 @@ namespace ocs2::controller_common
         {
             return;
         }
+        head_twist_active_ = false;
+        head_latched_twist_ = geometry_msgs::msg::Twist{};
         head_pose_7_xyzw_ = head_pose_xyzw_7.head<7>();
         const double t = current_observation_.time;
         resetArmReferenceBuffer(head_reference_buffer_, head_pose_7_xyzw_, t);
@@ -928,6 +969,11 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::setCurrentObservation(
         const SystemObservation& observation)
     {
+        std::unique_lock lock(arm_target_mutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            return;
+        }
         clearTwistLatchIfTimedOut();
 
         double dt = 0.0;
@@ -1071,89 +1117,98 @@ namespace ocs2::controller_common
         moveL_auto_extend_duration_ = node_->get_parameter("movel_auto_extend_duration").as_bool();
     }
 
-    bool PoseBasedReferenceManager::syncWheelHumanoidCoupledOppositeArmIfNeeded(bool left_target_was_updated)
+    namespace
     {
-#ifndef HAS_OCS2_WHEEL_HUMANOID
-        (void)left_target_was_updated;
-        return false;
-#else
-        if (!isWheelHumanoidTargetLayout()) {
-            return false;
+        vector_t transformCoupledPose(const vector_t& pose, const Eigen::Isometry3d& offset)
+        {
+            const Eigen::Quaterniond orientation = Eigen::Quaterniond(pose.tail<4>()).normalized();
+            vector_t result(7);
+            result.head<3>() = pose.head<3>() + orientation * offset.translation();
+            result.tail<4>() = (orientation * Eigen::Quaterniond(offset.linear())).normalized().coeffs();
+            return result;
         }
-        auto* sw = dynamic_cast<::ocs2::wheel_humanoid::SwitchedHumanoidReferenceManager*>(referenceManagerPtr_.get());
-        if (sw == nullptr) {
-            return false;
-        }
-        const scalar_t t = current_observation_.time;
-        if (!sw->isBimanualCoupled(t) || !sw->hasCapturedCoupling()) {
-            return false;
-        }
-        const auto rel = sw->getCouplingParameters(t);
-        const Eigen::Matrix<scalar_t, 3, 1> relPos = rel.first;
-        Eigen::Quaternion<scalar_t> relQuat = rel.second;
-        if (relQuat.norm() < static_cast<scalar_t>(1e-9)) {
-            return false;
-        }
-        relQuat.normalize();
-
-        if (left_target_was_updated) {
-            if (!armExternalCommandAllowed(false))
-            {
-                return false;
-            }
-            const vector_t& left = left_target_state_;
-            vector_t& right = right_target_state_;
-            const Eigen::Matrix<scalar_t, 3, 1> leftPos = left.head<3>();
-            Eigen::Quaternion<scalar_t> leftQuat(left(6), left(3), left(4), left(5));
-            leftQuat.normalize();
-            const Eigen::Matrix<scalar_t, 3, 1> rightPos = leftPos + leftQuat * relPos;
-            Eigen::Quaternion<scalar_t> rightQuat = (leftQuat * relQuat).normalized();
-            right.head<3>() = rightPos;
-            right(3) = rightQuat.x();
-            right(4) = rightQuat.y();
-            right(5) = rightQuat.z();
-            right(6) = rightQuat.w();
-        } else {
-            if (!armExternalCommandAllowed(true))
-            {
-                return false;
-            }
-            vector_t& left = left_target_state_;
-            const vector_t& right = right_target_state_;
-            const Eigen::Matrix<scalar_t, 3, 1> rightPos = right.head<3>();
-            Eigen::Quaternion<scalar_t> rightQuat(right(6), right(3), right(4), right(5));
-            rightQuat.normalize();
-            const Eigen::Quaternion<scalar_t> invRelQuat = relQuat.inverse();
-            const Eigen::Matrix<scalar_t, 3, 1> invRelPos = -(invRelQuat * relPos);
-            const Eigen::Quaternion<scalar_t> leftQuat = (rightQuat * invRelQuat).normalized();
-            const Eigen::Matrix<scalar_t, 3, 1> leftPos = rightPos + rightQuat * invRelPos;
-            left.head<3>() = leftPos;
-            left(3) = leftQuat.x();
-            left(4) = leftQuat.y();
-            left(5) = leftQuat.z();
-            left(6) = leftQuat.w();
-        }
-        return true;
-#endif
     }
 
-    bool PoseBasedReferenceManager::isWheelHumanoidBimanualCoupled() const
+    std::optional<Eigen::Isometry3d> PoseBasedReferenceManager::getCapturedCoupling() const
     {
-#ifndef HAS_OCS2_WHEEL_HUMANOID
-        return false;
-#else
-        if (!isWheelHumanoidTargetLayout())
+        if (split_coupling_)
         {
-            return false;
+            return split_coupling_;
         }
-        auto* sw = dynamic_cast<::ocs2::wheel_humanoid::SwitchedHumanoidReferenceManager*>(
-            referenceManagerPtr_.get());
-        if (sw == nullptr)
+#ifdef HAS_OCS2_WHEEL_HUMANOID
+        if (isWheelHumanoidTargetLayout())
         {
-            return false;
+            const auto* manager = dynamic_cast<const wheel_humanoid::SwitchedHumanoidReferenceManager*>(
+                referenceManagerPtr_.get());
+            const auto time = current_observation_.time;
+            if (manager && manager->isBimanualCoupled(time) && manager->hasCapturedCoupling())
+            {
+                const auto [position, orientation] = manager->getCouplingParameters(time);
+                if (orientation.norm() >= 1e-9)
+                {
+                    Eigen::Isometry3d coupling = Eigen::Isometry3d::Identity();
+                    coupling.translation() = position;
+                    coupling.linear() = orientation.normalized().toRotationMatrix();
+                    return coupling;
+                }
+            }
         }
-        return sw->isBimanualCoupled(current_observation_.time) && sw->hasCapturedCoupling();
 #endif
+        return std::nullopt;
+    }
+
+    bool PoseBasedReferenceManager::syncCoupledOppositeArmIfNeeded(bool left_target_was_updated)
+    {
+        const auto coupling = getCapturedCoupling();
+        if (!coupling || !armExternalCommandAllowed(!left_target_was_updated))
+        {
+            return false;
+        }
+        if (left_target_was_updated)
+        {
+            right_target_state_ = transformCoupledPose(left_target_state_, *coupling);
+        }
+        else
+        {
+            left_target_state_ = transformCoupledPose(right_target_state_, coupling->inverse());
+        }
+        return true;
+    }
+
+    bool PoseBasedReferenceManager::isBimanualCoupled() const
+    {
+        return getCapturedCoupling().has_value();
+    }
+
+    bool PoseBasedReferenceManager::applySplitCouplingToWaypoints(
+        std::vector<vector_t>& left, std::vector<vector_t>& right)
+    {
+        if (!split_coupling_)
+        {
+            return true;
+        }
+        if (!left.empty())
+        {
+            markLeftCouplingCommand();
+            right.clear();
+            for (const auto& pose : left)
+            {
+                right.push_back(transformCoupledPose(pose, *split_coupling_));
+            }
+        }
+        else if (!right.empty())
+        {
+            if (isCoupledLeftLeaderFresh())
+            {
+                return false;
+            }
+            const auto inverse = split_coupling_->inverse();
+            for (const auto& pose : right)
+            {
+                left.push_back(transformCoupledPose(pose, inverse));
+            }
+        }
+        return true;
     }
 
     void PoseBasedReferenceManager::markLeftCouplingCommand()
@@ -1175,6 +1230,7 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::leftPoseCallback(
         const geometry_msgs::msg::Pose::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets())
         {
             return;
@@ -1193,6 +1249,7 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::rightPoseCallback(
         const geometry_msgs::msg::Pose::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets())
         {
             return;
@@ -1247,11 +1304,7 @@ namespace ocs2::controller_common
 
     bool PoseBasedReferenceManager::armExternalCommandAllowed(bool is_left) const
     {
-        if (!arm_external_command_predicate_)
-        {
-            return true;
-        }
-        return arm_external_command_predicate_(is_left);
+        return !arm_external_command_predicate_ || arm_external_command_predicate_(is_left);
     }
 
     void PoseBasedReferenceManager::warnBlockedArmExternalCommand(bool is_left) const
@@ -1281,7 +1334,10 @@ namespace ocs2::controller_common
             // If the opposite arm still has an active buffer, rebuild so its trajectory is not collapsed.
             resetArmReferenceBuffer(left_arm_reference_buffer_, goal7, current_observation_.time);
             left_target_state_ = goal7;
-            (void)syncWheelHumanoidCoupledOppositeArmIfNeeded(true);
+            if (syncCoupledOppositeArmIfNeeded(true) && split_coupling_)
+            {
+                resetArmReferenceBuffer(right_arm_reference_buffer_, right_target_state_, current_observation_.time);
+            }
             const double t = current_observation_.time;
             if (anyReferenceBufferActive(t))
             {
@@ -1306,7 +1362,7 @@ namespace ocs2::controller_common
             start_time, moveL_duration_);
         left_target_state_ = goal7;
 
-        const bool coupled = syncWheelHumanoidCoupledOppositeArmIfNeeded(true);
+        const bool coupled = syncCoupledOppositeArmIfNeeded(true);
         if (coupled && dual_arm_mode_)
         {
             const vector_t coupled_right_target = right_target_state_;
@@ -1326,7 +1382,7 @@ namespace ocs2::controller_common
             warnBlockedArmExternalCommand(false);
             return;
         }
-        if (isWheelHumanoidBimanualCoupled() && isCoupledLeftLeaderFresh())
+        if (isBimanualCoupled() && isCoupledLeftLeaderFresh())
         {
             // Left still owns coupling (VR both-hands heartbeat, or recent left teleop).
             // Do not inverse-sync or push a second trajectory from right_target.
@@ -1337,7 +1393,10 @@ namespace ocs2::controller_common
         {
             resetArmReferenceBuffer(right_arm_reference_buffer_, goal7, current_observation_.time);
             right_target_state_ = goal7;
-            (void)syncWheelHumanoidCoupledOppositeArmIfNeeded(false);
+            if (syncCoupledOppositeArmIfNeeded(false) && split_coupling_)
+            {
+                resetArmReferenceBuffer(left_arm_reference_buffer_, left_target_state_, current_observation_.time);
+            }
             const double t = current_observation_.time;
             if (anyReferenceBufferActive(t))
             {
@@ -1362,7 +1421,7 @@ namespace ocs2::controller_common
             start_time, moveL_duration_);
         right_target_state_ = goal7;
 
-        const bool coupled = syncWheelHumanoidCoupledOppositeArmIfNeeded(false);
+        const bool coupled = syncCoupledOppositeArmIfNeeded(false);
         if (coupled && dual_arm_mode_)
         {
             const vector_t coupled_left_target = left_target_state_;
@@ -1510,6 +1569,15 @@ namespace ocs2::controller_common
                 body_latched_twist_ = geometry_msgs::msg::Twist{};
             }
         }
+        if (head_twist_active_)
+        {
+            const double age = std::chrono::duration<double>(now - head_twist_stamp_).count();
+            if (age > kTwistTimeoutSec_)
+            {
+                head_twist_active_ = false;
+                head_latched_twist_ = geometry_msgs::msg::Twist{};
+            }
+        }
     }
 
     void PoseBasedReferenceManager::integrateLatchedTwists(double dt)
@@ -1527,7 +1595,10 @@ namespace ocs2::controller_common
             markLeftCouplingCommand();
             resetArmReferenceBuffer(left_arm_reference_buffer_, left_target_state_, t);
             left_target_state_ = integrateTwistVelocity(left_target_state_, left_latched_twist_, dt);
-            (void)syncWheelHumanoidCoupledOppositeArmIfNeeded(true);
+            if (syncCoupledOppositeArmIfNeeded(true) && split_coupling_)
+            {
+                resetArmReferenceBuffer(right_arm_reference_buffer_, right_target_state_, t);
+            }
             updated = true;
         }
         if (dual_arm_mode_ && right_twist_active_ && !armExternalCommandAllowed(false))
@@ -1537,18 +1608,27 @@ namespace ocs2::controller_common
         }
         const bool allow_right_twist =
             dual_arm_mode_ && right_twist_active_ &&
-            !(isWheelHumanoidBimanualCoupled() && isCoupledLeftLeaderFresh());
+            !(isBimanualCoupled() && isCoupledLeftLeaderFresh());
         if (allow_right_twist)
         {
             resetArmReferenceBuffer(right_arm_reference_buffer_, right_target_state_, t);
             right_target_state_ = integrateTwistVelocity(right_target_state_, right_latched_twist_, dt);
-            (void)syncWheelHumanoidCoupledOppositeArmIfNeeded(false);
+            if (syncCoupledOppositeArmIfNeeded(false) && split_coupling_)
+            {
+                resetArmReferenceBuffer(left_arm_reference_buffer_, left_target_state_, t);
+            }
             updated = true;
         }
         if (body_twist_active_ && target_context_.body_target_enabled)
         {
             resetArmReferenceBuffer(body_reference_buffer_, body_pose_7_xyzw_, t);
             body_pose_7_xyzw_ = integrateTwistVelocity(body_pose_7_xyzw_, body_latched_twist_, dt);
+            updated = true;
+        }
+        if (head_twist_active_ && target_context_.head_target_enabled)
+        {
+            resetArmReferenceBuffer(head_reference_buffer_, head_pose_7_xyzw_, t);
+            head_pose_7_xyzw_ = integrateTwistVelocity(head_pose_7_xyzw_, head_latched_twist_, dt);
             updated = true;
         }
         if (updated)
@@ -1565,9 +1645,46 @@ namespace ocs2::controller_common
         }
     }
 
+    void PoseBasedReferenceManager::latchLeftTwist(
+        const geometry_msgs::msg::Twist& twist_base)
+    {
+        left_latched_twist_ = twist_base;
+        left_twist_stamp_ = std::chrono::steady_clock::now();
+        left_twist_active_ = !isZeroTwist(twist_base);
+        if (left_twist_active_)
+        {
+            markLeftCouplingCommand();
+        }
+    }
+
+    void PoseBasedReferenceManager::latchRightTwist(
+        const geometry_msgs::msg::Twist& twist_base)
+    {
+        right_latched_twist_ = twist_base;
+        right_twist_stamp_ = std::chrono::steady_clock::now();
+        right_twist_active_ = !isZeroTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::latchBodyTwist(
+        const geometry_msgs::msg::Twist& twist_base)
+    {
+        body_latched_twist_ = twist_base;
+        body_twist_stamp_ = std::chrono::steady_clock::now();
+        body_twist_active_ = !isZeroTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::latchHeadTwist(
+        const geometry_msgs::msg::Twist& twist_base)
+    {
+        head_latched_twist_ = twist_base;
+        head_twist_stamp_ = std::chrono::steady_clock::now();
+        head_twist_active_ = !isZeroTwist(twist_base);
+    }
+
     void PoseBasedReferenceManager::leftTwistCallback(
         const geometry_msgs::msg::Twist::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets())
         {
             return;
@@ -1579,22 +1696,13 @@ namespace ocs2::controller_common
             warnBlockedArmExternalCommand(true);
             return;
         }
-        left_latched_twist_ = *msg;
-        left_twist_stamp_ = std::chrono::steady_clock::now();
-        const bool is_zero =
-            std::abs(msg->linear.x) < 1e-9 && std::abs(msg->linear.y) < 1e-9 &&
-            std::abs(msg->linear.z) < 1e-9 && std::abs(msg->angular.x) < 1e-9 &&
-            std::abs(msg->angular.y) < 1e-9 && std::abs(msg->angular.z) < 1e-9;
-        left_twist_active_ = !is_zero;
-        if (left_twist_active_)
-        {
-            markLeftCouplingCommand();
-        }
+        latchLeftTwist(*msg);
     }
 
     void PoseBasedReferenceManager::rightTwistCallback(
         const geometry_msgs::msg::Twist::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets())
         {
             return;
@@ -1606,29 +1714,107 @@ namespace ocs2::controller_common
             warnBlockedArmExternalCommand(false);
             return;
         }
-        right_latched_twist_ = *msg;
-        right_twist_stamp_ = std::chrono::steady_clock::now();
-        const bool is_zero =
-            std::abs(msg->linear.x) < 1e-9 && std::abs(msg->linear.y) < 1e-9 &&
-            std::abs(msg->linear.z) < 1e-9 && std::abs(msg->angular.x) < 1e-9 &&
-            std::abs(msg->angular.y) < 1e-9 && std::abs(msg->angular.z) < 1e-9;
-        right_twist_active_ = !is_zero;
+        latchRightTwist(*msg);
     }
 
     void PoseBasedReferenceManager::bodyTwistCallback(
         const geometry_msgs::msg::Twist::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets() || !target_context_.body_target_enabled)
         {
             return;
         }
-        body_latched_twist_ = *msg;
-        body_twist_stamp_ = std::chrono::steady_clock::now();
-        const bool is_zero =
-            std::abs(msg->linear.x) < 1e-9 && std::abs(msg->linear.y) < 1e-9 &&
-            std::abs(msg->linear.z) < 1e-9 && std::abs(msg->angular.x) < 1e-9 &&
-            std::abs(msg->angular.y) < 1e-9 && std::abs(msg->angular.z) < 1e-9;
-        body_twist_active_ = !is_zero;
+        latchBodyTwist(*msg);
+    }
+
+    void PoseBasedReferenceManager::headTwistCallback(
+        const geometry_msgs::msg::Twist::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.head_target_enabled)
+        {
+            return;
+        }
+        latchHeadTwist(*msg);
+    }
+
+    void PoseBasedReferenceManager::leftTwistStampedCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        if (!armExternalCommandAllowed(true))
+        {
+            left_twist_active_ = false;
+            left_latched_twist_ = geometry_msgs::msg::Twist{};
+            warnBlockedArmExternalCommand(true);
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        latchLeftTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::rightTwistStampedCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets())
+        {
+            return;
+        }
+        if (!armExternalCommandAllowed(false))
+        {
+            right_twist_active_ = false;
+            right_latched_twist_ = geometry_msgs::msg::Twist{};
+            warnBlockedArmExternalCommand(false);
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        latchRightTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::bodyTwistStampedCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.body_target_enabled)
+        {
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        latchBodyTwist(twist_base);
+    }
+
+    void PoseBasedReferenceManager::headTwistStampedCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.head_target_enabled)
+        {
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        latchHeadTwist(twist_base);
     }
 
     bool PoseBasedReferenceManager::twistStampedToBaseTwist(
@@ -1642,7 +1828,7 @@ namespace ocs2::controller_common
         }
         if (!tf_buffer_)
         {
-            RCLCPP_WARN(logger_, "Cannot transform relative twist from %s: TF buffer unavailable",
+            RCLCPP_WARN(logger_, "Cannot transform stamped twist from %s: TF buffer unavailable",
                         msg.header.frame_id.c_str());
             return false;
         }
@@ -1664,7 +1850,7 @@ namespace ocs2::controller_common
         }
         catch (const tf2::TransformException& ex)
         {
-            RCLCPP_WARN(logger_, "Cannot transform relative twist from %s to %s: %s",
+            RCLCPP_WARN(logger_, "Cannot transform stamped twist from %s to %s: %s",
                         msg.header.frame_id.c_str(), base_frame_.c_str(), ex.what());
             return false;
         }
@@ -1673,6 +1859,7 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::leftRelativeCallback(
         const geometry_msgs::msg::TwistStamped::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets())
         {
             return;
@@ -1689,6 +1876,7 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::rightRelativeCallback(
         const geometry_msgs::msg::TwistStamped::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets())
         {
             return;
@@ -1705,7 +1893,8 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::bodyRelativeCallback(
         const geometry_msgs::msg::TwistStamped::SharedPtr msg)
     {
-        if (!shouldAcceptExternalTargets())
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.body_target_enabled)
         {
             return;
         }
@@ -1716,6 +1905,23 @@ namespace ocs2::controller_common
         }
         const vector_t goal = composeTwistDelta(body_pose_7_xyzw_, twist_base);
         applyBodyAbsoluteTarget(goal, true);
+    }
+
+    void PoseBasedReferenceManager::headRelativeCallback(
+        const geometry_msgs::msg::TwistStamped::SharedPtr msg)
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        if (!shouldAcceptExternalTargets() || !target_context_.head_target_enabled)
+        {
+            return;
+        }
+        geometry_msgs::msg::Twist twist_base;
+        if (!twistStampedToBaseTwist(*msg, twist_base))
+        {
+            return;
+        }
+        const vector_t goal = composeTwistDelta(head_pose_7_xyzw_, twist_base);
+        applyHeadAbsoluteTarget(goal, true);
     }
 
     void PoseBasedReferenceManager::leftPoseStampedPoseCallback(
@@ -1880,6 +2086,7 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::leftPoseStampedCallback(
         const geometry_msgs::msg::PoseStamped::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (shouldAcceptExternalTargets())
         {
             processPoseStamped(msg, [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
@@ -1897,6 +2104,7 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::rightPoseStampedCallback(
         const geometry_msgs::msg::PoseStamped::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (shouldAcceptExternalTargets())
         {
             processPoseStamped(msg, [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
@@ -1940,6 +2148,7 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::dualTargetStampedCallback(
         const nav_msgs::msg::Path::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets())
         {
             if (stamped_dual_handler_)
@@ -1955,6 +2164,16 @@ namespace ocs2::controller_common
             RCLCPP_WARN(
                 logger_,
                 "Dual target stamped callback called but dual arm mode is not enabled");
+            return;
+        }
+        if (split_coupling_ && msg->poses.size() == 2)
+        {
+            processPoseStamped(
+                std::make_shared<geometry_msgs::msg::PoseStamped>(msg->poses.front()),
+                [this](geometry_msgs::msg::Pose::SharedPtr pose_msg)
+                {
+                    leftPoseStampedPoseCallback(pose_msg);
+                });
             return;
         }
         if (!armExternalCommandAllowed(true) || !armExternalCommandAllowed(false))
@@ -2088,6 +2307,7 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::pathCallback(
         const nav_msgs::msg::Path::SharedPtr msg)
     {
+        std::lock_guard lock(arm_target_mutex_);
         if (!shouldAcceptExternalTargets())
         {
             return;
@@ -2147,6 +2367,10 @@ namespace ocs2::controller_common
         if (left_arm_waypoints.empty() && right_arm_waypoints.empty())
         {
             RCLCPP_WARN(logger_, "没有有效的路径点可以处理");
+            return;
+        }
+        if (!applySplitCouplingToWaypoints(left_arm_waypoints, right_arm_waypoints))
+        {
             return;
         }
         if ((!left_arm_waypoints.empty() && !armExternalCommandAllowed(true)) ||
@@ -2214,6 +2438,7 @@ namespace ocs2::controller_common
         const std::shared_ptr<arms_ros2_control_msgs::srv::ExecutePath::Request> request,
         std::shared_ptr<arms_ros2_control_msgs::srv::ExecutePath::Response> response)
     {
+        std::lock_guard lock(arm_target_mutex_);
         updateParam();
 
         double duration = request->trajectory_duration;
@@ -2235,7 +2460,7 @@ namespace ocs2::controller_common
             left_arm_waypoints.push_back(state);
         }
 
-        if (dual_arm_mode_)
+        if (dual_arm_mode_ && (!split_coupling_ || left_arm_waypoints.empty()))
         {
             for (const auto& ps : request->right_arm_path.poses)
             {
@@ -2272,6 +2497,14 @@ namespace ocs2::controller_common
             {
                 warnBlockedArmExternalCommand(false);
             }
+            return;
+        }
+
+        if (!applySplitCouplingToWaypoints(left_arm_waypoints, right_arm_waypoints))
+        {
+            response->success = false;
+            response->message = "Right EE path ignored while the left arm leads coupling";
+            response->estimated_duration = 0.0;
             return;
         }
 
@@ -2334,8 +2567,45 @@ namespace ocs2::controller_common
         response->estimated_duration = end_time - start_time;
     }
 
+    bool PoseBasedReferenceManager::tryResetSplitArmTargets(
+        const vector_t& left_pose, const vector_t& right_pose, std::optional<Eigen::Isometry3d> coupling,
+        const std::function<void()>& reset_mpc)
+    {
+        std::unique_lock lock(arm_target_mutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            return false;
+        }
+        left_twist_active_ = false;
+        right_twist_active_ = false;
+        left_target_state_ = left_pose;
+        right_target_state_ = right_pose;
+        resetArmReferenceBuffer(left_arm_reference_buffer_, left_pose, current_observation_.time);
+        resetArmReferenceBuffer(right_arm_reference_buffer_, right_pose, current_observation_.time);
+        reset_mpc();
+        split_coupling_ = std::move(coupling);
+        if (split_coupling_)
+        {
+            markLeftCouplingCommand();
+        }
+        else
+        {
+            last_left_coupling_command_stamp_ = {};
+        }
+        publishCurrentTargets();
+        return true;
+    }
+
+    void PoseBasedReferenceManager::clearSplitArmCoupling()
+    {
+        std::lock_guard lock(arm_target_mutex_);
+        split_coupling_.reset();
+        last_left_coupling_command_stamp_ = {};
+    }
+
     void PoseBasedReferenceManager::resetTargetStateCache()
     {
+        std::lock_guard lock(arm_target_mutex_);
         left_target_state_ = vector_t::Zero(7);
         right_target_state_ = vector_t::Zero(7);
         body_pose_7_xyzw_ = vector_t::Zero(7);
@@ -2716,6 +2986,7 @@ namespace ocs2::controller_common
         const std::shared_ptr<arms_ros2_control_msgs::srv::ExecuteCircle::Request> request,
         std::shared_ptr<arms_ros2_control_msgs::srv::ExecuteCircle::Response> response)
     {
+        std::lock_guard lock(arm_target_mutex_);
         (void)request_header;
 
         if (!armExternalCommandAllowed(true))
@@ -2759,6 +3030,7 @@ namespace ocs2::controller_common
         const std::shared_ptr<arms_ros2_control_msgs::srv::ExecuteCircle::Request> request,
         std::shared_ptr<arms_ros2_control_msgs::srv::ExecuteCircle::Response> response)
     {
+        std::lock_guard lock(arm_target_mutex_);
         (void)request_header;
 
         if (!dual_arm_mode_)
@@ -2773,6 +3045,13 @@ namespace ocs2::controller_common
             response->success = false;
             response->message = "right EE command ignored while the arm is disabled or enable has not released";
             warnBlockedArmExternalCommand(false);
+            return;
+        }
+
+        if (split_coupling_ && isCoupledLeftLeaderFresh())
+        {
+            response->success = false;
+            response->message = "Right EE arc ignored while the left arm leads coupling";
             return;
         }
 
@@ -3016,7 +3295,7 @@ namespace ocs2::controller_common
         const vector_t previous_right_target_state = right_target_state_;
         size_t time_size = time_traj.size();
         size_t traj_size = pose_trajectory.size();
-        if (traj_size != time_size)
+        if (traj_size == 0 || traj_size != time_size)
         {
             RCLCPP_WARN(logger_, "The number of input times matches the number of trajectories");
             return;
@@ -3026,7 +3305,25 @@ namespace ocs2::controller_common
         time_trajectory.reserve(time_size);
         vector_array_t state_trajectory;
         state_trajectory.reserve(time_size);
-        if (dual_arm_mode_)
+        if (split_coupling_)
+        {
+            auto left = arm_name == "left" ? pose_trajectory : vector_array_t{};
+            auto right = arm_name == "right" ? pose_trajectory : vector_array_t{};
+            if (!applySplitCouplingToWaypoints(left, right))
+            {
+                return;
+            }
+            for (size_t i = 0; i < time_size; ++i)
+            {
+                time_trajectory.push_back(t0 + time_traj[i]);
+                state_trajectory.push_back(assembleDualArmReferenceState(left[i], right[i]));
+            }
+            left_target_state_ = left.back();
+            right_target_state_ = right.back();
+            resetArmReferenceBuffer(left_arm_reference_buffer_, left_target_state_, t0);
+            resetArmReferenceBuffer(right_arm_reference_buffer_, right_target_state_, t0);
+        }
+        else if (dual_arm_mode_)
         {
             if (arm_name == "left")
             {
@@ -3068,7 +3365,11 @@ namespace ocs2::controller_common
         referenceManagerPtr_->setTargetTrajectories(std::move(target_trajectories));
 
 
-        if (arm_name == "left")
+        if (split_coupling_)
+        {
+            publishCurrentTargets();
+        }
+        else if (arm_name == "left")
         {
             left_target_state_ = pose_trajectory.back();
             publishCurrentTargets("left");

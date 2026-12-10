@@ -4,10 +4,12 @@
 #include <arms_ros2_control_msgs/msg/linear_message.hpp>
 #include <arms_ros2_control_msgs/srv/execute_circle.hpp>
 #include <arms_ros2_control_msgs/srv/execute_path.hpp>
+#include <Eigen/Geometry>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
@@ -54,6 +56,11 @@ public:
 
     void resetTargetStateCache();
 
+    bool tryResetSplitArmTargets(const vector_t& left_pose, const vector_t& right_pose,
+                                std::optional<Eigen::Isometry3d> coupling,
+                                const std::function<void()>& reset_mpc);
+    void clearSplitArmCoupling();
+
     void setCurrentEndEffectorPoses(const vector_t& left_ee_pose, const vector_t& right_ee_pose,
                                     bool update_target_trajectory = true);
 
@@ -64,7 +71,7 @@ public:
 
     /**
      * External EE commands are dropped for an arm while this returns false.
-     * Covers pose, stamped, twist, relative, path, circle, and dual-target inputs.
+     * Covers pose, stamped, twist, twist/stamped, relative, path, circle, and dual-target inputs.
      * Internal resets (resetLeft/RightEndEffectorTarget, setCurrentEndEffectorPoses) stay open.
      * Invoked from subscription threads; the predicate must be thread-safe.
      * An empty predicate accepts every arm. is_left selects the arm.
@@ -114,9 +121,15 @@ private:
     void leftTwistCallback(geometry_msgs::msg::Twist::SharedPtr msg);
     void rightTwistCallback(geometry_msgs::msg::Twist::SharedPtr msg);
     void bodyTwistCallback(geometry_msgs::msg::Twist::SharedPtr msg);
+    void headTwistCallback(geometry_msgs::msg::Twist::SharedPtr msg);
+    void leftTwistStampedCallback(geometry_msgs::msg::TwistStamped::SharedPtr msg);
+    void rightTwistStampedCallback(geometry_msgs::msg::TwistStamped::SharedPtr msg);
+    void bodyTwistStampedCallback(geometry_msgs::msg::TwistStamped::SharedPtr msg);
+    void headTwistStampedCallback(geometry_msgs::msg::TwistStamped::SharedPtr msg);
     void leftRelativeCallback(geometry_msgs::msg::TwistStamped::SharedPtr msg);
     void rightRelativeCallback(geometry_msgs::msg::TwistStamped::SharedPtr msg);
     void bodyRelativeCallback(geometry_msgs::msg::TwistStamped::SharedPtr msg);
+    void headRelativeCallback(geometry_msgs::msg::TwistStamped::SharedPtr msg);
     void dualTargetStampedCallback(nav_msgs::msg::Path::SharedPtr msg);
     void bodyPoseStampedCallback(geometry_msgs::msg::PoseStamped::SharedPtr msg);
     void headPoseStampedCallback(geometry_msgs::msg::PoseStamped::SharedPtr msg);
@@ -161,6 +174,10 @@ private:
                                                          const geometry_msgs::msg::Twist& velocity,
                                                          double dt);
 
+    void latchLeftTwist(const geometry_msgs::msg::Twist& twist_base);
+    void latchRightTwist(const geometry_msgs::msg::Twist& twist_base);
+    void latchBodyTwist(const geometry_msgs::msg::Twist& twist_base);
+    void latchHeadTwist(const geometry_msgs::msg::Twist& twist_base);
     void integrateLatchedTwists(double dt);
     void clearTwistLatchIfTimedOut();
 
@@ -175,10 +192,12 @@ private:
 
     /** Wheel-humanoid COUPLED: after updating one arm target, set the other from the captured relative pose.
      *  Returns true if the opposite arm target was synchronized. */
-    [[nodiscard]] bool syncWheelHumanoidCoupledOppositeArmIfNeeded(bool left_target_was_updated);
+    [[nodiscard]] bool syncCoupledOppositeArmIfNeeded(bool left_target_was_updated);
 
     /** True when dual-arm wheel-humanoid is in captured BIMANUAL_COUPLED. */
-    [[nodiscard]] bool isWheelHumanoidBimanualCoupled() const;
+    [[nodiscard]] bool isBimanualCoupled() const;
+    [[nodiscard]] std::optional<Eigen::Isometry3d> getCapturedCoupling() const;
+    bool applySplitCouplingToWaypoints(std::vector<vector_t>& left, std::vector<vector_t>& right);
 
     /** True if a left-originated command arrived within kCoupledLeftLeaderTimeoutSec_. */
     [[nodiscard]] bool isCoupledLeftLeaderFresh() const;
@@ -199,9 +218,15 @@ private:
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr left_twist_subscriber_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr right_twist_subscriber_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr body_twist_subscriber_;
+    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr head_twist_subscriber_;
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr left_twist_stamped_subscriber_;
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr right_twist_stamped_subscriber_;
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr body_twist_stamped_subscriber_;
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr head_twist_stamped_subscriber_;
     rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr left_relative_subscriber_;
     rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr right_relative_subscriber_;
     rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr body_relative_subscriber_;
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr head_relative_subscriber_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr dual_target_stamped_subscriber_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr body_pose_stamped_subscriber_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr head_pose_stamped_subscriber_;
@@ -266,12 +291,15 @@ private:
     geometry_msgs::msg::Twist left_latched_twist_{};
     geometry_msgs::msg::Twist right_latched_twist_{};
     geometry_msgs::msg::Twist body_latched_twist_{};
-    bool left_twist_active_{false};
-    bool right_twist_active_{false};
-    bool body_twist_active_{false};
+    geometry_msgs::msg::Twist head_latched_twist_{};
+    std::atomic<bool> left_twist_active_{false};
+    std::atomic<bool> right_twist_active_{false};
+    std::atomic<bool> body_twist_active_{false};
+    std::atomic<bool> head_twist_active_{false};
     std::chrono::steady_clock::time_point left_twist_stamp_{};
     std::chrono::steady_clock::time_point right_twist_stamp_{};
     std::chrono::steady_clock::time_point body_twist_stamp_{};
+    std::chrono::steady_clock::time_point head_twist_stamp_{};
     static constexpr double kTwistTimeoutSec_{0.2};
     /** Coupled: left remains leader while it keeps commanding; after this gap, right may lead. */
     std::chrono::steady_clock::time_point last_left_coupling_command_stamp_{};
@@ -344,6 +372,8 @@ private:
     [[nodiscard]] bool armExternalCommandAllowed(bool is_left) const;
     void warnBlockedArmExternalCommand(bool is_left) const;
 
+    std::mutex arm_target_mutex_;
+    std::optional<Eigen::Isometry3d> split_coupling_;
     std::atomic<bool> accepting_targets_{true};
     std::function<bool(bool)> arm_external_command_predicate_;
     PoseStampedHandler stamped_left_handler_;

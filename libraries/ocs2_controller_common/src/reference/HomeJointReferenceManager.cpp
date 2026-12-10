@@ -1,12 +1,61 @@
 #include "ocs2_controller_common/reference/HomeJointReferenceManager.h"
 
+#include <fstream>
+#include <sstream>
+#include <string_view>
 #include <utility>
 
 #include <rclcpp/logging.hpp>
+#include <rcutils/logging.h>
 
 namespace ocs2::controller_common {
 
+namespace {
+std::string makeLimitValidationContext(const std::string& source) {
+    const std::string label = source.empty() ? "home_1" : source;
+    return "HOME joint reference (" + label + ", planning URDF)";
+}
+}
+
 const std::vector<double> HomeJointReferenceManager::kEmpty{};
+
+void HomeJointReferenceManager::logAppliedReference(const rclcpp::Logger& logger, bool enabled,
+                                                    const std::vector<double>& joints, bool reset) const {
+    std::string summary;
+    if (reset) {
+        summary = "reset to home_1";
+    } else if (source_ == "home_joint_reference") {
+        summary = "source=home_joint_reference (explicit vector)";
+    } else {
+        summary = "source=" + source_ + " (home_joint_reference unset, id=" +
+                  std::to_string(resolved_id_) + ')';
+    }
+
+    if (!reset && enabled) {
+        RCLCPP_INFO(logger, "HOME joint reference enabled=true; %s", summary.c_str());
+    } else {
+        RCLCPP_DEBUG(logger, "HOME joint reference enabled=%s; %s",
+                     enabled ? "true" : "false", summary.c_str());
+    }
+
+    if (rcutils_logging_logger_is_enabled_for(logger.get_name(), RCUTILS_LOG_SEVERITY_DEBUG)) {
+        std::ostringstream description;
+        description << "HOME joint reference q_home (rad):";
+        std::string_view previous_group;
+        for (size_t i = 0; i < joints.size(); ++i) {
+            const std::string_view name = expected_joint_names_.at(i);
+            const auto suffix = name.find("_joint");
+            const auto group = suffix == std::string_view::npos ? name : name.substr(0, suffix);
+            if (i == 0 || group != previous_group) {
+                description << "\n    " << group << ':';
+                previous_group = group;
+            }
+            description << "  " << (suffix == std::string_view::npos ? name : name.substr(suffix + 1))
+                        << '=' << joints[i];
+        }
+        RCLCPP_DEBUG(logger, "%s", description.str().c_str());
+    }
+}
 
 void HomeJointReferenceManager::setExpectedJointNames(std::vector<std::string> joint_names) {
     expected_joint_names_ = std::move(joint_names);
@@ -32,15 +81,57 @@ const std::vector<double>& HomeJointReferenceManager::home1Joints() const {
     return hasHome1() ? home_configs_[0] : kEmpty;
 }
 
-void HomeJointReferenceManager::updateJointLimitsFromURDF(
-    const std::string& robot_description,
+bool HomeJointReferenceManager::loadJointLimitsFromUrdfFile(
+    const std::string& urdf_path,
     const std::vector<std::string>& joint_names,
     const rclcpp::Logger& logger) {
     expected_joint_names_ = joint_names;
+
+    std::ifstream input(urdf_path);
+    if (!input) {
+        std::lock_guard<std::mutex> lock(limits_mutex_);
+        joint_limits_.reset();
+        RCLCPP_ERROR(logger,
+                     "HOME joint reference: failed to open planning URDF '%s'",
+                     urdf_path.c_str());
+        return false;
+    }
+
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    const std::string urdf_content = buffer.str();
+    if (urdf_content.empty()) {
+        std::lock_guard<std::mutex> lock(limits_mutex_);
+        joint_limits_.reset();
+        RCLCPP_ERROR(logger,
+                     "HOME joint reference: planning URDF '%s' is empty",
+                     urdf_path.c_str());
+        return false;
+    }
+
+    auto limits = std::make_unique<arms_controller_common::JointLimitsManager>(logger);
+    const size_t limits_count = limits->parseFromURDF(urdf_content, joint_names);
+
+    bool all_continuous = !joint_names.empty();
+    for (const auto& name : joint_names) {
+        if (limits->getJointMotionType(name) !=
+            arms_controller_common::JointMotionType::CONTINUOUS) {
+            all_continuous = false;
+            break;
+        }
+    }
+
     std::lock_guard<std::mutex> lock(limits_mutex_);
-    joint_limits_ =
-        std::make_unique<arms_controller_common::JointLimitsManager>(logger);
-    joint_limits_->parseFromURDF(robot_description, joint_names);
+    if (limits_count == 0 && !all_continuous) {
+        joint_limits_.reset();
+        RCLCPP_ERROR(logger,
+                     "HOME joint reference: failed to parse joint limits from planning URDF '%s'",
+                     urdf_path.c_str());
+        return false;
+    }
+
+    joint_limits_ = std::move(limits);
+    return true;
 }
 
 bool HomeJointReferenceManager::hasJointLimits() const {
@@ -66,37 +157,66 @@ bool HomeJointReferenceManager::acceptJointVector(const std::vector<double>& joi
 }
 
 bool HomeJointReferenceManager::acceptLimitsIfReady(
-    const std::vector<double>& joints, const rclcpp::Logger& /*logger*/) const {
+    const std::vector<double>& joints, const std::string& source,
+    const rclcpp::Logger&) const {
     std::lock_guard<std::mutex> lock(limits_mutex_);
     if (!joint_limits_ || expected_joint_names_.empty()) {
         return true;
     }
     return joint_limits_->validatePositions(
-        expected_joint_names_, joints, "HOME joint reference");
+        expected_joint_names_, joints, makeLimitValidationContext(source));
 }
 
 bool HomeJointReferenceManager::validateAgainstJointLimits(
     const std::vector<double>& home_joints,
     const std::vector<std::string>& joint_names,
-    const rclcpp::Logger& logger) const {
+    const rclcpp::Logger& logger,
+    const std::string& source_override) const {
+    const std::string context =
+        makeLimitValidationContext(source_override.empty() ? source_ : source_override);
     if (home_joints.size() != joint_names.size()) {
         RCLCPP_ERROR(logger,
-                     "HOME joint reference rejected: got %zu joints, expected %zu "
+                     "%s rejected: got %zu joints, expected %zu "
                      "(same order/count as controller 'joints')",
-                     home_joints.size(), joint_names.size());
+                     context.c_str(), home_joints.size(), joint_names.size());
         return false;
     }
 
     std::lock_guard<std::mutex> lock(limits_mutex_);
     if (!joint_limits_) {
-        RCLCPP_ERROR(logger, "HOME joint reference rejected: joint limits are not ready");
+        RCLCPP_ERROR(logger, "%s rejected: planning URDF joint limits are not ready",
+                     context.c_str());
         return false;
     }
-    return joint_limits_->validatePositions(joint_names, home_joints, "HOME joint reference");
+    return joint_limits_->validatePositions(joint_names, home_joints, context);
+}
+
+bool HomeJointReferenceManager::validateEnable(
+    const std::vector<double>& applied_joints,
+    const std::vector<std::string>& joint_names,
+    const rclcpp::Logger& logger,
+    std::string& rejection_reason) const {
+    if (applied_joints.empty()) {
+        if (!session_joints_.empty()) {
+            (void)validateAgainstJointLimits(session_joints_, joint_names, logger);
+            rejection_reason =
+                "HOME_JOINT_ON rejected: " + source_ + " violates planning URDF joint limits";
+        } else {
+            rejection_reason = "HOME_JOINT_ON rejected: no valid HOME joint reference configured";
+        }
+        return false;
+    }
+    if (!validateAgainstJointLimits(applied_joints, joint_names, logger)) {
+        rejection_reason =
+            "HOME_JOINT_ON rejected: " + source_ + " exceeds planning URDF joint limits";
+        return false;
+    }
+    return true;
 }
 
 bool HomeJointReferenceManager::resolve(const std::vector<double>& explicit_ref, int id,
-                                        const rclcpp::Logger& logger, bool log_result) {
+                                        const rclcpp::Logger& logger, bool log_result,
+                                        bool check_limits) {
     if (!hasHome1()) {
         session_joints_.clear();
         source_ = "home_1";
@@ -134,13 +254,16 @@ bool HomeJointReferenceManager::resolve(const std::vector<double>& explicit_ref,
         candidate_source = "home_1";
     }
 
-    if (!acceptJointVector(candidate, candidate_source.c_str(), logger) ||
-        !acceptLimitsIfReady(candidate, logger)) {
+    if (!acceptJointVector(candidate, candidate_source.c_str(), logger)) {
+        return false;
+    }
+    if (check_limits && !acceptLimitsIfReady(candidate, candidate_source, logger)) {
         return false;
     }
 
     session_joints_ = std::move(candidate);
     source_ = std::move(candidate_source);
+    resolved_id_ = id;
 
     if (log_result) {
         RCLCPP_INFO(logger,
@@ -169,31 +292,18 @@ void HomeJointReferenceManager::refreshFromParameters(
     if (node->has_parameter("home_joint_reference_id")) {
         id = static_cast<int>(node->get_parameter("home_joint_reference_id").as_int());
     }
-    if (resolve(explicit_ref, id, node->get_logger(), /*log_result=*/false)) {
+    if (resolve(explicit_ref, id, node->get_logger(), false, false)) {
         return;
     }
-    // Stale invalid preset: session → home_1, then clear the offending param(s).
-    resolve(/*explicit_ref=*/{}, /*id=*/0, node->get_logger(), /*log_result=*/false);
-    if (!explicit_ref.empty() && node->has_parameter("home_joint_reference")) {
-        try {
-            node->set_parameter(rclcpp::Parameter("home_joint_reference", std::vector<double>{}));
-            RCLCPP_WARN(node->get_logger(),
-                        "Cleared invalid home_joint_reference (was %zu joints); fall back to home_1",
-                        explicit_ref.size());
-        } catch (const std::exception& e) {
-            RCLCPP_WARN(node->get_logger(),
-                        "Failed to clear invalid home_joint_reference: %s", e.what());
-        }
-    } else if (id != 0 && node->has_parameter("home_joint_reference_id")) {
-        try {
-            node->set_parameter(rclcpp::Parameter("home_joint_reference_id", 0));
-            RCLCPP_WARN(node->get_logger(),
-                        "Reset invalid home_joint_reference_id=%d → 0 (home_1)", id);
-        } catch (const std::exception& e) {
-            RCLCPP_WARN(node->get_logger(),
-                        "Failed to reset invalid home_joint_reference_id: %s", e.what());
-        }
+    session_joints_.clear();
+    if (!explicit_ref.empty()) {
+        source_ = "home_joint_reference";
+    } else if (id != 0) {
+        source_ = "home_" + std::to_string(id);
+    } else {
+        source_ = "home_1";
     }
+    resolved_id_ = id;
 }
 
 HomeJointReferenceParamUpdate HomeJointReferenceManager::handleParameterUpdates(
@@ -232,11 +342,11 @@ HomeJointReferenceParamUpdate HomeJointReferenceManager::handleParameterUpdates(
         return out;
     }
 
-    if (!resolve(explicit_ref, id, node->get_logger(), /*log_result=*/true)) {
+    if (!resolve(explicit_ref, id, node->get_logger(), true, true)) {
         out.rejected = true;
         out.reason =
             "invalid home_joint_reference / home_joint_reference_id "
-            "(missing home_N, joint count, or limits); "
+            "(missing home_N, joint count, or planning URDF limits); "
             "parameter change rejected, previous value kept";
         RCLCPP_ERROR(node->get_logger(), "%s", out.reason.c_str());
     }

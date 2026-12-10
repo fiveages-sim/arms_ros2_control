@@ -77,6 +77,7 @@ namespace ocs2::mobile_manipulator
             stopMpcThread();
         }
 
+        ctrl_comp_->clearBimanualCoupling();
         ctrl_comp_->resetMpc();
         // Each OCS2 session starts from home_joint_reference (or home_1 fallback).
         ctrl_comp_->applyConfiguredHomeJointReference();
@@ -125,6 +126,7 @@ namespace ocs2::mobile_manipulator
     {
         // RT-safe: only signal MPC worker to stop. Join happens in tryFinishExit().
         // Visualization thread is owned by the controller activate lifetime — do not stop here.
+        ctrl_comp_->pose_reference_manager_->setAcceptingTargets(false);
         ctrl_comp_->discardTelemetryObservation();
         mpc_update_requested_ = false;
         mpc_running_ = false;
@@ -146,6 +148,7 @@ namespace ocs2::mobile_manipulator
 
         if (ctrl_comp_)
         {
+            ctrl_comp_->clearBimanualCoupling();
             ctrl_comp_->clearTrajectoryVisualization();
             ctrl_comp_->resetHomeJointReferenceToHome();
         }

@@ -29,14 +29,21 @@ public:
         const rclcpp_lifecycle::LifecycleNode::SharedPtr& node,
         const std::vector<rclcpp::Parameter>& updates);
 
-    void updateJointLimitsFromURDF(const std::string& robot_description,
-                                   const std::vector<std::string>& joint_names,
-                                   const rclcpp::Logger& logger);
+    bool loadJointLimitsFromUrdfFile(const std::string& urdf_path,
+                                     const std::vector<std::string>& joint_names,
+                                     const rclcpp::Logger& logger);
 
     [[nodiscard]] bool validateAgainstJointLimits(
         const std::vector<double>& home_joints,
         const std::vector<std::string>& joint_names,
-        const rclcpp::Logger& logger) const;
+        const rclcpp::Logger& logger,
+        const std::string& source_override = {}) const;
+
+    [[nodiscard]] bool validateEnable(
+        const std::vector<double>& applied_joints,
+        const std::vector<std::string>& joint_names,
+        const rclcpp::Logger& logger,
+        std::string& rejection_reason) const;
 
     [[nodiscard]] bool hasJointLimits() const;
 
@@ -44,20 +51,25 @@ public:
     [[nodiscard]] const std::vector<double>& home1Joints() const;
     [[nodiscard]] const std::vector<double>& sessionJoints() const { return session_joints_; }
     [[nodiscard]] const std::string& sourceDescription() const { return source_; }
+    void logAppliedReference(const rclcpp::Logger& logger, bool enabled,
+                             const std::vector<double>& joints, bool reset = false) const;
 
 private:
     bool resolve(const std::vector<double>& explicit_ref, int id,
-                 const rclcpp::Logger& logger, bool log_result);
+                 const rclcpp::Logger& logger, bool log_result,
+                 bool check_limits);
     [[nodiscard]] bool acceptJointVector(const std::vector<double>& joints,
                                          const char* label,
                                          const rclcpp::Logger& logger) const;
     [[nodiscard]] bool acceptLimitsIfReady(const std::vector<double>& joints,
+                                           const std::string& source,
                                            const rclcpp::Logger& logger) const;
 
     std::vector<std::string> expected_joint_names_;
     std::vector<std::vector<double>> home_configs_;
     std::vector<double> session_joints_;
     std::string source_{"home_1"};
+    int resolved_id_{0};
     static const std::vector<double> kEmpty;
 
     mutable std::mutex limits_mutex_;

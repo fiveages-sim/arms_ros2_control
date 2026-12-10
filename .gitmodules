@@ -70,3 +70,7 @@
 	path = hardwares/wuji_ros2_control
 	url = git@github.com:fiveages-sim/wuji-ros2-control.git
 	branch = main
+[submodule "hardwares/motrix_ros2_control"]
+	path = hardwares/motrix_ros2_control
+	url = git@github.com:fiveages-sim/motrix-ros2-control.git
+	branch = main

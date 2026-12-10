@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include <atomic>
+#include <mutex>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <ocs2_controller_common/logging/Ros2LogBridge.h>
 #include <ocs2_controller_common/reference/HomeJointReferenceManager.h>
 #include <ocs2_controller_common/reference/PoseBasedReferenceManager.h>
 #include <ocs2_controller_common/rt/AsyncTelemetryPublisher.h>
@@ -119,6 +121,7 @@ namespace ocs2::mobile_manipulator
                 auto_declare("right_ee_frame", info_frames.eeFrame1);
             const bool recompile_libraries = auto_declare(
                 "recompile_libraries", info_frames.recompileLibraries.value_or(true));
+            controller_common::installRos2LogSink();
             FrameOverrides frame_overrides;
             frame_overrides.baseFrame = base_frame;
             frame_overrides.eeFrame = left_ee_frame;
@@ -128,6 +131,15 @@ namespace ocs2::mobile_manipulator
                         recompile_libraries ? "true" : "false");
 
             setupInterface(task_file, lib_folder, urdf_file, frame_overrides);
+            if (interface_ && interface_->hasHomeJointReference())
+            {
+                interface_->setHomeJointReferenceEnabled(false);
+                if (!home_joint_ref_manager_.loadJointLimitsFromUrdfFile(
+                        urdf_file, joint_names_, node_->get_logger()))
+                {
+                    disableHomeJointReference("failed to load planning URDF joint limits");
+                }
+            }
 
             dual_arm_mode_ = interface_->dual_arm_;
 
@@ -272,8 +284,10 @@ namespace ocs2::mobile_manipulator
         /** Exit OCS2: q_home ← home_1, enable ← activateDefault (params themselves unchanged). */
         void resetHomeJointReferenceToHome();
 
-        /** Sync URDF joint limits used to gate HOME joint soft-reference enable. */
-        void updateHomeJointReferenceLimitsFromURDF(const std::string& robot_description);
+        void setHomeJointReferenceEnabled(bool enabled);
+        bool trySetBimanualCoupling(bool enabled);
+        void clearBimanualCoupling();
+        [[nodiscard]] bool isBimanualCoupled() const { return bimanual_coupled_; }
 
         // Get node reference
         std::shared_ptr<rclcpp_lifecycle::LifecycleNode> getNode() const { return node_; }
@@ -296,6 +310,10 @@ namespace ocs2::mobile_manipulator
         std::string getTaskFilePath() const { return task_file_; }
 
     private:
+        std::mutex mpc_run_mutex_;
+        bool bimanual_coupled_{false};
+        bool measured_state_valid_{false};
+
         void setupInterface(const std::string& task_file,
                             const std::string& lib_folder,
                             const std::string& urdf_file,

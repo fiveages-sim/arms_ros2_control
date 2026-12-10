@@ -20,7 +20,8 @@
   - [2.1 FSM 命令](#21-fsm-命令fsm_commandstd_msgsint32)
   - [2.2 转换规则](#22-转换规则)
   - [2.3 WBC（可选）](#23-wbc可选)
-  - [2.4 话题](#24-话题)
+  - [2.4 分体模式（可选）](#24-分体模式可选)
+  - [2.5 话题](#25-话题)
 - [3. JointControlPanel](#3-jointcontrolpanel)
   - [3.1 分类](#31-分类)
   - [3.2 显示单位](#32-显示单位)
@@ -58,11 +59,12 @@ source install/setup.bash
 | 1 | HOME | HOLD → HOME |
 | 2 | HOLD | HOME/OCS2/MOVEJ → HOLD |
 | 3 | OCS2（MPC） | HOLD → OCS2 |
-| 4 | MOVEJ / HOME 下切换 Home↔Rest 姿态 | HOLD → MOVEJ；HOME 下「切换姿态」 |
+| 4 | MOVEJ | HOLD → MOVEJ |
+| 100 | HOME 下切换 Home↔Rest 姿态 | HOME 下「切换姿态」 |
 
 ### 2.2 转换规则
 
-1. **HOME**：可到 HOLD；可多次切换 Home/Rest 姿态（command=4）
+1. **HOME**：可到 HOLD；可多次切换 Home/Rest 姿态（command=100）
 2. **HOLD**：可到 OCS2、MOVEJ 或 HOME
 3. **OCS2 / MOVEJ**：只能回到 HOLD
 
@@ -70,14 +72,34 @@ source install/setup.bash
 
 当运行中的节点里出现 `ocs2_wbc_controller` 时，在 OCS2 状态下显示 WBC 控件：底盘、双臂耦合、左右臂使能、HOME 关节参考、身体模式等，经 `mode_command` 下发。不需要 launch 传入 `wbc_available`。
 
-### 2.4 话题
+### 2.4 分体模式（可选）
+
+FSM 面板在分体/双臂模式下按控制器能力显示“双臂耦合”和“参考关节”开关，复用全身面板的开关组件与区域尺寸，向 `mode_command` 发布 `ARMS_COUPLED` / `ARMS_INDEPENDENT` 与 `HOME_JOINT_ON` / `HOME_JOINT_OFF`。底盘、身体、头部和左右臂独立使能等全身专用控件继续隐藏。
+
+分体 OCS2 区域按“分隔线 → 开关行（`双臂耦合` 与 `参考关节` 左右并排、竖线分隔；仅启用一项时隐藏竖线并居中）→ HOLD”从上到下排列，与全身的“模式控件在上、HOLD 在下”一致；隐藏原状态按钮大框。
+
+面板根据全身/分体选择反馈来源，复用 `WbcCapability` 和 `WbcCurrentState`：
+
+- `ocs2_arm_controller/wbc_capabilities`：读取 `has_home_joint_reference` 与 `has_bimanual_coupling`，判断能力。
+- `ocs2_arm_controller/current_state`：读取 `home_joint_reference_enabled` 与 `bimanual_state`，显示实际开关状态。
+
+耦合时左臂近期有指令则优先跟随左侧，左侧空闲后右臂也可带动两臂，保持开启时的相对位姿。
+
+两者均采用 reliable + transient-local；分体不使用消息中的其他全身字段。FSM 通过已有 `fsm_state` 同步。未收到反馈或无能力时显示灰色且不可点击；有能力时 ON 为绿色、OFF 为红色；分体控件区域仅在 OCS2 下显示，其他 FSM 状态隐藏。退出再进入 OCS2 后跟随控制器恢复默认值，RViz 晚启动也可收到最新状态。与全身相同，后端仍可在其他活跃 FSM 状态处理 CLI 的 `HOME_JOINT_ON` / `HOME_JOINT_OFF` 命令；在 HOLD 中关闭不代表下次进入 OCS2 仍关闭，进入时会恢复 `activateDefault`。
+
+“参考关节”是关节姿态软回拉开关，不触发 HOME 运动，也不改变电机使能。升级后构建分体控制器和本插件，并重启控制进程与 RViz；不新增自定义消息。
+
+### 2.5 话题
 
 | 方向 | 话题 | 类型 |
 |---|---|---|
 | 发布 / 订阅 | `/fsm_command` | `std_msgs/Int32` |
-| 发布 | `mode_command` | `std_msgs/String`（WBC） |
-| 订阅 | `/ocs2_wbc_controller/wbc_capabilities` | `WbcCapability` |
-| 订阅 | `/ocs2_wbc_controller/current_state` | `WbcCurrentState` |
+| 发布 | `mode_command` | `std_msgs/String`（全身及分体） |
+| 订阅 | `ocs2_wbc_controller/wbc_capabilities` | `WbcCapability`（全身） |
+| 订阅 | `ocs2_wbc_controller/current_state` | `WbcCurrentState`（全身） |
+| 订阅 | `ocs2_arm_controller/wbc_capabilities` | `WbcCapability`（分体） |
+| 订阅 | `ocs2_arm_controller/current_state` | `WbcCurrentState`（分体） |
+| 订阅 | `fsm_state` | `std_msgs/Int32`（分体） |
 
 ---
 
