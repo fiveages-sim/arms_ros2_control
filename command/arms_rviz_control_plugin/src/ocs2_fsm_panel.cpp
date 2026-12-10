@@ -11,6 +11,7 @@
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QScreen>
+#include <QSignalBlocker>
 #include <QSizePolicy>
 #include <algorithm>
 #include <cmath>
@@ -385,11 +386,84 @@ namespace arms_rviz_control_plugin
 
         main_layout->addWidget(wbc_container_.get(), 0, Qt::AlignHCenter);
 
+        // ── 全身联合 QP（腰部模式 / 联合 QP 参与的手臂）──
+        // 从 ComplianceForcePanel 移到这里：和「身体模式」「头部模式」同属
+        // 全身层面的一次性设置，排在一起比塞在力控面板里更好找。
+        // 排版与配色直接复用上面 body_combo_box_ 的样式，尺寸也按同一套比例。
+        waist_qp_container_ = std::make_unique<QWidget>(this);
+        waist_qp_container_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        auto* qp_outer = new QVBoxLayout(waist_qp_container_.get());
+        qp_outer->setContentsMargins(0, scaled(4), 0, 0);
+        qp_outer->setSpacing(scaled(3));
+
+        auto* qp_grid = new QGridLayout();
+        qp_grid->setContentsMargins(0, 0, 0, 0);
+        qp_grid->setHorizontalSpacing(scaled(8));
+        qp_grid->setVerticalSpacing(scaled(3));
+        qp_grid->setColumnMinimumWidth(0, pair_label_width);
+
+        const auto make_qp_combo = [&](QComboBox* combo) {
+            combo->setFixedSize(switch_width, combo_height);
+            combo->setStyleSheet(body_combo_box_->styleSheet());
+            // itemData 就是参数原文；读取失败时保持 -1 + placeholder，不造假选项。
+            combo->setCurrentIndex(-1);
+        };
+
+        waist_mode_combo_ = std::make_unique<QComboBox>(this);
+        make_qp_combo(waist_mode_combo_.get());
+        waist_mode_combo_->addItem("自由", QString::fromUtf8("qp_always"));
+        waist_mode_combo_->addItem("被动", QString::fromUtf8("qp_gated"));
+        waist_mode_combo_->setPlaceholderText("读取中…");
+        waist_mode_combo_->setToolTip(
+            "compliance_waist_mode\n"
+            "自由：qp_always —— 腰部关节常驻联合 QP，主动分担手臂负载。\n"
+            "被动：qp_gated —— 平时保持当前指令，只在手臂条件数超阈、接近限位\n"
+            "或伸展比超阈时才把腰放进 QP。");
+
+        joint_solve_arms_combo_ = std::make_unique<QComboBox>(this);
+        make_qp_combo(joint_solve_arms_combo_.get());
+        joint_solve_arms_combo_->addItem("双臂", QString::fromUtf8("both"));
+        joint_solve_arms_combo_->addItem("左臂", QString::fromUtf8("left"));
+        joint_solve_arms_combo_->addItem("右臂", QString::fromUtf8("right"));
+        joint_solve_arms_combo_->setPlaceholderText("读取中…");
+        joint_solve_arms_combo_->setToolTip(
+            "compliance_joint_solve_arms —— 联合 QP 追踪哪只手的 target\n"
+            "双臂：两侧任务行一起求解（默认，腰同时服务两只手）。\n"
+            "左臂/右臂：只把该侧手臂放进 QP，另一侧关节指令冻结。\n"
+            "注意：冻结的是关节，腰部运动仍会带着那条手臂整体平移。");
+
+        auto* waist_label = new QLabel("腰部模式", this);
+        waist_label->setFixedWidth(pair_label_width);
+        waist_label->setStyleSheet(label_style);
+        auto* arms_label = new QLabel("联合 QP", this);
+        arms_label->setFixedWidth(pair_label_width);
+        arms_label->setStyleSheet(label_style);
+        qp_grid->addWidget(waist_label, 0, 0, Qt::AlignVCenter | Qt::AlignLeft);
+        qp_grid->addWidget(waist_mode_combo_.get(), 0, 1, Qt::AlignVCenter | Qt::AlignLeft);
+        qp_grid->addWidget(arms_label, 1, 0, Qt::AlignVCenter | Qt::AlignLeft);
+        qp_grid->addWidget(joint_solve_arms_combo_.get(), 1, 1,
+                           Qt::AlignVCenter | Qt::AlignLeft);
+        qp_outer->addLayout(qp_grid);
+
+        waist_qp_hint_label_ = std::make_unique<QLabel>(
+            "选中即写参数，不需要「应用」。仅全身控制器有效。", this);
+        waist_qp_hint_label_->setWordWrap(true);
+        waist_qp_hint_label_->setStyleSheet(
+            QString("QLabel { color: #666; font-size: %1px; }").arg(scaled(11)));
+        qp_outer->addWidget(waist_qp_hint_label_.get());
+
+        waist_qp_container_->setFixedSize(panel_width,
+                                          waist_qp_container_->sizeHint().height());
+        main_layout->addWidget(waist_qp_container_.get(), 0, Qt::AlignHCenter);
+        waist_qp_container_->setVisible(false);   // 只在 COMPLIANCE 下显示
+
         // Reserve the full WBC height before its initially hidden controls are shown.
         const auto margins = main_layout->contentsMargins();
         setMinimumSize(panel_width + margins.left() + margins.right(),
             margins.top() + title_layout->sizeHint().height()
-            + main_layout->spacing() + wbc_container_->height() + margins.bottom());
+            + main_layout->spacing() + wbc_container_->height()
+            + main_layout->spacing() + waist_qp_container_->height()
+            + margins.bottom());
 
         // Connect signals
         connect(home_to_hold_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onHomeToHold);
@@ -415,6 +489,10 @@ namespace arms_rviz_control_plugin
         connect(head_combo_box_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged), this, &OCS2FSMPanel::onHeadModeChanged);
         connect(body_combo_box_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged), this, &OCS2FSMPanel::onBodyModeChanged);
         connect(ocs2_to_hold_wbc_btn, &QPushButton::clicked, this, &OCS2FSMPanel::onOCS2ToHold);
+        connect(waist_mode_combo_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, &OCS2FSMPanel::onWaistModeChanged);
+        connect(joint_solve_arms_combo_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, &OCS2FSMPanel::onJointSolveArmsChanged);
 
         // Initialize button visibility (initial state is HOLD)
         updateButtonVisibility();
@@ -460,6 +538,32 @@ namespace arms_rviz_control_plugin
         // 节点名跟模式走：分体是 /ocs2_arm_controller，全身是 /ocs2_wbc_controller。
         ocs2_param_client_ = std::make_shared<rclcpp::AsyncParametersClient>(
             node_, wbc_available_ ? "/ocs2_wbc_controller" : "/ocs2_arm_controller");
+
+        // 全身联合 QP 只在全身控制器下存在；分体没有腰部关节，直接禁用并说明原因。
+        if (waist_mode_combo_ && joint_solve_arms_combo_)
+        {
+            const bool wbc = wbc_available_;
+            waist_mode_combo_->setEnabled(wbc);
+            joint_solve_arms_combo_->setEnabled(wbc);
+            if (waist_qp_container_) waist_qp_container_->setEnabled(wbc);
+            if (!wbc)
+            {
+                waist_mode_combo_->setPlaceholderText("仅全身控制器");
+                joint_solve_arms_combo_->setPlaceholderText("仅全身控制器");
+                if (waist_qp_hint_label_)
+                {
+                    waist_qp_hint_label_->setText(
+                        "分体 /ocs2_arm_controller 没有腰部关节，"
+                        "联合 QP 只在 /ocs2_wbc_controller 下有效。");
+                }
+            }
+            else
+            {
+                // 参数服务发现要一点时间：先立即试一次，再延时补一次。
+                syncWaistQpFromController();
+                QTimer::singleShot(800, this, [this]() { syncWaistQpFromController(); });
+            }
+        }
 
         // Create subscriber to listen for FSM command changes
         fsm_command_subscriber_ = node_->create_subscription<std_msgs::msg::Int32>(
@@ -726,6 +830,13 @@ namespace arms_rviz_control_plugin
 
     void OCS2FSMPanel::updateButtonVisibility()
     {
+        // 全身联合 QP 只在 COMPLIANCE 下有用（腰与手臂一起工作时才调）；
+        // 其余分支自己不用管，这里统一先关掉，COMPLIANCE 分支再打开。
+        if (waist_qp_container_)
+        {
+            waist_qp_container_->setVisible(false);
+        }
+
         // Update FSM buttons visibility based on current state
         if (current_state_ == "HOME")
         {
@@ -868,6 +979,10 @@ namespace arms_rviz_control_plugin
             if (compliance_preset_row_)
             {
                 compliance_preset_row_->setVisible(true);
+            }
+            if (waist_qp_container_ && wbc_available_)
+            {
+                waist_qp_container_->setVisible(true);
             }
             updateCompliancePresetButtonStyles();
 
@@ -1262,6 +1377,158 @@ namespace arms_rviz_control_plugin
         publishModeCommand(current_wbc_state_.home_joint_reference_enabled
                                ? "HOME_JOINT_OFF"
                                : "HOME_JOINT_ON");
+    }
+
+    // ───────────────── 全身联合 QP（腰部模式 / 联合 QP 手臂） ─────────────────
+
+    void OCS2FSMPanel::setStringParamAsync(
+        const std::string& name, const std::string& value,
+        std::function<void(bool, const std::string&)> done)
+    {
+        if (!ocs2_param_client_ || !ocs2_param_client_->service_is_ready())
+        {
+            if (done) done(false, "控制器参数服务不可用");
+            return;
+        }
+        (void)ocs2_param_client_->set_parameters(
+            {rclcpp::Parameter(name, value)},
+            [this, done](std::shared_future<
+                std::vector<rcl_interfaces::msg::SetParametersResult>> future) {
+                bool ok = true;
+                std::string reason;
+                try
+                {
+                    for (const auto& result : future.get())
+                    {
+                        if (result.successful) continue;
+                        ok = false;
+                        if (!reason.empty()) reason += "; ";
+                        reason += result.reason;
+                    }
+                }
+                catch (const std::exception& exception)
+                {
+                    ok = false;
+                    reason = exception.what();
+                }
+                QMetaObject::invokeMethod(
+                    this, [done, ok, reason]() { if (done) done(ok, reason); },
+                    Qt::QueuedConnection);
+            });
+    }
+
+    void OCS2FSMPanel::readStringParamAsync(
+        const std::string& name, std::function<void(const std::string&)> done)
+    {
+        if (!ocs2_param_client_ || !ocs2_param_client_->service_is_ready()) return;
+        (void)ocs2_param_client_->get_parameters(
+            {name},
+            [this, done](std::shared_future<std::vector<rclcpp::Parameter>> future) {
+                std::string value;
+                try
+                {
+                    const auto params = future.get();
+                    if (!params.empty() &&
+                        params.front().get_type() ==
+                            rclcpp::ParameterType::PARAMETER_STRING)
+                    {
+                        value = params.front().as_string();
+                    }
+                }
+                catch (const std::exception&)
+                {
+                    return;
+                }
+                if (value.empty()) return;
+                QMetaObject::invokeMethod(
+                    this, [done, value]() { if (done) done(value); },
+                    Qt::QueuedConnection);
+            });
+    }
+
+    void OCS2FSMPanel::syncWaistQpFromController()
+    {
+        readStringParamAsync("compliance_waist_mode",
+            [this](const std::string& mode)
+            {
+                if (!waist_mode_combo_) return;
+                // 旧参数名 qp 视作 qp_always
+                const QString data = QString::fromStdString(
+                    mode == "qp" ? "qp_always" : mode);
+                QSignalBlocker blocker(waist_mode_combo_.get());
+                const int index = waist_mode_combo_->findData(data);
+                if (index >= 0)
+                {
+                    waist_mode_combo_->setCurrentIndex(index);
+                    return;
+                }
+                // launch/命令行可能设成 follow_target / manual / off：不造假选项，
+                // 清空选择显示“其他：xxx”，既不冒充自由/被动也仍然可改。
+                waist_mode_combo_->setCurrentIndex(-1);
+                waist_mode_combo_->setPlaceholderText(
+                    QString("其他：%1").arg(QString::fromStdString(mode)));
+            });
+        readStringParamAsync("compliance_joint_solve_arms",
+            [this](const std::string& mode)
+            {
+                if (!joint_solve_arms_combo_) return;
+                const QString data = QString::fromStdString(mode);
+                QSignalBlocker blocker(joint_solve_arms_combo_.get());
+                const int index = joint_solve_arms_combo_->findData(data);
+                if (index >= 0)
+                {
+                    joint_solve_arms_combo_->setCurrentIndex(index);
+                    return;
+                }
+                joint_solve_arms_combo_->setCurrentIndex(-1);
+                joint_solve_arms_combo_->setPlaceholderText(
+                    QString("其他：%1").arg(QString::fromStdString(mode)));
+            });
+    }
+
+    void OCS2FSMPanel::onWaistModeChanged(int index)
+    {
+        if (!waist_mode_combo_ || index < 0) return;
+        const std::string mode =
+            waist_mode_combo_->itemData(index).toString().toStdString();
+        if (mode != "qp_always" && mode != "qp_gated") return;   // 下拉里只有这两项
+        setStringParamAsync("compliance_waist_mode", mode,
+            [this, mode](bool ok, const std::string& reason)
+            {
+                if (!ok)
+                {
+                    syncWaistQpFromController();   // 回读真值，别在界面上骗人
+                    RCLCPP_WARN(node_->get_logger(),
+                                "compliance_waist_mode=%s 写入失败: %s",
+                                mode.c_str(), reason.c_str());
+                    return;
+                }
+                RCLCPP_INFO(node_->get_logger(),
+                            "OCS2FSMPanel: compliance_waist_mode=%s", mode.c_str());
+            });
+    }
+
+    void OCS2FSMPanel::onJointSolveArmsChanged(int index)
+    {
+        if (!joint_solve_arms_combo_ || index < 0) return;
+        const std::string mode =
+            joint_solve_arms_combo_->itemData(index).toString().toStdString();
+        if (mode != "both" && mode != "left" && mode != "right") return;
+        setStringParamAsync("compliance_joint_solve_arms", mode,
+            [this, mode](bool ok, const std::string& reason)
+            {
+                if (!ok)
+                {
+                    syncWaistQpFromController();
+                    RCLCPP_WARN(node_->get_logger(),
+                                "compliance_joint_solve_arms=%s 写入失败: %s",
+                                mode.c_str(), reason.c_str());
+                    return;
+                }
+                RCLCPP_INFO(node_->get_logger(),
+                            "OCS2FSMPanel: compliance_joint_solve_arms=%s",
+                            mode.c_str());
+            });
     }
 
     void OCS2FSMPanel::onBodyModeChanged(int index)

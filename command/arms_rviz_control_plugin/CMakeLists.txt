@@ -11,6 +11,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(ament_cmake REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
 find_package(rviz_common REQUIRED)
 find_package(rviz_ogre_vendor REQUIRED)
 find_package(rviz_rendering REQUIRED)
@@ -69,6 +70,7 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
   Qt${QT_VERSION_MAJOR}::Widgets
   ament_index_cpp::ament_index_cpp
   ${rclcpp_TARGETS}
+  rclcpp_action::rclcpp_action
   rviz_common::rviz_common
   rviz_ogre_vendor::OgreOverlay
   rviz_rendering::rviz_rendering

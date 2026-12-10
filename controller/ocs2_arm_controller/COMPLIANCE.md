@@ -42,17 +42,55 @@ ros2 topic pub /fsm_command std_msgs/msg/Int32 "data: 5" -1
 点列（4 个角点即可）作为**一条**消息下发，控制器自己圆角、排时间、按时间回放，
 并把解析出的目标速度作为位控轴前馈（`v = v_ff + K·Δx + I`，力控轴不参与）。
 
+三条通道内容完全一致，规划/校验走同一个 `onPathMessage()`；**都在 `enter()` 里
+创建、`exit()` 里销毁，所以只在 COMPLIANCE 状态存在**。
+
 ```
-/<side>_compliance_path      arms_ros2_control_msgs/CompliancePath     reliable, depth 1
+/<side>_compliance_path      arms_ros2_control_msgs/CompliancePath     reliable, depth 1   (Topic)
+/compliance_send_path        arms_ros2_control_msgs/action/ExecuteCompliancePath            (Action)
+/compliance_path_settings    arms_ros2_control_msgs/srv/SetCompliancePathSettings           (Service)
 ```
+
+| 通道 | 什么时候用 |
+|---|---|
+| **Action** `/compliance_send_path` | 推荐。goal 受理 → 10 Hz feedback（`state`/`elapsed`/`total`/`progress`）→ result（`success`/`state`/`message`/`elapsed`），支持 cancel。一条轨迹可能跑几十秒，Service 那种「阻塞等一个 bool」表达不了进度、取消和三种结局 |
+| **Topic** `/<side>_compliance_path` | 纯流式：不要回执、不想管 goal 生命周期的调用方。**没有订阅者时消息被静默丢弃**，所以不在 COMPLIANCE 就发了不会有任何报错 |
+| **Service** `/compliance_path_settings` | 只写轨迹默认值（`frame_id`/`speed`/`accel`/`lat_accel`/`duration`/`loops`），不规划。写到内存，重启或退出 COMPLIANCE 后仍在（字段在成员里） |
+
+```bash
+# 轨迹设置（arm: left / right / both）
+ros2 service call /compliance_path_settings \
+  arms_ros2_control_msgs/srv/SetCompliancePathSettings \
+  "{arm: 'both', frame_id: 'base_link', duration: 60.0, loops: 2}"
+
+# 轨迹下发（--feedback 才看得到进度）
+ros2 action send_goal /compliance_send_path \
+  arms_ros2_control_msgs/action/ExecuteCompliancePath \
+  "{arm: left, path: {header: {frame_id: 'base_link'}, points: [...]}}" --feedback
+# Result: success=true state=done "已完成，目标保持在终点" elapsed=5.06
+```
+
+**设置的回退规则**：消息里 `header.frame_id` 为空、`speed`/`accel`/`lat_accel`/
+`duration` 为 `0`、`loops` 为 `0` 时，用设置服务里存的值补上；消息里非 0 就以
+消息为准（**消息永远优先**）。不调用设置服务 = 完全旧行为。
+
+Action 的 goal 只校验 `arm`（`left`/`right`）；`points/kinds/via` 长度、TF 转换、
+规划约束的校验在 `handlePathAccepted` 里做 —— 这样拒绝原因能随 result 一起回
+（`state=rejected`），而不是只丢在日志里。同一臂只允许一个在飞的 goal，新 goal
+会把旧的以 `state=aborted / "被同一手臂的新 goal 抢占"` 收掉。
+
+#### `CompliancePath` 字段
 
 | 字段 | 含义 |
 |------|------|
-| `header.frame_id` | 角点坐标系（与 `*_target/stamped` 同一套 TF 语义，内部转到 `compliance_teleop_base_frame`） |
+| `header.frame_id` | 角点坐标系（与 `*_target/stamped` 同一套 TF 语义，内部转到 `compliance_teleop_base_frame`）；空 = 用设置值 |
 | `points` | 每点 7 个：`x,y,z,qx,qy,qz,qw`（m / 四元数） |
-| `blend_radius` | 圆角半径 [m]，0 = 不圆角 |
-| `speed` / `accel` | 轨迹速度 / 切向加减速 [m/s, m/s²]，都必须 > 0 |
+| `kinds` | 可选，与 `points` 的端点一一对应：`0`=直线（默认）、`1`=圆弧。空 = 全直线 |
+| `via` | 可选，每个 `KIND_ARC` 端点一组 `x,y,z`（按圆弧出现顺序）—— MoveC 的中间点 |
+| `blend_radius` | 圆角半径 [m]，0 = 不圆角（每段独立加减速、角点停到 0）；>0 = 整条一条梯形曲线 + 圆角过渡 |
+| `speed` / `accel` | 轨迹速度 / 切向加减速 [m/s, m/s²]，0 = 用设置值（再取控制器默认） |
 | `lat_accel` | 圆角向心加速度上限 [m/s²]，实际速度 = `min(speed, √(lat_accel·r))`；0 = 不限 |
+| `duration` | 总时长 [s]（含全部 `loops`，不含入段）；>0 时按 `v→v/k`、`a→a/k²` 等比缩放命中该时长，忽略 `speed`/`accel` 的绝对值 |
 | `closed` / `loops` | 是否闭合回路 / 循环趟数。**开链路径按往返执行**：第 2 趟反向走回，奇数趟停在末端、偶数趟回到起点 |
 
 行为：
@@ -89,6 +127,325 @@ ros2 topic pub /fsm_command std_msgs/msg/Int32 "data: 5" -1
 明显变慢（`accel/jerk` 是加速度爬升时间，2.0 配 `accel=0.1` 即 50 ms），
 太大则退化回梯形。与 `compliance_path_corner_dwell` 配合使用时，
 dwell 从 S 曲线结束时（速度、加速度均为 0）开始计时。
+
+规划失败（角点数/长度/参数非法）会打 `ERROR` 并**不**执行，不会留下半条轨迹。
+
+#### 圆弧段（MoveC，`kinds` + `via`）
+
+第 k 个端点标 `kinds[k] = 1` 时，那一段不再是直线，而是**过三点（上一点 →
+`via` → 本端点）的真圆弧**：
+
+```
+几何：外接圆心 = 三条中垂线交点；扫角恒为正、方向编码在旋转轴里，
+      所以 via 一定落在上一点 → 本端点这段弓上；三点共线时自动退化成直线。
+前馈：切向 = 圆弧解析切线 × 弧长速度（不是差分、不依赖消息流），
+      所以圆弧段的 v_ff 与直线段同等级精度。
+```
+
+要点：
+
+- **整圆**需要拆两段：`via` 与端点重合时三点退化成共线，无法定圆。
+- **圆弧半径参与 `lat_accel` 限速**：实际速度 = `min(speed, √(lat_accel·R))`，
+  `R` 取所有圆弧段的最小半径（与角点圆角共用同一个限速通道）。
+- **圆弧与 `blend_radius` 混用**：显式圆弧不再做角点圆角过渡。若连接处切向
+  不连续（真尖角），会自动退回「每段停到 0」模式（否则在角点会出现速度方向
+  突变，不可执行）；相切连接则保持整条梯形/S 曲线，不停。
+- **姿态**：圆弧段按弧长比例 slerp 到端点姿态，`omega_per_meter` 与直线段一致。
+
+RViz 面板（`ComplianceForcePanel` → **轨迹**页）的文本语法：
+
+```
+# 直线：7 个数
+0.717 0.416 0.819 0 0 0 1
+# 圆弧：行首写 C，一共 10 个数 —— via(3) + 终点位姿(7)
+C  0.75 0.45 0.82   0.78 0.416 0.82 0 0 0 1
+```
+
+#### 文本里怎么表达 MoveC（框里直接敲）
+
+输入框**每一行 = 一个脚点，或者一段圆弧**，靠行首有没有 `C` 和数的个数区分：
+
+| 行 | 个数 | 含义 |
+|---|---|---|
+| `X Y Z  Qx Qy Qz Qw` | 7 | 从上一脚点**直线**走到这里 |
+| `C  viaX viaY viaZ  X Y Z  Qx Qy Qz Qw` | 10 | 从**上一脚点**出发，经过 via，到 X Y Z 的**圆弧** |
+| `C  aX aY aZ  viaX viaY viaZ  X Y Z  Qx Qy Qz Qw` | 13 | 同上，但**自带起点** `a`（必须与上一脚点重合，否则报错） |
+
+两种 C 行都是"三点定圆"：平面、圆心、半径、扫角、转向全自动算，**不需要另填任何参数**。
+劣弧还是优弧由 via 落在 起点→终点 的哪一侧决定。结果表最后一列会显示算出来的
+`圆弧 R=100.0 45.0°`，摘要行会给出圆弧段数和弧长（按真弧长算，不是弦长）。
+
+为什么要有 13 个数那种写法：脚本/别的工具给的 MoveC 都是「起点 : 途径点 : 终点」三组坐标，
+原样抄进来就行，不用自己删掉前 3 个数。
+
+一线 + 45° 弧 + 一线（R=100 mm）：注意 C 行的弧起点就是**紧挨着的上一行** `0.6600`，
+`0.6000` 那行只是入段直线。
+
+```text
+0.6000 -0.5000 0.9585   0.707107 0 0.707107 0        # 入段直线起点
+0.6600 -0.5000 0.9585   0.707107 0 0.707107 0        # 圆弧起点
+C 0.6982683 -0.4923880 0.9585   0.7307107 -0.4707107 0.9585   0.707107 0 0.707107 0
+0.8014214 -0.4000000 0.9585   0.707107 0 0.707107 0  # 出段直线终点
+```
+
+同一段弧也可以用 13 个数写成一行（自带起点，多写的 `0.6600 -0.5000 0.9585` 必须
+与上一脚点重合）：
+
+```text
+C 0.6600 -0.5000 0.9585   0.6982683 -0.4923880 0.9585   0.7307107 -0.4707107 0.9585   0.707107 0 0.707107 0
+```
+
+常见错误：
+
+| 写法 | 结果 |
+|---|---|
+| C 行只有 7 / 12 / 16 个数 | 报错，提示应为 10 或 13 的整数倍 |
+| 13 个数但起点 ≠ 上一脚点 | 报错并给出相差多少 mm（避免凭空多出一条直线） |
+| 13 个数写在第一行 | 报错：前面没有脚点可接 |
+| 第 1 个脚点是 C 行（10 个数） | 报错：路径起点前面没有段可连 |
+| 三点共线 | 不建弧，退化成直线（结果表显示"直线（圆弧退化）"） |
+| 一段弧想画整圆 | 做不到，请拆成两段（例如两个半圆） |
+
+「画弧」区的那几个按钮就是往框里写这些行，不想手敲就用它们。
+
+##### 面板里直接画圆弧（MoveC 三点）
+
+轨迹页（面板顶部四个标签：**力控 / 辨识 / 负载 / 轨迹**）的「轨迹点」区就是
+MoveC 接口本身：**类型选「圆弧」，给 3 个点，出一段圆弧**。不用选平面、
+不用填圆心/半径/角度 —— 平面、圆心、半径、扫角、转向全部由三点唯一确定。
+
+| 输入 | 含义 |
+|---|---|
+| **起点** (x,y,z) | 圆弧的起点 —— **会写进路径**，是一个真实脚点（上一点直线走到它） |
+| **途径** (x,y,z) | 圆弧上的一个中间点 —— **只用来定圆，不写进路径**，不是脚点 |
+| **终点** (x,y,z) | 圆弧的终点 —— **也会写进路径** |
+| 姿态 (qx,qy,qz,qw) | 只决定写进路径的两个脚点朝哪个方向，**不参与定圆** |
+
+每行的 `取当前点` 把机械臂现在的 TCP **位置 + 姿态**一起抄下来；圆弧起点行另外
+有 `接上一点`（起点 = 输入框最后一个脚点，圆弧直接接在已有路径后面）、途径行有
+`←选中`（途径点 = 结果表里选中的那一行，用来把已有折线改道成弧）。
+
+姿态用**四元数**而不是 RPY：四元数与旋转一一对应（严格说是 q 与 −q 二对一，
+二者表示同一旋转），没有万向锁、也不存在 RPY 那种多解；平移到文本里就是输入框
+同一种 7 数格式，抄写不丢精度。面板读入时统一归一到 `w ≥ 0` 的分支，所以同一个
+姿态永远显示同一组数。四个数正常不用手改 —— `取当前点` / `接上一点` 会自动填。
+
+| 四元数 | 合法性 |
+|---|---|
+| 四个数全 0 | 不表示任何旋转 → 拒绝，按单位姿态 `(0,0,0,1)` 生成并提醒 |
+| 长度 ≠ 1 | 插入前按比例归一化，并在提示里报告原长度 |
+| q 与 −q | 同一个旋转，统一取 `w ≥ 0` 那一组 |
+
+生成的两行：
+
+```
+<起点 x y z  quat>              ← 普通脚点，7 个数
+C  <途径 x y z>  <终点 x y z>  quat   ← 圆弧段：经过途径、到终点，10 个数
+```
+
+`C` 行与 `CompliancePath.msg` 的 `kinds[k]=1 + via` 完全对应，控制器直接调
+`PathPlan::add_arc3`，所以面板画出来的就是控制器会走的那条弧。
+
+##### 三个空间点能唯一确定轨迹吗？
+
+**能 —— 前提是三点不共线。** 具体说唯一的是这四样：外接圆（圆心 + 半径）、
+圆所在的平面、以及"经过途径点、从起点到终点"的那段弧（含扫角与转向）。
+
+自检（`tools/movec_selftest.cpp` 第 9 节，直接编译控制器那份 `CompliancePath.cpp`）：
+
+| 性质 | 测法 | 结果 |
+|---|---|---|
+| 确定性 | 同一组三点算 5 次，逐点比对采样位置 | 逐位一致（dev = 0） |
+| 首尾颠倒 | (a,v,c) vs (c,v,a) | 同一圆心 / 半径 / 扫角（只是反向走） |
+| 刚体变换不变 | 三点施加任意旋转 + 平移 | 半径、扫角不变；采样点逐一对应（<1e-12） |
+| 退化 | 三点共线 / 起点=途径点 | 不建弧，退化成直线（数学上没有外接圆） |
+
+**但"唯一"不等于"数值可信"**：三点越接近共线，半径按 **1/弧高** 发散 ——
+
+| 途径点离弦高度 h（弦长 200 mm） | 半径 R | 弧高 |
+|---|---|---|
+| 10 mm | 0.51 m | 10 mm |
+| 1 mm | 5.0 m | 1 mm |
+| 0.1 mm | 50 m | 0.1 mm |
+| 0.01 mm | 500 m | 0.01 mm |
+
+几何上每种情况都唯一，但 h < 0.1 mm 时这条"弧"和直线的差别已经小于一个丝。面板在
+**劣弧弧高 < 0.2 mm** 时会插入成功但给橙色提醒：
+
+```
+⚠ 三点几乎共线（弧高仅 0.100 mm，R=50.0 m）：这段弧实际≈直线。
+  想画明显的弧请把途径点移离弦线。
+```
+
+另外，脚本/面板用的 Python 镜像与控制器 C++ 实现在 40 组随机三点上对比：半径相对
+误差 2.2e-16、扫角绝对误差 8.9e-16 rad、圆心完全一致 —— 所以长度估算、圆弧径向
+偏差分析用的几何与机器人真正执行的是同一条。
+
+三个点怎么定这段弧（与控制器同一套）：
+
+- 外接圆心 = 三条中垂线交点；扫角恒为正、方向编码在旋转轴里；
+- **途径点落在起点→终点的哪一侧，就决定走劣弧还是优弧** —— 同一个起点/终点，
+  途径点放到另一边就能走 330° 的大弧；
+- 三点共线 → 定不出圆，面板直接拒绝并提示；
+- 起点 = 终点 → 一段圆弧表达不了 360°，面板也会拒绝（**整圆请给两段**：
+  起点→对径点、对径点→起点，再勾上「圆弧间不停车」就能一口气走完）。
+
+快捷按钮（一共 2 个，外加每行都有 `取当前点`）：
+
+| 按钮 | 作用 |
+|---|---|
+| `取当前点`（每行都有） | 把机械臂现在的 TCP **位置 + 姿态**一起抄下来：X/Y/Z 进这一行，姿态四元数进「姿态」四个框。所以「取当前点 → 改终点坐标 → 插入」就是一条保持当前姿态的直线/圆弧 |
+| `接上一点`（圆弧起点行） | 起点 = 输入框**最后一个脚点**（位置 + 姿态），圆弧直接接在那条路径后面，没有多余入口直线。想从机械臂现在的位置起弧就用同一行的 `取当前点` |
+| `←选中`（途径行） | 途径点 = 下方结果表里选中的那一行。想把**已有的脚点**当成途径点（让弧穿过它）就用这个 |
+
+起点/终点**没有** `←选中`：这两个本来就是“当前 TCP / 上一脚点”，从结果表里随便
+挑一行当弧的端点，等于让手臂先走一段回头路，实际用不上。姿态四个框也不需要手抄
+—— `取当前点` / `接上一点` 都会自动填，留着它是为了让你核对将要写进去的四元数。
+
+插入后状态栏会回报算出来的量，便于核对再下发：
+
+```
+已插入 MoveC 圆弧：R=100.0 mm，扫角 90.0°，圆心 (0.700, 0.300, 0.950) m；
+起点 (0.800, 0.300, 0.950) → 终点 (0.700, 0.400, 0.950) m
+```
+
+##### 多条轨迹怎么拼接
+
+规则只有两条：
+
+- **同一个矩阵里按顺序排列 = 一条连续轨迹**。普通行是直线段，`C` 行是圆弧段，
+  段与段首尾自动相接（上一段的终点就是下一段的起点）。想接多段就在末尾继续写。
+- **并列写多个矩阵 = 多条独立路径**，只能用「组」下拉切换查看/下发，**不会自动串
+  成一条**。要连成一条，就把它们的内容并进同一个矩阵里。
+
+停车行为：
+
+- `blend_radius = 0`（默认）→ 每个中间脚点都减速到 0 再转向；
+- 勾「圆弧间不停车」且接缝**相切**（例如两段半圆拼整圆、直线与圆弧相切）→ 不停车，
+  一口气走完；
+- 接缝切向不连续（真尖角）时控制器会自动退回「每段停到 0」，不会出现速度突变；
+- 不停车模式下开链路径**不支持多圈**（会瞬移回起点），面板会拦住并提示把圈数设为 1。
+
+> **`blend_radius` 的数值对含圆弧的路径不起作用。** `CompliancePath.cpp` 的圆角
+> 几何分支是 `if (limits.blend_radius > 0.0 && !explicit_arc)`（第 306 行）——
+> 路径里只要有 `kinds[k]=1`，整段跳过，所以 `1 mm` 和 `50 mm` 行为完全一样，只是
+> `>0` 与 `=0` 的区别（`stop_at_waypoints_ = !(blend_radius > 0)`）。
+>
+> 它真正当半径用只在**纯折线圆角过渡**（没有任何 `C` 行）时：切点长 =
+> `R·tan(θ/2)`，控制器再按「相邻两角的切点长之和 ≤ 0.9×边长」（`kEdgeUse`，见
+> `CompliancePath.h:85`）全局等比缩小。所以 R 设太大不会失控，只会被压回去、白
+> 吃掉直线段；经验值 **R ≤ 0.45×最短边长**（两个 90° 角相邻时）。转角 > 170° 的
+> 角直接跳过不圆化。`lat_accel` 同时限速 `v ≤ √(a_lat·R)`（0 = 不限），要走成真
+> 圆角得一起给。
+
+预览（`/compliance_path_markers`）会：
+
+- 按**真实曲率采样**画出圆弧（不是两点直连的折线）；
+- 用颜色标曲率（蓝 = 直线，红 = R ≤ 50 mm）；
+- 在每段圆弧中点标 `R xx.x mm`；
+- 沿路径放走向箭头。
+
+##### 怎么验证 MoveC
+
+**第零步：RViz 上应该自动出现**
+
+控制器在 `plan.build()` 成功后**自动**把轨迹发到 `/compliance_path_markers`
+（`StateCompliance::publishPathPreview`）：按 `PathPlan::sample()` 采样，所以
+圆弧画出来是弧、不是角点之间的弦；曲率配色、`R xx.x mm / xxx deg` 标注、起终点
+球都带上。**面板、脚本、别的节点发的路径都一样自动显示**，不需要额外开关。
+
+要看到它，只需 RViz 里：
+
+1. Displays 里有 `CompliancePath`（`MarkerArray`，话题 `/compliance_path_markers`）且勾选
+   —— `w2_description/config/rviz/fullbody.rviz` 里已经配好；
+2. Fixed Frame 能变换到路径的 frame（脚本用 `base_footprint`，面板默认 `base_link`；
+   w2 的 Fixed Frame 是 `world`，跳数存在即可）。
+
+**只画不动（真机跑之前先确认形状）**：
+
+```bash
+python3 run_compliance_z_path.py --shape circle --arc-radius 0.1 --preview-only
+```
+
+不进 COMPLIANCE、不动手臂、不写参数，只把轨迹预览发到 `/compliance_path_markers`
+然后退出。RViz 里应看到蓝色圆弧 + `R 100.0 mm / 180deg` 标注 + 绿/红起终点。
+
+> 脚本真正跑的时候**默认不再自己发**预览（控制器会发），否则两个发布者互相
+> `DELETEALL` 会闪一下。要强制脚本发加 `--preview`；想先看几秒再动加
+> `--preview-hold 3`。
+
+**第一步：纯几何自检（不接机器人、不用 ROS）**
+
+```bash
+g++ -std=c++17 -O2 -I/usr/include/eigen3 \
+    -Isrc/arms_ros2_control/libraries/arms_controller_common/include \
+    tools/movec_selftest.cpp \
+    src/arms_ros2_control/libraries/arms_controller_common/src/FSM/CompliancePath.cpp \
+    -o /tmp/movec_selftest && /tmp/movec_selftest
+```
+
+直接编译**正在跑的那份 `CompliancePath.cpp`**，验证 50 项：半圆/优弧扫角、
+圆心半径、采样点是否真在圆上、前馈切向、姿态 slerp、共线退化、切线连续不停车、
+`lat_accel` 用弧半径限速、整圆必须两段。改动 `add_arc3` 后先跑这个。
+
+**第二步：真机走圆弧（力控模式下）**
+
+脚本也改成了三点接口，`--movec "起点 : 途径点 : 终点"`（可重复，多段自动首尾相接）：
+
+```bash
+# 一段半圆（R=100 mm）
+python3 run_compliance_z_path.py --repeat 3 \
+    --movec "0.70,0.20,0.95 : 0.80,0.30,0.95 : 0.70,0.40,0.95"
+
+# 整圆 = 两段半圆（第二段起点必须等于第一段终点，否则直接报错）
+python3 run_compliance_z_path.py --repeat 3 \
+    --movec "0.70,0.20,0.95 : 0.80,0.30,0.95 : 0.70,0.40,0.95" \
+    --movec "0.70,0.40,0.95 : 0.60,0.30,0.95 : 0.70,0.20,0.95"
+
+# 老的两条形状生成器仍在（内部就是按三点算的）
+python3 run_compliance_z_path.py --shape circle --arc-radius 0.1 --repeat 3
+
+# 直线 → 90° 圆弧 → 直线：连接处相切，中间不停车
+python3 run_compliance_z_path.py --shape arc-demo --arc-radius 0.1 --repeat 3
+```
+
+想自己拼任意角度时用 `--lead` / `--tail` 补两段**直线**：
+
+```bash
+# 直线 60 mm → 45° 圆弧（R=100 mm）→ 直线 100 mm，两处相接都是相切
+python3 run_compliance_z_path.py --repeat 3 \
+    --speed 0.04 --blend 0.001 \
+    --lead "0.600,-0.500,0.9585" \
+    --tail "0.8014214,-0.4000000,0.9585" \
+    --movec "0.660,-0.500,0.9585 : 0.6982683,-0.4923880,0.9585 : 0.7307107,-0.4707107,0.9585"
+```
+
+| 选项 | 含义 |
+|---|---|
+| `--lead X,Y,Z` | 入段直线起点：从它直线走到第一段弧的起点 |
+| `--tail X,Y,Z` | 出段直线终点：最后一段弧走完后直线走到它 |
+| `--blend 0.001` | 非 0 → 整条路径一条梯形曲线，脚点**不停车**（要求接缝相切） |
+
+`--movec` / `--lead` / `--tail` 的坐标都是**右臂**系（`base_footprint`），
+执行左臂时自动镜像到 Y 的负侧 —— 和内置点列一致，不用自己算左右。
+
+另外，路径的**第一段之前**控制器会自动补一条入段直线：从下发瞬间的实测 TCP
+用同一条梯形曲线走到 P1（`path_prologue_*`），所以不必先把机器人摆到 P1 上；
+但为了每次试验可比，还是建议先摆到 `--lead` 附近，让入段只有几厘米。
+
+跑完终端直接给出圆弧验证表（与直线度同一套逻辑，只是把「横向偏差」换成
+「径向偏差 `‖meas−center‖ − R`」）：
+
+```
+===== MoveC 圆弧径向偏差 =====
+  弧     半径mm      扫角°     采样     径向max      RMS       终点      Z行程    判定
+  1    100.0    180.0    601      0.35     0.21     0.02     0.41  PASS
+  2    100.0    180.0    601      0.38     0.24     0.03     0.43  PASS
+```
+
+- 结果同时写入汇总 CSV 的 `arc_*` 列；
+- 出图 `..._arc.png`（左：沿弧距离 vs 径向偏差；右：逐弧 max/RMS 柱状）；
+- `--shape circle` 时直线度表会显示「无直线段」——正常，整条都是弧。
 
 规划失败（角点数/长度/参数非法）会打 `ERROR` 并**不**执行，不会留下半条轨迹。
 
@@ -167,7 +524,9 @@ OCS2FSMPanel 在 COMPLIANCE 下还提供 **软/中/硬** 刚度预设（写 `com
 
 ## 辨识功能
 
-RViz **ComplianceForcePanel** 将底层位置环／接触链路辨识和末端负载辨识放在两个标签中。
+RViz **ComplianceForcePanel** 把力控设定、位置环／接触链路辨识、末端负载辨识、
+轨迹规划四件事做成四个标签页（**力控 / 辨识 / 负载 / 轨迹**），只留状态头常驻 ——
+切到轨迹页时不会白占着力控表的高度。
 当前分支的位置环辨识只有面板客户端，尚无对应服务端；负载辨识可直接使用。
 未显示面板时通过 **Panels → Add Panel → ComplianceForcePanel** 添加。
 
@@ -380,6 +739,7 @@ COMPLIANCE 力控轴在新零偏标定完成前保持禁用。校准过程与零
 | `compliance_hybrid_force_ki_max` | `10.0` | 积分上限 |
 | `compliance_hybrid_force_ki_leak` | `0.5` | 积分泄漏 [1/s]；拖拽振荡时调大（0.5–1.5） |
 | `compliance_hybrid_force_deadband` | `0.5` | 力误差死区 |
+| `compliance_hybrid_force_vel_damping` | `0.0`（关闭） | 力控轴速度阻尼 B：`v -= B·fade·J·q̇`，`fade = clamp(|v|/(force_vmax/3), 0, 1)`。稳态和低速力响应基本不受影响；高速时给 8~10 Hz 手腕/工具模态补阻尼，抑制力控方向的极限环。建议 0.3~0.8；B=0.5 时该模态的环路负阻尼约降 1/3~1/2。注意：fade≈1 时等效导纳降到 `1/(D(1+B))`，高速力响应的速度会慢约 `(1+B)` 倍 |
 | `compliance_hybrid_force_contact_eps` | `0.0`（关闭） | 接触门控阈值 [N]/[Nm]。>0 时，自由段清零力积分；滤波力超过阈值后进入接触导纳，退出门限为 0.6·eps。主动接近物体时应启用；它解决自由段积分充能，底层位置指令积压另由伺服守卫限制。阈值需高于噪声且低于目标接触力，力与力矩须分别核对量纲 |
 | `compliance_hybrid_force_approach_vel` | `0.0`（关闭） | 自由段接近速度的请求值；`0` 退回 `f_eff/D`。启用伺服守卫后，两种请求都受力增长预算和指令领先量限制，实际可能低于该值；旋转轴使用时须按 rad/s 核对 |
 | `compliance_force_feedback_sign` | `-1.0` | 力方向反了改为 `1.0` |
@@ -631,8 +991,8 @@ g_k = ∂d_k/∂q 距离梯度 [m/rad]（最近点 + 帧雅可比解析得到，
   同一个 KKT 就是"带碰撞约束的阻尼最小二乘"——奇异方向仍由 λ 衰减，被约束挡住的运动量自动
   转移到零空间（典型表现：末端保持跟踪，肘/腕把手臂撑开）。关节速度盒仍由
   `finalizeArmSolve` 的事后 clamp / 限位逃逸处理（DLS 本来就如此）。
-- 分体模式每条臂的 7 个变量；全身模式（`compliance_waist_mode: qp`）用
-  `[腰, 左7, 右7]` 的联合变量，腰部也能参与让位。
+- 分体模式每条臂的 7 个变量；全身模式（`compliance_waist_mode: qp_gated / qp_always`）
+  用 `[body_joint1..4, 左7, 右7]` 的联合变量；`qp_gated` 下腰部列按门控在 0~4 列之间切换。
 - 每周期最多 4 条约束（同一时刻真正贴很近的对很少），按距离升序取。
 
 **软激活（消除跨过 `activate` 时的 q̇ 阶跃）**：硬约束在 `d = activate` 处凭空多出
@@ -762,40 +1122,208 @@ AABB 也有限）：coal 对网格-网格距离走支撑函数，51k 三角形�
 | 模式 | 控制器 | 求解 | 腰部 |
 |------|--------|------|------|
 | 分体 | `ocs2_arm_controller`（`joints` 只有两臂） | 每臂独立，`compliance_hybrid_inverse_method`（w2 配 **QP**，盒进求解；DLS 仅作对照） | 无腰关节，`waist_index=-1`，不参与 |
-| 全身 | `ocs2_wbc_controller`（`joints` 含 `body_joint1~4`） | `compliance_waist_mode: qp` → **联合 QP**（腰部 + 双臂一次求解） | 作为变量参与，与双臂竞争 |
+| 全身 | `ocs2_wbc_controller`（`joints` 含 `body_joint1~4`） | `compliance_waist_mode: qp_gated / qp_always` → **联合 QP**（腰部 + 双臂一次求解） | `qp_gated` 按需参与；`qp_always` 常驻；`follow_target` 仅 yaw |
 
-分体模式判定在 `jointWaistSolveActive()`：`waist_enabled_ && waist_index_ >= 0 &&
-waist_mode_ == "qp"`。没有腰关节时恒为 false，因此分体模式始终走每臂 DLS/QP，
-求解器选择保持独立；最终位置指令仍经过共同的伺服守卫。
+分体模式判定在 `jointWaistSolveActive()`：`waistQpRequested() && waist_qp_active_`。
+`waistQpRequested()` 只认 `qp_gated` / `qp_always`；`waist_qp_active_` 在 gated 模式下
+由条件数、关节限位余量和伸展比共同决定。没有腰关节时恒为 false，因此分体模式始终
+走每臂 DLS/QP，求解器选择保持独立；最终位置指令仍经过共同的伺服守卫。
 
-#### 全身模式的联合求解（`compliance_waist_mode: qp`）
+#### 全身模式的联合求解（`compliance_waist_mode: qp_gated / qp_always`）
 
-`ocs2_wbc_controller` 的关节包含腰部时，COMPLIANCE 可以把**腰部与双臂放进同一个 QP**：
+`ocs2_wbc_controller` 的关节包含腰部时，COMPLIANCE 可以把**腰部与双臂放进同一个 QP**。
+`body_joint1-3` 是三连杆升降/俯仰（l1=0.322, l2=0.355），`body_joint4` 是 yaw：
 
 ```
-变量  x = [ q̇_waist , q̇_left(7) , q̇_right(7) ]
+变量  x = [ q̇_body1..4 , q̇_left(7) , q̇_right(7) ]   (qp_gated 可为 0~4 个腰列)
 
-min   Σ_arm ‖ W (J_arm · x − v_des) ‖²  +  λ²‖q̇_arm‖² + (λ·w_waist)²·q̇_waist²
+min   Σ_arm ‖ W (J_arm · x − v_des) ‖²
+      + λ²‖q̇_arm‖²
+      + Σ_waist (λ·w_waist)²·q̇_waist²
 s.t.  |q̇_arm,i| ≤ vmax_i                (关节限位/6-7 轴耦合边界的软减速盒)
-      |q̇_waist| ≤ compliance_waist_rate
-      q_waist + q̇_waist·dt ∈ ±compliance_waist_soft_limit
+      |q̇_yaw| ≤ compliance_waist_rate
+      |q̇_body1-3| ≤ compliance_waist_lift_rate
+      q_yaw + q̇_yaw·dt ∈ ±compliance_waist_soft_limit
+      q_body1-3 + q̇_body1-3·dt ∈ URDF 限位内缩 compliance_waist_lift_limit_margin
 ```
 
 - 腰部的雅可比列由 `ArmKinematics::computeAuxJacobian()` 取（`LOCAL_WORLD_ALIGNED`、
   两臂各自的末端帧），它同时出现在两臂的任务行里——所以必须一次求解；按臂分开解
   会得到两个互相矛盾的腰速度。
-- 分配比例由 `compliance_qp_waist_weight` 控制：<1 更愿意用腰，>1 更保守。注意腰的
+- 分配比例：yaw 用 `compliance_qp_waist_weight`（默认 20），`body_joint1-3` 用
+  `compliance_qp_waist_lift_weight`（默认 5）。<1 更愿意用腰，>1 更保守。注意腰的
   力臂 r（末端到腰轴的水平距离）会把 `q̇_waist` 放大成末端速度 `r·ω`，权重不要按
-  关节速度的量级去拍。
+  关节速度的量级去拍。mock 10 cm Z- 扫描（home_1、yaw=20、lift_rate=0.08）：
+
+  | lift_weight | Z- 到达/横向 | 腰1-3 行程 | 峰值速度 |
+  |---:|---:|---:|---:|
+  | 5  | 99.6 / 0.14 mm | 7.05° | 3.07°/s |
+  | 10 | 98.1 / 0.81 mm | 7.95° | 4.72°/s |
+  | 15 | 95.9 / 1.68 mm | 8.28° | 4.59°/s |
+  | 20 | 93.3 / 2.46 mm FAIL | 7.86° | 4.01°/s |
+  | 50 | 80.9 / 3.85 mm FAIL | 4.34° | 2.01°/s |
+
+  `5` 是拐点：继续加大权重不会减小腰行程，反而让手臂更贴限位、跟踪变差；20 起 FAIL。
+  5 cm 六方向在 5 / 10 下全部 PASS（最大横向 0.12 / 0.18 mm）。
+- 腰部速度上限：`compliance_waist_lift_rate` 直接限制 `body_joint1-3` 的峰值速度。
+  lift=5、10 cm Z- 实测：
+
+  | lift_rate | 30 mm/s 到达/横向 | 50 mm/s 到达/横向 | 峰值（30/50 mm/s） |
+  |---:|---:|---:|---:|
+  | 0.03 | 99.2 / 0.30 mm | 98.4 / 0.65 mm | 1.81 / 1.88 °/s |
+  | 0.04 | 99.5 / 0.19 mm | 99.3 / 0.25 mm | 2.34 / 2.38 °/s |
+  | 0.05 | 99.6 / 0.14 mm | 99.6 / 0.22 mm | 2.88 / 3.16 °/s |
+  | 0.08 | 99.6 / 0.14 mm | 99.6 / 0.22 mm | 3.07 / 3.06 °/s |
+
+  `0.04` 是兼容 30~50 mm/s 的拐点：50 mm/s 下 99.3 / 0.25 mm，峰值 2.38°/s；`0.05`
+  只多 0.3 mm 到达但峰值高 33%；`0.03` 在 50 mm/s 掉到 98.4 / 0.65 mm。5 cm 六方向
+  在 50 mm/s 下 0.04 / 0.05 均 PASS，最大横向 0.19 mm。推荐 0.04。注意腰总行程约 7°
+  是 10 cm Z- 的几何需求，降 rate 只限峰值速度，不会减少总行程。
 - 输出仍然是**位置指令**（`hold_positions_` 积分），软限位直接作为速度盒约束，
   最终下发量还需经过关节数值保护和双臂／腰部共用的伺服领先量守卫；守卫按共同路径比例缩放。
-- **逐轴限位进盒**：两臂 14 个关节沿用 `vmax_up/dn`（URDF 限位 + `compliance_hybrid_joint_limit_margin`
-  + 6/7 轴 L1 耦合的软减速）；腰部的位置盒取 `URDF 限位 ∩ compliance_waist_soft_limit`，
-  速度盒取 `min(compliance_waist_rate, URDF velocityLimit)`。配置的软限位只能收紧、
+- **逐轴限位进盒**：两臂 14 个关节沿用 `vmax_up/dn`（URDF 限位 +
+  `compliance_hybrid_joint_limit_margin` + 6/7 轴 L1 耦合的软减速）；yaw 的位置盒取
+  `URDF 限位 ∩ compliance_waist_soft_limit`，速度盒取 `min(compliance_waist_rate, URDF
+  velocityLimit)`；`body_joint1-3` 的位置盒取 `URDF 限位 ± compliance_waist_lift_limit_margin`，
+  速度盒取 `min(compliance_waist_lift_rate, URDF velocityLimit)`。配置的软限位只能收紧、
   不能放大 URDF 限位。
-- 联合求解固定使用 QP：`compliance_hybrid_inverse_method` 只对单臂求解（非 `qp`
-  模式）有效；腰部参与时会日志告警说明该项被忽略。
-- `manual` / `follow_target` 两种旧策略保留：它们不走 QP，由独立的腰通道驱动。
+- 只要模式请求腰部进 QP（`qp_gated` / `qp_always`），联合求解固定使用 QP：
+  `compliance_hybrid_inverse_method` 只对单臂求解有效；腰部参与时会日志告警说明
+  该项被忽略。
+- `manual` / `follow_target` / `off` 保留：它们不走 QP，由独立的腰通道驱动；
+  `qp_gated` 门控关闭时 yaw 仍按 `follow_target` 逻辑跟随目标方位，`body_joint1-3`
+  保持当前指令。
+
+#### 腰部实测速度前馈（联合 QP，`compliance_waist_ff_enable`）
+
+联合 QP 的任务行里，腰的列用的是**本拍要下发的**腰速度，等于假设腰会照做。
+真机上腰没有关节级闭环、限速更小、伺服更重，兑现不了的那部分直接变成末端误差
+（实测 5 cm 水平轴：腰参与 1.6–2.0 mm，`compliance_waist_mode: off` 只有 0.1–0.5 mm）。
+
+补偿采用**两段式**，关键是补偿项**不能**进联合 QP 的 RHS：
+
+```
+① 误差 → 联合 QP（RHS 不变）→ 只取腰的 q̇，积分下发（与原来完全一致）
+② 腰的实测速度 → 每条臂单独解 7 变量：
+      J_a·q̇_a = v_des − J_w·q̇_meas
+```
+
+- 第 ② 步里腰不是变量而是已知常量 → **不存在反馈回腰的路径**；
+- 若把补偿写进联合 QP 的 RHS（把「上拍指令 − 本拍实测」加回去），腰会跟着
+  RHS 一起长大：`q̇_cmd ← q̇_cmd + (q̇_cmd_prev − q̇_meas)` 是一个增益 ≈1 的
+  积分器，真机上会撞限速后来回翻（实测横向从 1.6 mm 恶化到 6–8 mm）；
+- 腰的分配行为、门控、限速全部不变，变的只是手臂怎么补；
+- 速度状态接口缺失时补偿为 0（退回原行为）；
+- 默认关闭（`compliance_waist_ff_enable: false`），可在线上开关。
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `compliance_waist_ff_enable` | `true` | 手臂按腰部**实测**速度补偿（两段式）；需速度状态接口 |
+| `compliance_waist_ff_vel_scale` | `0.0062112` | 速度接口 → 关节 rad/s。w2 上报的是**电机侧 rad/s**，需 ÷161（实测等效 150~162） |
+| `compliance_waist_ff_tau` | `0.03` | 实测腰速一阶低通 [s]，压掉 int16 量化台阶 |
+| `compliance_waist_ff_max` | `0.03` | 前馈幅值硬上限 [m/s]；超限夹幅并告警 |
+
+> **前提：控制器必须声明 `velocity` 状态接口。**
+> `w2` 的 `ocs2_wbc_controller` 原先只声明了 `position`，导致
+> `joint_velocity_state_interface_` 为空、`waist_ff_valid_` 恒为 `false` ——
+> 打开 `compliance_waist_ff_enable` 也**静默无效**。现已在
+> `w2_description/.../common.yaml` 补上 `velocity`，并在接口缺失时打
+> `WARN`（`COMPLIANCE waist ff: 控制器未声明 velocity 状态接口，前馈不生效`）。
+> 验证方法：`ros2 control list_controllers -v` 看 `ocs2_wbc_controller` 的
+> claimed interfaces 里有没有 `body_joint*/velocity`。
+
+#### 腰速指令平滑（插补，`compliance_waist_alloc_tau`）
+
+实测（5 cm X+ / 30 mm/s）末端残差 `dz = 实测Z − 指令Z` 与腰速 `body_qd2` 的最佳
+相关是 **lag=+90~100 ms、r=−0.92**，峰峰值 4.8 mm ≈ `∫(J_w·q̇_w)/K_eff`
+（0.033 rad/s × 0.7 m = 23 mm/s，除以 K_eff 4.71 1/s = 4.9 mm）。
+也就是说：**误差不是腰走得太远，而是腰和手臂并联到同一个末端自由度、带宽差
+一大截，起步那 0.2~0.4 s 的差速滞后被末端看到了。**
+
+做法（`compliance_waist_alloc_tau > 0` 时）：
+
+```
+① 误差 → 联合 QP → 腰速 q̇_w、手臂速度
+② q̇_w 过一阶低通 τ → q̇_w,filt     （腰只吃低频）
+③ J_a·q̇_a = v_des − J_w·q̇_w,filt （手臂补剩下的高频）
+④ 腰按 q̇_w,filt 积分下发
+```
+
+两边加起来仍等于 `v_des`，所以末端不会被拉偏；腰的速度指令变成慢变信号，
+它自己的伺服能跟上，不再有兑现不了的台阶。`τ=0`（默认）完全退回原路径
+（直接用联合 QP 给的手臂列，不重解）。
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `compliance_waist_alloc_tau` | `0.0` | 腰速指令一阶低通时间常数 [s]；`0` = 不过滤。建议从 `0.2`~`0.4` 试 |
+
+#### `qp_gated` 门控
+
+`qp_gated` 每 10 个控制周期（20 ms）评估一次，满足任一条件即 ENGAGE：
+
+- 手臂雅可比条件数 `σmax/σmin > compliance_waist_cond_max`（默认 12）；
+- 两臂任一关节到最近限位 < `compliance_waist_gate_joint_margin`（默认 0.10 rad）；
+- 肩（joint2 原点）→ 腕（joint6 原点）当前伸展比 > `compliance_waist_gate_reach_ratio`
+  （默认 0.90；最大伸展 `compliance_arm_max_reach` 默认 0.602 m）。
+
+释放带滞回：条件数回落到 0.8×门槛、限位余量回到 1.5×门槛、伸展比回到 0.95×门槛
+才 RELEASE。ENGAGE/RELEASE 各打一条日志；`qp_always` 跳过门控，4 个腰关节常驻。
+前端在 **`OCS2FSMPanel`** 的「腰部模式 / 联合 QP」两个下拉框里在线切换（排版与配色
+直接复用同一个面板里的 WBC「身体模式 / 头部模式」，只在 COMPLIANCE 状态下显示）：
+
+| 选项 | 参数 | 行为 |
+|------|------|------|
+| 自由 | `qp_always` | 腰1-4 常驻联合 QP，可主动分担手臂负载 |
+| 被动 | `qp_gated` | 平时保持当前指令，满足门控条件才进 QP（默认） |
+| 联合 QP 双臂 / 左臂 / 右臂 | `compliance_joint_solve_arms` | 联合 QP 追踪哪只手的 target；选单臂时另一侧关节冻结 |
+
+选中即写参数（不经过「应用设定」，所以不会把力控轴 / F_des 的未保存编辑一起提交）；
+写入失败会回读控制器真值，不猜上一个值。控制器返回其它取值（`follow_target` /
+`manual` / `off`）时下拉框用 placeholder 如实显示「其他：…」。分体
+`/ocs2_arm_controller` 没有腰部关节，两个下拉框会被禁用并提示。
+
+> 2026-12-09 从 `ComplianceForcePanel` 迁到 `OCS2FSMPanel`：腰部模式本质是全身层面
+> 的一次性设置，和「身体模式」放在一起比塞在力控面板里更好找。
+
+#### 联合 QP 只优化哪只手（`compliance_joint_solve_arms`）
+
+默认联合 QP 会把**两条臂的 6 维任务行一起**放进去，腰部同时服务两只手。
+只有一侧在接触/调试时，这一侧的运动会被另一侧的目标「拖」：另一侧任务行也在
+抢腰，结果两只手都跟不上。`compliance_joint_solve_arms` 把参与求解的手臂变成
+可选项（面板「联合 QP」下拉框：双臂 / 左臂 / 右臂，即时生效）：
+
+```
+x = [ q̇_waist(N) | q̇_selected(7) ]        ← 只含被选中的那一侧
+min  ‖ W (J_arm·x − v_des) ‖² + λ²‖q̇_arm‖² + Σ (λ·w_waist)²·q̇_waist²
+```
+
+| 取值 | 行为 |
+|------|------|
+| `both`（默认） | 腰部 + 双臂一次求解，腰在两只手之间分配 |
+| `left` / `right` | 只有该侧手臂进 QP；另一侧 `solve_[]` 被跳过，`hold_positions_` 不变（关节指令冻结），也不调用 `finalizeArmSolve()` |
+
+被排除那侧的 `qdot_prev` 会被清零，避免速度阻尼项 `v_ee_fb = J·qdot_prev` 拿着
+冻结前的陈旧速度继续生效。
+
+**安全边界**：冻结的是**关节**，不是末端。腰部仍会为被选中的手运动，被冻结的
+那条手臂会随腰整体平移；那一侧的力控也停止调节（关节不动 → `v_des` 不会被积分），
+接触力只能靠环境自身稳定。另外该侧路径回放的「跟不上」守卫会因目标推进而实测
+不动而中止回放，属预期行为。
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `compliance_joint_solve_arms` | `both` | `both` / `left` / `right`；非法值退回 `both` |
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `compliance_qp_waist_weight` | `20.0` | yaw 正则倍数（相对手臂 λ） |
+| `compliance_qp_waist_lift_weight` | `5.0` | body_joint1-3 正则倍数；10 cm 实测 5 最佳，10/15 更保守但跟踪变差，50 不可达 |
+| `compliance_waist_rate` | `0.12` | yaw 速度盒 [rad/s] |
+| `compliance_waist_lift_rate` | `0.04` | body_joint1-3 速度盒 [rad/s]；兼容 30~50 mm/s 的推荐值 |
+| `compliance_waist_lift_limit_margin` | `0.05` | body_joint1-3 的 URDF 限位内缩 [rad] |
+| `compliance_waist_gate_joint_margin` | `0.10` | 关节余量触发门控 [rad] |
+| `compliance_waist_gate_reach_ratio` | `0.90` | 伸展比触发门控 |
+| `compliance_arm_max_reach` | `0.602` | 肩-腕最大距离 [m] |
 
 #### 关节参数
 

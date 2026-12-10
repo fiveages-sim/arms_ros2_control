@@ -25,6 +25,7 @@ set(dependencies
         sensor_msgs
         trajectory_msgs
         nav_msgs
+        visualization_msgs
         tf2_ros
         arms_ros2_control_msgs
 )
@@ -94,6 +95,7 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
         ${sensor_msgs_TARGETS}
         ${trajectory_msgs_TARGETS}
         ${nav_msgs_TARGETS}
+        ${visualization_msgs_TARGETS}
         ${arms_ros2_control_msgs_TARGETS}
         Eigen3::Eigen
 )

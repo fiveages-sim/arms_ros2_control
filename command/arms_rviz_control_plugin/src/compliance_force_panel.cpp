@@ -8,6 +8,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QGroupBox>
+#include <QFrame>
 #include <QDockWidget>
 #include <QMainWindow>
 #include <QApplication>
@@ -47,22 +48,24 @@ QGroupBox {
     border: 1px solid rgba(128,128,128,0.85);
     border-radius: 7px;
     margin-top: 0px;
-    padding: 26px 10px 10px 10px;
+    /* 标题占 padding-top 的上面一段，留 19 px 给标题（原 21）——不能再压，
+       大字号主题下会裁掉中文字头 */
+    padding: 23px 8px 6px 8px;
 }
 QGroupBox::title {
     subcontrol-origin: padding;
     subcontrol-position: top left;
     left: 10px;
-    top: 5px;
+    top: 4px;
     padding: 0px;
     color: rgba(128,128,128,1);
     font-weight: 600;
 }
 QDoubleSpinBox, QSpinBox, QLineEdit, QComboBox {
-    padding: 5px 7px;
+    padding: 3px 6px;
     border: 1px solid rgba(128,128,128,0.80);
     border-radius: 5px;
-    min-height: 20px;
+    min-height: 18px;
 }
 QDoubleSpinBox:hover, QSpinBox:hover, QLineEdit:hover, QComboBox:hover {
     border: 1px solid rgba(128,128,128,1.0);
@@ -119,11 +122,11 @@ QPlainTextEdit, QTextEdit {
     border-radius: 6px;
 }
 QPushButton {
-    padding: 6px 14px;
+    padding: 4px 12px;
     border: 1px solid rgba(128,128,128,0.70);
     border-radius: 5px;
     background-color: rgba(128,128,128,0.09);
-    min-height: 21px;
+    min-height: 19px;
 }
 QPushButton:hover {
     border-color: rgba(128,128,128,1.0);
@@ -532,8 +535,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         : Panel(parent)
     {
         auto* main = new QVBoxLayout(this);
-        main->setContentsMargins(12, 10, 12, 10);
-        main->setSpacing(11);
+        main->setContentsMargins(8, 6, 8, 6);
+        main->setSpacing(7);
         setStyleSheet(panelStyle());
 
         // ── 状态头：徽标 + 实时遥测 / frame ──
@@ -567,11 +570,38 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         status_label_->setVisible(false);
         main->addWidget(status_label_);
 
-        auto* group = new QGroupBox("力控轴 / 设定力 / 实测力", this);
-        auto* grid = new QGridLayout(group);
-        grid->setHorizontalSpacing(14);
-        grid->setVerticalSpacing(8);
-        grid->setContentsMargins(2, 4, 2, 2);
+        // 整个面板做成「一页一件事」的标签页：力控 / 辨识 / 负载 / 轨迹。
+        // 只有状态头常驻，其余内容切页显示 —— 停在轨迹页时不会白占着力控表的高度。
+        auto* ident_tabs = new QTabWidget(this);
+        ident_tabs->setDocumentMode(true);
+        ident_tabs->setUsesScrollButtons(true);
+
+        // 每页都包一层滚动区：页面内容不会把面板锁在很宽的尺寸上
+        const auto wrap_scroll = [this](QWidget* page) {
+            auto* scroll = new QScrollArea(this);
+            scroll->setWidgetResizable(true);
+            scroll->setFrameShape(QFrame::NoFrame);
+            scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            scroll->setMinimumWidth(220);   // 允许 dock 缩窄，内容横向滚动
+            scroll->setWidget(page);
+            return scroll;
+        };
+
+        auto* force_page = new QWidget(this);
+        auto* force_layout = new QVBoxLayout(force_page);
+        force_layout->setContentsMargins(6, 6, 6, 6);
+        force_layout->setSpacing(6);
+
+        // 力控轴表与曲面贴合外环合成一个框：原来两个 QGroupBox 的边框 + 标题 +
+        // 框间距就占掉 ~35 px，而曲面那块本身只有两行参数。
+        auto* group = new QGroupBox("力控设定", force_page);
+        auto* group_layout = new QVBoxLayout(group);
+        group_layout->setContentsMargins(4, 3, 4, 2);
+        group_layout->setSpacing(3);
+        auto* grid = new QGridLayout();
+        grid->setHorizontalSpacing(10);
+        grid->setVerticalSpacing(2);
+        grid->setContentsMargins(0, 0, 0, 0);
 
         grid->addWidget(new QLabel("轴", group), 0, 0);
         grid->addWidget(new QLabel("力控", group), 0, 1);
@@ -586,9 +616,10 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
             label->setMinimumWidth(value_col_w);
             grid->addWidget(label, 0, column);
+            return label;
         };
         add_right_header("F_meas L", 3);
-        add_right_header("F_meas R", 4);
+        meas_right_header_ = add_right_header("F_meas R", 4);
         add_right_header("err L", 5);
         // 尾部占位列：没有真实控件时 setColumnStretch 对不存在的列是空操作，
         // 多余宽度会被 last column 吃掉，读数列就漂到面板最右。
@@ -644,20 +675,29 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                     this, &ComplianceForcePanel::onUserEdited);
         }
 
-        main->addWidget(group);
+        group_layout->addLayout(grid);
 
-        // ── 曲面贴合：力矩驱动的目标姿态偏置外环 ──
+        // ── 曲面贴合（同一框内的第二段）：力矩驱动的目标姿态偏置外环 ──
         // 与力控轴(S=1)的区别：输出不进关节位置积分，只偏置**目标姿态**，
         // 由位控轴(S=0)跟踪。因此 rx/ry/rz 必须是位控轴，否则外环无效。
-        auto* align_group = new QGroupBox("曲面贴合（力矩 → 目标姿态偏置）", this);
-        auto* align_grid = new QGridLayout(align_group);
-        align_grid->setHorizontalSpacing(14);
-        align_grid->setVerticalSpacing(6);
-        align_grid->setContentsMargins(2, 4, 2, 2);
-        // 同 force 表：输入列小幅伸展，多余宽度留在尾部
+        auto* align_sep = new QFrame(group);
+        align_sep->setFrameShape(QFrame::HLine);
+        align_sep->setFrameShadow(QFrame::Sunken);
+        group_layout->addWidget(align_sep);
+        auto* align_title = new QLabel("<b>曲面贴合</b>（力矩 → 目标姿态偏置）", group);
+        setHintRole(align_title, "hint");
+        group_layout->addWidget(align_title);
+        // 下面这些控件原来都是以 align_group 为父的，这里保留同名别名，
+        // 就不用逐个改父对象；只有布局改成挂到 group_layout 上。
+        auto* align_group = group;
+        auto* align_grid = new QGridLayout();
+        align_grid->setHorizontalSpacing(10);
+        align_grid->setVerticalSpacing(2);
+        align_grid->setContentsMargins(0, 0, 0, 0);
+        // 输入列小幅伸展，多余宽度留在尾部
         align_grid->setColumnStretch(1, 1);
         align_grid->setColumnStretch(3, 1);
-        align_grid->setColumnStretch(4, 3);
+        align_grid->setColumnStretch(5, 3);
 
         align_enable_cb_ = new QCheckBox("启用贴合外环", align_group);
         align_enable_cb_->setToolTip(
@@ -700,24 +740,30 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         align_left_label_->setStyleSheet("QLabel { color: #888; }");
         align_right_label_->setStyleSheet("QLabel { color: #888; }");
 
-        align_grid->addWidget(align_enable_cb_, 0, 0, 1, 2);
-        align_grid->addWidget(align_rcc_cb_, 0, 2, 1, 2);
-        align_grid->addWidget(new QLabel("最大偏置角", align_group), 1, 0);
-        align_grid->addWidget(align_max_spin_, 1, 1);
-        align_grid->addWidget(new QLabel("回中速率", align_group), 1, 2);
-        align_grid->addWidget(align_release_spin_, 1, 3);
-        align_grid->addWidget(new QLabel("实测偏置 L", align_group), 2, 0);
-        align_grid->addWidget(align_left_label_, 2, 1);
-        align_grid->addWidget(new QLabel("实测偏置 R", align_group), 2, 2);
-        align_grid->addWidget(align_right_label_, 2, 3);
+        // 原来占 4 行（复选框 / 两个参数 / 两个实测 / 提示），压成 3 行：
+        // 第 0 行复选框 + 两个参数，第 1 行两个实测偏置，第 2 行一行提示。
+        align_grid->addWidget(align_enable_cb_, 0, 0);
+        align_grid->addWidget(align_rcc_cb_, 0, 1);
+        align_grid->addWidget(new QLabel("最大偏置角", align_group), 0, 2);
+        align_grid->addWidget(align_max_spin_, 0, 3);
+        align_grid->addWidget(new QLabel("回中速率", align_group), 0, 4);
+        align_grid->addWidget(align_release_spin_, 0, 5);
+        align_grid->addWidget(new QLabel("实测偏置 L", align_group), 1, 0);
+        align_grid->addWidget(align_left_label_, 1, 1);
+        align_grid->addWidget(new QLabel("实测偏置 R", align_group), 1, 2);
+        align_grid->addWidget(align_right_label_, 1, 3);
 
         align_hint_label_ = new QLabel(
             "外环偏置的是目标姿态，必须由位控轴跟踪：rx/ry/rz 需 S=0。", align_group);
         align_hint_label_->setWordWrap(true);
         align_hint_label_->setStyleSheet("QLabel { color: #666; font-size: 11px; }");
-        align_grid->addWidget(align_hint_label_, 3, 0, 1, 4);
+        align_hint_label_->setToolTip(
+            "外环偏置的是**目标姿态**，不直接改关节位置积分。\n"
+            "rx/ry/rz 必须是位控轴（S=0），否则偏置没有人去跟，贴合不会生效。\n"
+            "偏置达到「最大偏置角」说明环境一直在推，属于贴合不到位。");
+        align_grid->addWidget(align_hint_label_, 2, 0, 1, 6);
 
-        main->addWidget(align_group);
+        group_layout->addLayout(align_grid);
 
         connect(align_enable_cb_, &QCheckBox::toggled,
                 this, &ComplianceForcePanel::onUserEdited);
@@ -743,11 +789,20 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         btn_row->addWidget(sync_btn_);
         btn_row->addStretch();   // 销毁性操作推到右侧，避免顺手误按
         btn_row->addWidget(zero_wrench_btn_);
-        main->addLayout(btn_row);
 
-        auto* ident_tabs = new QTabWidget(this);
-        ident_tabs->setDocumentMode(true);
-        ident_tabs->setUsesScrollButtons(true);
+        // ── 第 1 页：力控（表 + 应用/同步/清零 + 说明）──
+        force_layout->addWidget(group);
+        force_layout->addLayout(btn_row);
+        auto* force_hint = new QLabel(
+            "仅在 COMPLIANCE 模式下有数据。F_meas 已含反馈符号约定。", force_page);
+        force_hint->setWordWrap(true);
+        setHintRole(force_hint, "hint");
+        force_layout->addWidget(force_hint);
+        force_layout->addStretch();
+        const int t_force = ident_tabs->addTab(wrap_scroll(force_page), "力控");
+        ident_tabs->setTabToolTip(
+            t_force, "力控轴选择 / 设定力 F_des / 曲面贴合外环 / 应用与清零");
+
         auto* ident_group = new QWidget(ident_tabs);
         auto* ident_layout = new QVBoxLayout(ident_group);
         ident_layout->setContentsMargins(6, 6, 6, 6);
@@ -847,28 +902,15 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         ident_scroll->setMinimumWidth(220);   // 允许 dock 缩窄，内容横向滚动
         ident_scroll->setWidget(ident_group);
 
-        // 标签名尽量短：tab bar 的最小宽度直接决定整个面板能缩到多窄；
-        // 每页都包一层滚动区，否则页面内容会反过来把面板锁在很宽的尺寸上。
-        const auto wrap_scroll = [this](QWidget* page) {
-            auto* scroll = new QScrollArea(this);
-            scroll->setWidgetResizable(true);
-            scroll->setFrameShape(QFrame::NoFrame);
-            scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-            scroll->setMinimumWidth(220);
-            scroll->setWidget(page);
-            return scroll;
-        };
-        ident_tabs->addTab(ident_scroll, "位置环 / 接触辨识");
-        ident_tabs->addTab(wrap_scroll(makePayloadWidget()), "负载辨识");
-        ident_tabs->addTab(wrap_scroll(makePathWidget()), "轨迹规划");
-        main->addWidget(ident_tabs);
-
-        auto* hint = new QLabel(
-            "仅在 COMPLIANCE 模式下有数据。F_meas 已含反馈符号约定。", this);
-        hint->setWordWrap(true);
-        setHintRole(hint, "hint");
-        main->addWidget(hint);
-        main->addStretch();
+        // 标签名压到 2 个字：tab bar 的最小宽度直接决定整个面板能缩到多窄。
+        // 完整名字放在 tooltip 里，四页一起也只占原来三页的宽度。
+        const int t_ident = ident_tabs->addTab(ident_scroll, "辨识");
+        ident_tabs->setTabToolTip(t_ident, "位置环 / 接触辨识：关节频率响应与接触参数辨识");
+        const int t_payload = ident_tabs->addTab(wrap_scroll(makePayloadWidget()), "负载");
+        ident_tabs->setTabToolTip(t_payload, "负载辨识：质量 / 质心 / 惯性参数");
+        const int t_path = ident_tabs->addTab(wrap_scroll(makePathWidget()), "轨迹");
+        ident_tabs->setTabToolTip(t_path, "轨迹规划：MoveC 圆弧 / 里程下发 / RViz 预览");
+        main->addWidget(ident_tabs, 1);
 
         connect(apply_btn_, &QPushButton::clicked, this, &ComplianceForcePanel::onApplyClicked);
         connect(sync_btn_, &QPushButton::clicked, this, &ComplianceForcePanel::onSyncClicked);
@@ -1444,6 +1486,15 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
 
     void ComplianceForcePanel::updateMeasuredLabels(const StatusMsg& msg)
     {
+        // 右臂 FT 没启用时 F_meas R 恒为 0.00 —— 整列隐藏，把宽度让给别的列
+        const bool show_right = msg.right_ft_active;
+        // 用 isHidden() 而不是 isVisible()：面板没显示时 isVisible() 恒为 false，
+        // 会让每次回包都重新 setVisible。
+        if (meas_right_header_ && meas_right_header_->isHidden() == show_right)
+        {
+            meas_right_header_->setVisible(show_right);
+            for (auto* label : meas_right_label_) label->setVisible(show_right);
+        }
         for (int i = 0; i < 6; ++i)
         {
             const double des = msg.force_setpoint[i];
@@ -1515,21 +1566,22 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
 
         if (!msg.align_enabled)
         {
-            align_hint_label_->setText(
-                "贴合外环未启用：偏置只作用于目标姿态，由位控轴 (S=0) 跟踪。");
+            align_hint_label_->setText("外环未启用（偏置只作用于目标姿态）");
             setHintRole(align_hint_label_, "hint");
         }
         else if (!conflict.isEmpty())
         {
             align_hint_label_->setText(QString(
-                "⚠ %1 仍是力控 (S=1)，外环偏置的目标姿态没有位控轴去跟，贴合不会生效："
-                "请取消这些轴的「力控」后再应用。").arg(conflict));
+                "⚠ %1 仍是力控 (S=1) → 贴合不会生效").arg(conflict));
+            align_hint_label_->setToolTip(QString(
+                "%1 仍是力控轴 (S=1)：外环偏置的是目标姿态，需要位控轴 (S=0) 去跟。\n"
+                "请取消这些轴的「力控」后再应用设定。").arg(conflict));
             setHintRole(align_hint_label_, "hint-warn");
         }
         else
         {
             align_hint_label_->setText(QString(
-                "贴合外环已启用，rx/ry/rz 均为位控；偏置上限 %1°，|偏置| 贴近上限即贴合不到位。")
+                "外环正常：rx/ry/rz 均位控，上限 %1°")
                 .arg(msg.align_max * kRadToDeg, 0, 'f', 1));
             setHintRole(align_hint_label_, "hint-ok");
         }

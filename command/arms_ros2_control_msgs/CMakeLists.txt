@@ -28,6 +28,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
         "msg/TeleopMode.msg"
         "msg/ComplianceForceStatus.msg"
         "msg/CompliancePath.msg"
+        "srv/SetCompliancePathSettings.srv"
+        "action/ExecuteCompliancePath.action"
         DEPENDENCIES builtin_interfaces std_msgs geometry_msgs nav_msgs
 )
 # 添加export依赖

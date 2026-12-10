@@ -22,8 +22,23 @@
 
 std_msgs/Header header
 
+# 段类型常量
+uint8 KIND_LINE = 0     # 直线（默认）
+uint8 KIND_ARC  = 1     # 圆弧：用对应的 via 中间点定义（MoveC）
+
 # 角点：每点 7 个 double —— x, y, z [m], qx, qy, qz, qw（坐标系见 header.frame_id）
 float64[] points
+
+# 段类型（可选）：与 points 的每个端点一一对应；空 = 全部直线。
+# kind[k] 描述「从上一点走到第 k 个端点」这一段：
+#   KIND_LINE = 0 → 直线
+#   KIND_ARC  = 1 → 经过 via 点、到本端点的圆弧（不足 180° 的优弧会自动取长弧）
+# 第 0 个端点是路径起点，它的 kind 不参与建段。
+uint8[] kinds
+
+# 圆弧中间点：每个 KIND_ARC 端点一组 x, y, z [m]，按出现顺序排列
+# （不是按端点下标展开）。三点共线时自动退化成直线。
+float64[] via
 
 float64 blend_radius   # 圆角半径 [m]。
                        #   0 = 每段独立加减速：段末速度归零，角点停到 0 再转向。

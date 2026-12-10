@@ -23,6 +23,11 @@ struct PathWaypoint
 {
     Eigen::Vector3d position{Eigen::Vector3d::Zero()};
     Eigen::Quaterniond orientation{Eigen::Quaterniond::Identity()};
+    /// 0 = 从上一角点直线走到这里；1 = 圆弧（MoveC）：经过 via、终止于本角点。
+    /// 第 0 个角点的 kind 不参与建段（它是路径起点）。
+    int kind{0};
+    /// 圆弧中间点（kind==1 时有效，base 系）。三点共线时退化成直线。
+    Eigen::Vector3d via{Eigen::Vector3d::Zero()};
 };
 
 struct PathPlanLimits
@@ -52,6 +57,15 @@ struct PathSample
     /// 目标速度：线速度 [m/s] + 角速度 [rad/s]，base 系 —— 位控轴前馈用。
     Eigen::Matrix<double, 6, 1> target_twist{Eigen::Matrix<double, 6, 1>::Zero()};
     int loop{0};
+};
+
+/// 圆弧段信息（MoveC）：给可视化用 —— 画半径标注、按曲率上色。
+struct PathArcInfo
+{
+    Eigen::Vector3d center{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d mid{Eigen::Vector3d::Zero()};   ///< 弧中点（base 系）
+    double radius{0.0};
+    double sweep{0.0};                              ///< 扫角 [rad]，恒为正
 };
 
 /// 圆弧圆角 + 整条路径单条梯形速度曲线的回放器。
@@ -103,6 +117,9 @@ public:
     Eigen::Vector3d start_position() const;
     Eigen::Quaterniond start_orientation() const;
     Eigen::Vector3d end_position() const;
+
+    /// 圆弧段列表（MoveC）；直线路径返回空。可视化用来标 `R xx mm`。
+    std::vector<PathArcInfo> arcs() const;
 
     /// 梯形速度曲线（与 run_force_xy_path.py 的实现逐步对应）。
     static double trapezoid_duration(double distance, double speed, double accel);

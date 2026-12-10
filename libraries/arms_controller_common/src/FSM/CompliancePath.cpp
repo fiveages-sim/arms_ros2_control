@@ -286,13 +286,24 @@ std::string PathPlan::build(const std::vector<PathWaypoint>& waypoints,
     if (pts.size() > kMaxWaypoints) return "角点太多（上限 128）";
 
     const std::size_t n = pts.size();
+    // 显式圆弧（MoveC）：角点自带 via，直接建弓段，不做圆角过渡。
+    // 第 0 个角点是路径起点，它的 kind 不参与建段；闭合路径的收尾段用它。
+    bool explicit_arc = false;
+    for (std::size_t k = (closed_ ? 0u : 1u); k < n; ++k)
+    {
+        if (pts[k].kind == 1)
+        {
+            if (!pts[k].via.allFinite()) return "圆弧 via 点含非有限值";
+            explicit_arc = true;
+        }
+    }
     std::vector<Eigen::Vector3d> dir_in(n, Eigen::Vector3d::Zero());
     std::vector<Eigen::Vector3d> dir_out(n, Eigen::Vector3d::Zero());
     std::vector<double> turn(n, 0.0);
     std::vector<double> tangent(n, 0.0);
     std::vector<double> radii(n, 0.0);
 
-    if (limits.blend_radius > 0.0)
+    if (limits.blend_radius > 0.0 && !explicit_arc)
     {
         for (std::size_t k = 0; k < n; ++k)
         {
@@ -403,18 +414,85 @@ std::string PathPlan::build(const std::vector<PathWaypoint>& waypoints,
         return true;
     };
 
+    /// MoveC：过 a、b、c 三点的圆弧（a = 上一角点，b = via，c = 本角点）。
+    /// 三点共线时退化成直线。扫角始终为正（方向编码在 axis 里），且按轴侧
+    /// 测角时 b 必在 c 之前，所以 b 一定落在 a → c 的这段弧上（劣弧/优弧由
+    /// via 落在哪一侧自动决定）。
+    /// 注意：**不能用一段圆弧表达整圆** —— c 与 a 重合时 ac=0，三点定不出圆，
+    /// 上游的去重也会把重合点去掉；整圆请拆成 ≥2 段圆弧（例如两段半圆）。
+    auto add_arc3 = [&](const Eigen::Vector3d& a, const Eigen::Vector3d& b,
+                        const Eigen::Vector3d& c, const Eigen::Quaterniond& q0,
+                        const Eigen::Quaterniond& q1) -> bool {
+        if (segment_count_ >= kMaxSegments) return false;
+        const Eigen::Vector3d ab = b - a;
+        const Eigen::Vector3d ac = c - a;
+        const Eigen::Vector3d nrm = ab.cross(ac);
+        const double nn = nrm.squaredNorm();
+        if (nn < 1e-18) return add_line(a, c, q0, q1);   // 三点共线 → 直线
+        // 外接圆心：三条中垂线的交点
+        const Eigen::Vector3d center =
+            a + (ac.squaredNorm() * nrm.cross(ab) + ab.squaredNorm() * ac.cross(nrm)) /
+                    (2.0 * nn);
+        const double radius = (a - center).norm();
+        if (!(radius > kMinRadius)) return add_line(a, c, q0, q1);
+        const Eigen::Vector3d u0 = unitOrZero(a - center);
+        const Eigen::Vector3d axis = unitOrZero(nrm);
+        // b、c 相对 a 的方位角，换到 [0, 2π) —— 保证 a → b → c 的先后顺序
+        auto angle_of = [&](const Eigen::Vector3d& p) {
+            const Eigen::Vector3d u = unitOrZero(p - center);
+            double t = std::atan2(axis.dot(u0.cross(u)), u0.dot(u));
+            if (t < 0.0) t += 2.0 * kPi;
+            return t;
+        };
+        const double pb = angle_of(b);
+        double pc = angle_of(c);
+        if (pc <= pb + 1e-9) pc += 2.0 * kPi;
+        const double sweep = pc;
+
+        Segment& seg = segments_[segment_count_++];
+        seg.length = radius * sweep;
+        seg.kind = 1;
+        seg.center = center;
+        seg.radius = radius;
+        seg.sweep = sweep;
+        seg.a0 = u0;
+        seg.axis = axis;
+        seg.q0 = q0;
+        seg.q1 = q1;
+        // 圆弧段也可以带姿态变化：按弧长均分（与直线段的 omega_per_meter 一致）。
+        Eigen::Quaterniond rel = q1 * q0.conjugate();
+        if (rel.w() < 0.0) rel.coeffs() *= -1.0;
+        const double vec_norm = rel.vec().norm();
+        const double angle = 2.0 * std::atan2(vec_norm, rel.w());
+        if (angle > 1e-9 && vec_norm > 1e-12 && seg.length > 1e-12)
+            seg.omega_per_meter = rel.vec() / vec_norm * (angle / seg.length);
+        return true;
+    };
+
+    /// 走到角点 k 的那一段：圆弧用 add_arc3，直线用 add_line（含圆角时的 entry）。
+    auto add_edge = [&](std::size_t k, const Eigen::Vector3d& from) -> bool {
+        const std::size_t prev = (k + n - 1) % n;
+        if (pts[k].kind == 1)
+            return add_arc3(from, pts[k].via, pts[k].position,
+                            pts[prev].orientation, pts[k].orientation);
+        return add_line(from, entry[k], pts[prev].orientation, pts[k].orientation);
+    };
+
     if (closed_)
     {
         if (tangent[0] > 0.0 && !add_arc(0)) return kTooManySegments;
         Eigen::Vector3d cur = exit[0];
         for (std::size_t k = 1; k < n; ++k)
         {
-            if (!add_line(cur, entry[k], pts[k - 1].orientation, pts[k].orientation))
-                return kTooManySegments;
+            if (!add_edge(k, cur)) return kTooManySegments;
             if (tangent[k] > 0.0 && !add_arc(k)) return kTooManySegments;
             cur = exit[k];
         }
-        if (!add_line(cur, entry[0], pts[n - 1].orientation, pts[0].orientation))
+        if (tangent[0] <= 0.0)
+        {
+            if (!add_edge(0, cur)) return kTooManySegments;
+        }
+        else if (!add_line(cur, entry[0], pts[n - 1].orientation, pts[0].orientation))
             return kTooManySegments;
     }
     else
@@ -422,8 +500,7 @@ std::string PathPlan::build(const std::vector<PathWaypoint>& waypoints,
         Eigen::Vector3d cur = pts[0].position;
         for (std::size_t k = 1; k < n; ++k)
         {
-            if (!add_line(cur, entry[k], pts[k - 1].orientation, pts[k].orientation))
-                return kTooManySegments;
+            if (!add_edge(k, cur)) return kTooManySegments;
             if (tangent[k] > 0.0 && !add_arc(k)) return kTooManySegments;
             cur = exit[k];
         }
@@ -431,6 +508,41 @@ std::string PathPlan::build(const std::vector<PathWaypoint>& waypoints,
 
     for (std::size_t i = 0; i < segment_count_; ++i) length_ += segments_[i].length;
     if (!(length_ > 1e-9)) return "路径长度为 0";
+
+    // 显式圆弧的曲率半径也是真实向心加速度约束：min_corner_radius 一并算上，
+    // 这样 lat_accel 对圆弧同样生效（v ≤ √(a_lat·R)）。
+    if (explicit_arc)
+    {
+        for (std::size_t i = 0; i < segment_count_; ++i)
+        {
+            if (segments_[i].kind != 1) continue;
+            min_corner_radius_ = min_corner_radius_ > 0.0
+                                     ? std::min(min_corner_radius_, segments_[i].radius)
+                                     : segments_[i].radius;
+        }
+    }
+
+    // 显式圆弧不做圆角过渡：若连接处切向不连续，必须段末停到 0，
+    // 否则会在角点出现速度方向突变（不可执行）。相切连接则保持整条梯形。
+    double max_joint_turn = 0.0;
+    if (explicit_arc && segment_count_ >= 2)
+    {
+        auto tangent_at = [](const Segment& s, bool at_end) {
+            if (s.kind == 0) return unitOrZero(s.p1 - s.p0);
+            const double a = at_end ? s.sweep : 0.0;
+            const Eigen::Vector3d perp = s.axis.cross(s.a0);
+            return unitOrZero(-s.a0 * std::sin(a) + perp * std::cos(a));
+        };
+        const std::size_t joints = closed_ ? segment_count_ : segment_count_ - 1;
+        for (std::size_t i = 0; i < joints; ++i)
+        {
+            const Eigen::Vector3d t0 = tangent_at(segments_[i], true);
+            const Eigen::Vector3d t1 = tangent_at(segments_[(i + 1) % segment_count_], false);
+            if (t0.isZero(1e-9) || t1.isZero(1e-9)) continue;
+            max_joint_turn = std::max(
+                max_joint_turn, std::acos(std::clamp(t0.dot(t1), -1.0, 1.0)));
+        }
+    }
 
     for (std::size_t k = 0; k < n; ++k)
     {
@@ -450,6 +562,8 @@ std::string PathPlan::build(const std::vector<PathWaypoint>& waypoints,
     //   再转向，速度方向不突变、法向加速度恒为 0。走折线用这个。
     // blend_radius >  0：保持原行为，整条路径一条梯形 + 圆弧过渡。
     stop_at_waypoints_ = !(limits.blend_radius > 0.0);
+    if (explicit_arc && !stop_at_waypoints_ && max_joint_turn > 1e-3)
+        stop_at_waypoints_ = true;
 
     const bool by_duration = std::isfinite(limits.duration) && limits.duration > 0.0;
     // dwell 只对“每段停到 0”且显式给定速度/加速度的路径有意义。
@@ -658,11 +772,14 @@ void PathPlan::sample(double t, PathSample& out) const
         const Eigen::Vector3d perp = seg.axis.cross(seg.a0);
         out.position =
             seg.center + (seg.a0 * std::cos(angle) + perp * std::sin(angle)) * seg.radius;
-        out.orientation = seg.q0;
+        // 圆弧段也可以带姿态变化（MoveC）：按弧长比例 slerp，与直线段一致。
+        out.orientation = (seg.omega_per_meter.squaredNorm() > 0.0)
+                              ? seg.q0.slerp(fraction, seg.q1).normalized()
+                              : seg.q0;
         const Eigen::Vector3d tangent =
             unitOrZero(-seg.a0 * std::sin(angle) + perp * std::cos(angle));
         out.target_twist.head<3>() = tangent * speed_now;
-        out.target_twist.tail<3>().setZero();
+        out.target_twist.tail<3>() = seg.omega_per_meter * speed_now;
     }
     out.loop = loop;
 }
@@ -686,5 +803,27 @@ Eigen::Vector3d PathPlan::end_position() const
     PathSample s;
     sample(duration_, s);
     return s.position;
+}
+
+std::vector<PathArcInfo> PathPlan::arcs() const
+{
+    std::vector<PathArcInfo> out;
+    out.reserve(segment_count_);
+    for (std::size_t i = 0; i < segment_count_; ++i)
+    {
+        const Segment& seg = segments_[i];
+        if (seg.kind != 1) continue;
+        PathArcInfo info;
+        info.center = seg.center;
+        info.radius = seg.radius;
+        info.sweep = seg.sweep;
+        const double ang = 0.5 * seg.sweep;
+        info.mid = seg.center +
+                   (seg.a0 * std::cos(ang) +
+                    unitOrZero(seg.axis.cross(seg.a0)) * std::sin(ang)) *
+                       seg.radius;
+        out.push_back(info);
+    }
+    return out;
 }
 }  // namespace arms_controller_common::compliance_detail

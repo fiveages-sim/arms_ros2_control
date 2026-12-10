@@ -30,19 +30,23 @@
 #include <string>
 #include <vector>
 
+#include <arms_ros2_control_msgs/action/execute_compliance_path.hpp>
 #include <arms_ros2_control_msgs/msg/compliance_force_status.hpp>
 #include <arms_ros2_control_msgs/msg/compliance_path.hpp>
+#include <arms_ros2_control_msgs/srv/set_compliance_path_settings.hpp>
 #include <arms_ros2_control_msgs/srv/set_surface_tracking.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/buffer.h>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <tf2_ros/transform_listener.h>
 
 namespace arms_controller_common
@@ -71,9 +75,22 @@ namespace arms_controller_common
          * arm_offset = 4、waist_index = 3 — 腰部是同一控制器的关节，
          * 可以直接写指令，不需要跨控制器话题。
          * waist_index < 0 表示未提供腰部。
+         *
+         * 兼容旧接口：这里只登记单个 yaw 腰关节；全身模式再调用
+         * setWaistJointLayout() 把 body_joint1..4 全部登记进来。
          */
         void setJointLayout(const std::vector<std::string>& controller_joint_names,
                             size_t arm_offset, int waist_index);
+
+        /**
+         * @brief 登记所有参与联合 QP 的腰关节（全身模式）。
+         *
+         * waist_indices 按 controller 关节顺序排列，yaw_index 是其中用于
+         * follow_target / manual 的 yaw 关节（body_joint4）。后登记的列表
+         * 会覆盖 setJointLayout() 里的单关节登记。
+         */
+        void setWaistJointLayout(const std::vector<int>& waist_indices,
+                                 int yaw_index);
 
         /**
          * @brief 注入自碰撞模型（与 MOVEJ/OCS2 同一套 collisionLinkPairs）。
@@ -333,8 +350,12 @@ namespace arms_controller_common
          *
          * 规划在订阅线程完成（圆角 + 时间参数化，O(角点数)），控制线程每周期
          * 只做一次 61 KB 拷贝和采样 —— 控制周期内不分配内存。
+         *
+         * 话题和服务共用这一条路径：成功返回 true 并把规划摘要写进 summary；
+         * 失败返回 false，reason 里是拒绝原因（同时打日志 + 发路径事件给面板）。
          */
-        void onPathMessage(bool is_left, const arms_ros2_control_msgs::msg::CompliancePath& msg);
+        bool onPathMessage(bool is_left, const arms_ros2_control_msgs::msg::CompliancePath& msg,
+                           std::string* summary = nullptr, std::string* reason = nullptr);
 
         /** 推进路径回放并把 (位姿, 目标速度) 写进 a.target / a.target_twist。 */
         void updatePathTarget(bool is_left, const EndEffectorPose& current,
@@ -353,6 +374,16 @@ namespace arms_controller_common
 
         /** 记录一条路径事件（写 path_event_*，供面板显示）。任意线程可调。 */
         void recordPathEvent(bool is_left, const char* state, const std::string& message);
+        /**
+         * @brief 把规划好的路径自动发到 RViz（MoveC 圆弧按真实几何采样）。
+         *
+         * 订阅线程在 plan.build() 成功后调用：发到 /compliance_path_markers，
+         * 所以不管路径是面板、脚本还是别的节点发的，RViz 上都会自动出现。
+         * 只读 plan，不改任何控制状态。
+         */
+        void publishPathPreview(
+            bool is_left, const compliance_detail::PathPlan& plan,
+            const std::string& frame_id);
         void setupZeroWrenchService();
         void setupSurfaceTrackingService();
 
@@ -394,14 +425,29 @@ namespace arms_controller_common
                                const Eigen::Matrix<double, 6, 1>& contact_wrench,
                                bool ft_active);
 
-        /** 腰部是否作为变量参与联合 QP（waist_mode=qp 且布局里有腰）。 */
+        /** 模式是否要求腰部进联合 QP（qp_gated / qp_always）。 */
+        bool waistQpRequested() const;
+        /** 当前周期是否真的把腰部变量放进联合 QP（gated 模式按门控）。 */
         bool jointWaistSolveActive() const;
+        /** 10 Hz 刷新 QP 门控（条件数 / 关节限位 / 伸展比）。 */
+        void updateWaistQpGate();
         /** 双臂 + 腰部一次求解并下发（jointWaistSolveActive() 为真时由 run() 调用）。 */
         void solveJointAndFinalize(double dt);
         /** 单臂收尾：限位逃逸、诊断、写入 hold_positions_ 与腕部耦合投影。 */
         void finalizeArmSolve(bool is_left, const Eigen::VectorXd& qdot_in, double dt);
-        /** 联合解出的腰速度：积分进 hold_positions_，限幅与软限位在此统一处理。 */
-        void applyWaistQdot(double qdot_w, double dt, double lower, double upper);
+        /**
+         * @brief 单臂逆解（QP/DLS + 碰撞约束），目标速度取 p.v_des。
+         *
+         * 被两处调用：联合 QP 未激活时直接解本臂；联合 QP 激活时用它把
+         * 手臂按“扣掉腰部实测贡献”的 v_des 重解一次（A2 前馈）。
+         */
+        Eigen::VectorXd solveArmVelocity(const ArmSolve& p);
+        /** 联合 QP 前，用腰部实测速度算每条臂要补的末端速度。 */
+        void updateWaistFeedforward(double dt);
+        /** 联合解出的所有腰速度：积分进 hold_positions_，限幅与软限位在此统一处理。 */
+        void applyWaistQdots(const Eigen::VectorXd& qdot_w, double dt,
+                            const std::vector<double>& lower,
+                            const std::vector<double>& upper);
 
         std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node_;
         std::shared_ptr<GravityCompensation> gravity_compensation_;
@@ -471,6 +517,9 @@ namespace arms_controller_common
 
         // ── Force-axis gains ──
         std::vector<double> hybrid_force_damping_{5000.0, 5000.0, 5000.0, 250.0, 250.0, 250.0};
+        // 力控轴速度阻尼 B：v -= B·fade·J·q̇。fade 随 |v|/(force_vmax/3) 渐显，
+        // 低速不影响稳态力与慢速收敛；高速给 8~10 Hz 手腕/工具模态补阻尼。
+        double hybrid_force_vel_damping_{0.0};
         // 力控轴上的回弹（位控）刚度 [1/s]：v -= K·实测行程。0 = 纯导纳（现状）。
         // 纯导纳没有恢复力：力/力矩误差一旦不可达（几何增益变号、被环境约束），
         // 轴会一路漂到行程限位，然后被软限位静默冻结——既不能继续调整，也不会
@@ -611,10 +660,79 @@ namespace arms_controller_common
             "/right_ft_broadcaster/wrench_filtered"};
         static constexpr const char* kArmName[2] = {"left", "right"};
 
+        /// 轨迹设置（Service）/ 轨迹下发（Action）名字。
+        /// 两者与 /<arm>_compliance_path 同生命周期，只在 COMPLIANCE 状态存在。
+        /// 下发用 Action 而不用 Service：一条轨迹可能跑几十秒，中间要进度、要能取消，
+        /// 结束还有 done / aborted / cancelled 三种结局。
+        static constexpr const char* kPathSettingsSrv = "compliance_path_settings";
+        static constexpr const char* kSendPathAction = "compliance_send_path";
+
+        /// 轨迹设置：CompliancePath 里「0 / 空 = 用默认」的字段在这里存默认值。
+        /// 下发时消息里对应字段非 0（frame_id 非空）就以消息为准，消息永远优先。
+        struct PathSettings
+        {
+            std::string frame_id;      // 角点坐标系；空 = 保持原值
+            double speed{0.0};         // [m/s] 0 = 控制器名义值
+            double accel{0.0};         // [m/s^2] 0 = 控制器默认
+            double lat_accel{0.0};     // [m/s^2] 0 = 不限；仅 blend_radius>0 有效
+            double duration{0.0};      // [s] 0 = 不用，按 speed/accel 规划
+            int loops{1};              // 圈数；0 按 1
+        };
+        std::array<PathSettings, 2> path_settings_{};
+
+        // ── 轨迹下发 Action ──
+        using PathAction = arms_ros2_control_msgs::action::ExecuteCompliancePath;
+        /// 注意：rclcpp_action::ServerGoalHandle 本身没有 ::SharedPtr 成员，
+        /// goal handle 一直是用 std::shared_ptr 持有的。
+        using PathGoalHandle = std::shared_ptr<rclcpp_action::ServerGoalHandle<PathAction>>;
+
+        /// 每臂一个在飞的 goal（新 goal 会抢占旧的：旧 goal 以 aborted 结束）。
+        struct PathGoalSlot
+        {
+            PathGoalHandle handle;
+            uint32_t base_sequence{0};   ///< 接受瞬间的 path_event_sequence
+            bool cancel_requested{false};
+            std::chrono::steady_clock::time_point t_accept{};
+        };
+        std::mutex path_goal_mutex_;
+        std::array<PathGoalSlot, 2> path_goal_slots_{};
+
+        /// 控制线程 → 反馈定时器的实时进度。RT 侧只做 relaxed 存储，不加锁。
+        struct PathProgress
+        {
+            std::atomic<bool> active{false};
+            std::atomic<double> time{0.0};      ///< 已回放 [s]（入段期间为 0）
+            std::atomic<double> prologue{0.0};  ///< 入段时长 [s]
+            std::atomic<double> total{0.0};     ///< 回放总时长 [s]（含圈数）
+        };
+        std::array<PathProgress, 2> path_progress_{};
+        /// Action 取消请求（executor 线程写、控制线程消费，不直接碰 path_active）。
+        std::array<std::atomic<bool>, 2> path_cancel_requested_{{false, false}};
+
+        rclcpp_action::Server<PathAction>::SharedPtr path_action_server_;
+        /// 10 Hz：把 path_progress_ 转成 feedback，并把终态写回 goal。
+        rclcpp::TimerBase::SharedPtr path_feedback_timer_;
+
+        /** 建轨迹下发 Action server（与话题同生命周期，在 enter() 里调）。 */
+        void setupPathAction();
+        rclcpp_action::GoalResponse handlePathGoal(
+            const rclcpp_action::GoalUUID& uuid,
+            std::shared_ptr<const PathAction::Goal> goal);
+        rclcpp_action::CancelResponse handlePathCancel(
+            const PathGoalHandle& goal_handle);
+        void handlePathAccepted(const PathGoalHandle& goal_handle);
+        /** 10 Hz 心跳：发 feedback，并检测 done / cancelled 收尾。 */
+        void publishPathFeedback();
+
         rclcpp::Publisher<arms_ros2_control_msgs::msg::ComplianceForceStatus>::SharedPtr
             force_status_pub_;
+        /// 路径自动预览（MoveC 圆弧按真实几何采样）；话题与 RViz 面板共用。
+        rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr path_viz_pub_;
         rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr zero_wrench_service_;
         rclcpp::Service<arms_ros2_control_msgs::srv::SetSurfaceTracking>::SharedPtr surface_tracking_service_;
+        /// 轨迹设置服务 + 轨迹下发 Action（与 /<arm>_compliance_path 同生命周期）。
+        rclcpp::Service<arms_ros2_control_msgs::srv::SetCompliancePathSettings>::SharedPtr
+            set_path_settings_service_;
         rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr force_setpoint_callback_;
         rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_dirty_callback_;
         std::atomic<bool> params_dirty_{true};
@@ -638,7 +756,43 @@ namespace arms_controller_common
         double waist_deadband_{0.005};    // rad
         // 宿主控制器的关节布局（见 setJointLayout）
         size_t arm_offset_{0};
-        int waist_index_{-1};
+        int waist_index_{-1};   // yaw（body_joint4），follow_target/manual 用
+        // 全身模式：所有参与联合 QP 的腰关节（body_joint1..4），按 controller 顺序。
+        std::vector<int> waist_indices_;
+        bool waist_qp_requested_{false};   // 模式请求：qp_gated / qp_always
+        bool waist_qp_active_{false};      // 本周期门控结果
+        bool waist_qp_gate_cond_{false};   // 诊断：条件数触发
+        bool waist_qp_gate_limit_{false};  // 诊断：关节限位触发
+        bool waist_qp_gate_reach_{false};  // 诊断：伸展比触发
+        // 腰部实测速度前馈（A2）：手臂按腰“实际”造成的末端速度补偿。
+        // compliance_waist_ff_enable（默认 false）——试验开关，出问题能在线关掉。
+        bool waist_ff_enabled_{false};
+        bool waist_ff_valid_{false};                // 本周期的补偿量是否可用
+        std::array<Eigen::Matrix<double, 6, 1>, 2> waist_ff_{};
+        // 腰速指令平滑（插补）：联合 QP 解出的腰速先过一阶低通再下发，并把
+        // **平滑后的值**当作已知量扣给手臂。腰和手臂刚体上并联到同一个末端
+        // 自由度，两者带宽差一大截，不平滑时起步那 0.2~0.4 s 会因差速滞后
+        // 在末端拉出 1~2 mm（实测 dz 与腰速 r≈-0.9、lag≈100 ms）。
+        // tau<=0 时退回原行为（等于不过滤）。
+        double waist_alloc_tau_{0.0};               // s，compliance_waist_alloc_tau
+        Eigen::VectorXd waist_alloc_filt_;          // 平滑后的腰速指令
+        bool waist_alloc_filt_valid_{false};
+        // 实测腰速的一阶低通：驱动上报的速度是 int16（rpm），关节侧量化台阶
+        // ≈0.0018 rad/s，直接拿去前馈会往手臂注入 ≈0.3 mm 的抖动。
+        double waist_ff_tau_{0.03};                 // s，compliance_waist_ff_tau
+        Eigen::VectorXd waist_ff_vel_filt_;
+        // 速度接口的量纲：jx_hardware 上报的是**电机侧 rad/s**（raw_vel(rpm)
+        // ×2π/60，但没除减速比），所以必须 ÷161 才是关节 rad/s。直接当关节
+        // rad/s 用会让手臂被要求补 161 倍的腰速 → 指令指数发散（实测 5 cm
+        // 测试中 Fz 0.5→49 N）。
+        // 实测校验（5 cm 六轴 × 多段，∫q̇dt 对比 Δq）：等效减速比 150~162，
+        // 均值 ≈157，与铭牌 161 差 2.5%（传动损失）。
+        double waist_ff_vel_scale_{1.0 / 161.0};    // compliance_waist_ff_vel_scale
+        // 前馈量的硬幅值上限 [m/s]。腰贡献的末端速度物理上远小于此值，
+        // 超过说明量纲/标度错了，夹住比发散安全。
+        double waist_ff_max_{0.03};                 // compliance_waist_ff_max
+        double arm_min_limit_margin_{1e9}; // [rad] 两臂到限位的最小距离
+        double arm_reach_ratio_{0.0};      // 肩-腕距离 / 最大伸展
         std::vector<std::string> controller_joint_names_;
         mutable std::mutex waist_mutex_;
         double waist_position_{0.0};      // 最近实测腰角 [rad]
@@ -648,13 +802,32 @@ namespace arms_controller_common
         double waist_command_{0.0};       // 实际下发（已速率/限幅）[rad]
         bool waist_command_valid_{false};
         // ── 腰/臂策略分配 ──
-        // "manual"：跟 /compliance_waist_target；"follow_target"：腰跟随目标方位；
-        // "qp"：腰部作为变量进入双臂联合 QP（见 solveJointAndFinalize）。
+        // "manual"：跟 /compliance_waist_target；"follow_target"：yaw 跟随目标方位；
+        // "qp_gated"：按需把 body_joint1..4 放进联合 QP（cond>阈值或接近限位/伸展）；
+        // "qp_always"：所有腰关节常驻联合 QP（旧 "qp" 的别名）；
+        // "off"：腰关节全部保持当前指令，不参与任何主动运动。
         std::string waist_mode_{"manual"};
+        // 联合 QP 参与的手："both" / "left" / "right"（compliance_joint_solve_arms）。
+        // both：腰部 + 双臂任务行一次求解（默认）；
+        // left/right：只把该侧手臂放进 QP，另一侧关节指令冻结（不进求解、也不下发），
+        // 腰部只服务被选中的那只手。冻结的是关节——腰部运动仍会带着那条手臂平移。
+        std::string joint_solve_arms_{"both"};
+        bool jointSolveIncludesArm(bool is_left) const
+        {
+            return joint_solve_arms_ == "both" ||
+                   joint_solve_arms_ == (is_left ? "left" : "right");
+        }
         double waist_comfort_{0.35};      // rad，残差方位超过该值才动腰
         bool waist_follow_engaged_{false};
-        // qp 模式：腰部正则强度相对手臂的倍数。<1 → 更愿意用腰；>1 → 少用腰。
+        // qp_gated / qp_always：腰部正则强度相对手臂的倍数。<1 → 更愿意用腰；>1 → 少用腰。
         double qp_waist_weight_{1.0};
+        // body_joint1..3（三连杆升降/俯仰）的独立参数。
+        double qp_waist_lift_weight_{5.0};       // 正则倍数；50 太保守（实测几乎不动）
+        double waist_lift_rate_{0.04};           // rad/s，速度盒上限
+        double waist_lift_limit_margin_{0.05};   // rad，URDF 限位内缩
+        double waist_gate_joint_margin_{0.10};   // rad，手臂接近限位触发门控
+        double waist_gate_reach_ratio_{0.90};    // 肩-腕伸展比触发门控
+        double arm_max_reach_{0.602};            // m，肩到腕最大距离
         // 手臂病态程度（雅可比条件数 σmax/σmin）：超门槛时把介入门限收紧一半。
         double waist_cond_max_{12.0};     // <=0 关闭该触发条件
         double arm_cond_badness_{0.0};    // 当前两臂最大条件数

@@ -2,6 +2,7 @@
 #define ARMS_RVIZ_CONTROL_PLUGIN_COMPLIANCE_FORCE_PANEL_HPP
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -189,6 +190,8 @@ private:
     std::array<QDoubleSpinBox*, 6> setpoint_spin_{};
     std::array<QLabel*, 6> meas_left_label_{};
     std::array<QLabel*, 6> meas_right_label_{};
+    /// 「F_meas R」表头：右臂 FT 未启用时连同 6 个数值一起隐藏，省一列宽度。
+    QLabel* meas_right_header_{nullptr};
     std::array<QLabel*, 6> err_left_label_{};
     QPushButton* apply_btn_{nullptr};
     QPushButton* sync_btn_{nullptr};

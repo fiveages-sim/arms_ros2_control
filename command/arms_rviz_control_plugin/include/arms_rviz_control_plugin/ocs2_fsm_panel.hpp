@@ -2,6 +2,7 @@
 #define ARMS_RVIZ_CONTROL_PLUGIN_OCS2_FSM_PANEL_HPP
 
 #include <memory>
+#include <functional>
 #include <string>
 #include <QWidget>
 #include <QPushButton>
@@ -66,6 +67,10 @@ private Q_SLOTS:
   void onBodyModeChanged(int index);
   void onHeadModeChanged(int index);
   void onHomePoseTrackingToggled();
+
+  // 全身联合 QP（从 ComplianceForcePanel 移过来：与「身体模式」同一套排版）
+  void onWaistModeChanged(int index);
+  void onJointSolveArmsChanged(int index);
 
 private:
   enum class ComplianceStiffnessPreset
@@ -201,6 +206,18 @@ private:
   std::unique_ptr<QComboBox> body_combo_box_;
   std::unique_ptr<QLabel> head_label_;
   std::unique_ptr<QComboBox> head_combo_box_;
+
+  // 全身联合 QP：腰部模式 + 联合 QP 参与的手臂（字符串参数，选中即写）
+  std::unique_ptr<QWidget> waist_qp_container_;
+  std::unique_ptr<QComboBox> waist_mode_combo_;
+  std::unique_ptr<QComboBox> joint_solve_arms_combo_;
+  std::unique_ptr<QLabel> waist_qp_hint_label_;
+  /// 从控制器回读两个字符串参数，并把结果写回下拉框（失败时保留 placeholder）。
+  void syncWaistQpFromController();
+  void setStringParamAsync(const std::string& name, const std::string& value,
+                           std::function<void(bool, const std::string&)> done);
+  void readStringParamAsync(const std::string& name,
+                            std::function<void(const std::string&)> done);
 
   // Current state tracking
   int32_t current_command_ = 0;

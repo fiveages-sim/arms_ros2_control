@@ -7,12 +7,14 @@
 #include <vector>
 
 #include <QComboBox>
+#include <QCheckBox>
 #include <QDoubleSpinBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStringList>
 #include <QTableWidget>
 #include <QWidget>
@@ -20,8 +22,11 @@
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
 
+#include <arms_ros2_control_msgs/action/execute_compliance_path.hpp>
 #include <arms_ros2_control_msgs/msg/compliance_path.hpp>
+#include <arms_ros2_control_msgs/srv/set_compliance_path_settings.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
 namespace arms_rviz_control_plugin
@@ -71,6 +76,15 @@ private Q_SLOTS:
     void onClearLines();
     void onSend();
     void onStop();
+    /// 轨迹设置 → 控制器（compliance_path_settings 服务）：把顶部那一排
+    /// 坐标系/总时长/圈数 + 圆弧不停车的半径存成控制器侧默认值。
+    void onApplySettings();
+    /// 起点 ← 输入框最后一个脚点（位置 + 姿态），圆弧直接接在那条路径后面。
+    void onArcStartFromLastPoint();
+    /// 按当前类型插入：直线（起点→终点）或圆弧（起点→途径→终点）。
+    void onInsertPoint();
+    /// 切换「直线 / 圆弧」：换页、换插入按钮文案，圆弧专属项只在圆弧页可用。
+    void onPointTypeChanged();
 
 private:
     /// 解析「脚点文本」重建 groups_ / 当前组 / 结果表 / 摘要 / Marker。
@@ -86,10 +100,30 @@ private:
     /// 把当前脚点画到 RViz 3D 视图：/compliance_path_markers（MarkerArray）。
     /// 任何增删改都会重发；另有低频心跳，保证后加的 Marker 显示也能拿到。
     void publishMarkers();
+    /// 把点位 + 段类型展开成采样折线（圆弧按真实曲率采样）并算每点曲率。
+    /// 结果放在 preview_points_ / preview_curvature_，Marker 与下发共用同一套几何。
+    void buildPreview();
     std::string sideName() const;
 
     QStringList inputLines() const;
     void setInputLines(const QStringList& lines);
+    /// 把若干行追加到**当前路径组**里（跟着矩阵的收尾括号走，不会新开一组）。
+    void appendPointLines(const QStringList& new_lines);
+    /// MoveC 文本行生成：{起点行, C via 终点行}。三点共线/重复点会直接报错。
+    QStringList buildArcLines(QString* message);
+    /// 直线文本行生成：{起点行, 终点行}。起终点重合会直接报错。
+    QStringList buildLineLines(QString* message);
+    /// 把当前实测 TCP 的位置抄进这三个框，**姿态（四元数）也一并抄**；
+    /// 拿不到位姿时只提示、不改框。
+    void fillFromCurrentPose(QDoubleSpinBox* x, QDoubleSpinBox* y,
+                             QDoubleSpinBox* z, const QString& what);
+    /// 结果表里选中的第一行对应哪个位姿（没选中时给状态提示并返回 false）。
+    bool selectedPose(geometry_msgs::msg::Pose* out);
+    /// 归一化 + 半球规范化（w≥0）后写进「姿态」四个框，不碰状态栏
+    /// （调用方要自己合成一条「位置 + 姿态」的提示）。
+    void writeArcQuatBoxes(const geometry_msgs::msg::Quaternion& q);
+    /// 读「姿态」四个框 → 单位四元数（长度不为 1 时归一化，并在 warn 里说明）。
+    geometry_msgs::msg::Quaternion arcQuaternion(QString* warn) const;
     /// 当前光标所在行（0 基）。
     int currentLine() const;
     void setCurrentLine(int line);
@@ -109,6 +143,15 @@ private:
     rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr single_pub_left_;
     rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr single_pub_right_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+    /// 轨迹 Action：只在 COMPLIANCE 状态下存在（控制器 enter() 建、exit() 拆）。
+    /// 下发优先走 Action（goal/feedback/result/cancel），不可用时退回话题。
+    using PathAction = arms_ros2_control_msgs::action::ExecuteCompliancePath;
+    using PathGoalHandle = rclcpp_action::ClientGoalHandle<PathAction>;
+    rclcpp_action::Client<PathAction>::SharedPtr path_action_client_;
+    /// 当前在飞的 goal（「停止」按钮会先取消它，结果就会走 cancelled 分支）
+    PathGoalHandle::SharedPtr active_path_goal_;
+    rclcpp::Client<arms_ros2_control_msgs::srv::SetCompliancePathSettings>::SharedPtr
+        path_settings_client_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_left_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_right_;
 
@@ -127,6 +170,40 @@ private:
     QPushButton* clear_btn_{nullptr};
     QPushButton* send_btn_{nullptr};
     QPushButton* stop_btn_{nullptr};
+    // ── 画弧：直接按 MoveC 接口给 3 个点（起点 / 途径点 / 终点）──
+    /// 起点/终点会写进路径（两个端点）；途径点只用来定圆，不是脚点。
+    QDoubleSpinBox* arc_ax_{nullptr};
+    QDoubleSpinBox* arc_ay_{nullptr};
+    QDoubleSpinBox* arc_az_{nullptr};
+    QDoubleSpinBox* arc_vx_{nullptr};
+    QDoubleSpinBox* arc_vy_{nullptr};
+    QDoubleSpinBox* arc_vz_{nullptr};
+    QDoubleSpinBox* arc_ex_{nullptr};
+    QDoubleSpinBox* arc_ey_{nullptr};
+    QDoubleSpinBox* arc_ez_{nullptr};
+    /// 脚点姿态（四元数 x y z w）—— 只决定**生成的脚点姿态**，不参与定圆。
+    /// 用四元数而不是 RPY：与旋转一一对应、没有万向锁、抄写不丢精度。
+    QDoubleSpinBox* arc_qx_{nullptr};
+    QDoubleSpinBox* arc_qy_{nullptr};
+    QDoubleSpinBox* arc_qz_{nullptr};
+    QDoubleSpinBox* arc_qw_{nullptr};
+    QPushButton* arc_start_btn_{nullptr}; ///< 起点接上输入框最后一个脚点（位置 + 姿态）
+    QPushButton* insert_btn_{nullptr};    ///< 插入（文案随类型切换：直线 / 圆弧）
+    QPushButton* apply_settings_btn_{nullptr}; ///< 轨迹设置 → compliance_path_settings 服务
+    QCheckBox* arc_smooth_check_{nullptr}; ///< 圆弧之间不停车（blend_radius>0）
+    QDoubleSpinBox* blend_spin_{nullptr};  ///< blend_radius 的具体数值 [mm]（不勾 = 发 0）
+    /// 同步「圆角半径」输入框可用状态（仅圆弧模式 + 勾选不停车时可编辑）。
+    void updateBlendSpinEnabled();
+
+    // ── 轨迹点：先选类型，再逐点填 ──
+    QComboBox* type_combo_{nullptr};      ///< 0 = 直线（起点→终点），1 = 圆弧（起点→途径→终点）
+    QStackedWidget* type_stack_{nullptr}; ///< 与 type_combo_ 一一对应的两页
+    QDoubleSpinBox* line_sx_{nullptr};    ///< 直线起点
+    QDoubleSpinBox* line_sy_{nullptr};
+    QDoubleSpinBox* line_sz_{nullptr};
+    QDoubleSpinBox* line_ex_{nullptr};    ///< 直线终点
+    QDoubleSpinBox* line_ey_{nullptr};
+    QDoubleSpinBox* line_ez_{nullptr};
     QLabel* summary_label_{nullptr};
     QLabel* status_label_{nullptr};
     QTimer* pose_timer_{nullptr};
@@ -153,12 +230,29 @@ private:
 
         QString label;                              ///< 组名：上方紧邻的注释，或「路径 N」
         std::vector<geometry_msgs::msg::Pose> poses;
+        /// 与 poses 一一对应：0 = 到该点直线，1 = 到该点圆弧（MoveC，用 vias[i]）
+        std::vector<int> kinds;
+        /// 与 poses 一一对应：圆弧中间点（kinds[i]==1 时有效）
+        std::vector<geometry_msgs::msg::Point> vias;
         std::vector<PointSpan> spans;               ///< 与 poses 一一对应
         QStringList errors;                         ///< 该组的解析错误（有错就不能下发）
     };
 
     /// 当前选中组的解析结果：结果表 / Marker / 下发都用这一份，保证三处一致。
     std::vector<geometry_msgs::msg::Pose> parsed_;
+    /// 与 parsed_ 一一对应：段类型与圆弧 via 点（同 groups_[i] 的拷贝）。
+    std::vector<int> parsed_kinds_;
+    std::vector<geometry_msgs::msg::Point> parsed_vias_;
+    /// 采样后的预览折线（含圆弧），与 preview_curvature_ 等长。
+    std::vector<geometry_msgs::msg::Point> preview_points_;
+    std::vector<float> preview_curvature_;      ///< 每点曲率 [1/m]，直线段为 0
+    /// 圆弧段的（中点、半径、圆心）—— Marker 里标半径用。
+    struct ArcLabel
+    {
+        geometry_msgs::msg::Point at;
+        double radius{0.0};
+    };
+    std::vector<ArcLabel> preview_arcs_;
     /// 本次解析出的全部路径组（下拉框可切换）。
     std::vector<PathGroup> groups_;
     int active_group_{0};
