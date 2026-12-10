@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -264,6 +265,36 @@ namespace ocs2::mobile_manipulator
                 auto fk_scope = rt_timing_.scope(&rt_timing_.ee_fk_us);
                 poses = visualizer_->computeEndEffectorPoses(observation_.state);
             }
+            if (interface_ && interface_->hasHomeJointReference() &&
+                interface_->getHomeJointReferenceFadeConfig().enabled())
+            {
+                LatestEePoseBuffer::Snapshot snap;
+                if (poses.left.size() >= 7)
+                {
+                    std::copy_n(poses.left.data(), 7, snap.left.data());
+                    snap.left_active = true;
+                }
+                if (dual_arm_mode_ && poses.right.size() >= 7)
+                {
+                    std::copy_n(poses.right.data(), 7, snap.right.data());
+                    snap.right_active = true;
+                }
+                if (dual_arm_mode_ && bimanual_coupled_ && bimanual_coupling_cache_.has_value())
+                {
+                    const auto& pos = bimanual_coupling_cache_->translation();
+                    const Eigen::Quaterniond quat(bimanual_coupling_cache_->linear());
+                    const double qnorm = quat.norm();
+                    if (qnorm >= 1e-9)
+                    {
+                        snap.has_coupling = true;
+                        snap.coupling_pos = {pos.x(), pos.y(), pos.z()};
+                        snap.coupling_quat = {
+                            quat.x() / qnorm, quat.y() / qnorm,
+                            quat.z() / qnorm, quat.w() / qnorm};
+                    }
+                }
+                latest_ee_pose_buffer_.write(snap);
+            }
             auto pub_scope = rt_timing_.scope(&rt_timing_.ee_pub_us);
             visualizer_->publishEndEffectorPoses(time, poses);
         }
@@ -466,6 +497,11 @@ namespace ocs2::mobile_manipulator
         // Waiting for initialPolicyReceived() must happen on the MPC worker thread —
         // blocking here runs inside controller_manager::update and causes overruns.
         mpc_mrt_interface_->reset();
+        latest_ee_pose_buffer_.reset();
+        if (interface_)
+        {
+            interface_->setHomeJointReferenceScale(1.0);
+        }
         policy_active_ = false;
         pending_viz_pred_count_ = 0;
         collision_active_.store(false, std::memory_order_release);
@@ -516,11 +552,67 @@ namespace ocs2::mobile_manipulator
         mpc_period_us_.store(static_cast<int64_t>(period_sec * 1e6 + 0.5), std::memory_order_relaxed);
     }
 
+    void CtrlComponent::updateHomeJointReferenceFadeScale()
+    {
+        if (!interface_ || !interface_->hasHomeJointReference())
+        {
+            return;
+        }
+        const auto& fade_cfg = interface_->getHomeJointReferenceFadeConfig();
+        if (!fade_cfg.enabled())
+        {
+            return;
+        }
+        if (!pose_reference_manager_)
+        {
+            interface_->setHomeJointReferenceScale(1.0);
+            return;
+        }
+
+        LatestEePoseBuffer::Snapshot snap;
+        if (!latest_ee_pose_buffer_.read(snap) || (!snap.left_active && !snap.right_active))
+        {
+            interface_->setHomeJointReferenceScale(1.0);
+            return;
+        }
+
+        std::optional<Eigen::Isometry3d> coupling;
+        if (snap.has_coupling)
+        {
+            Eigen::Isometry3d iso = Eigen::Isometry3d::Identity();
+            iso.translation() = Eigen::Vector3d(
+                snap.coupling_pos[0], snap.coupling_pos[1], snap.coupling_pos[2]);
+            const Eigen::Quaterniond q(
+                snap.coupling_quat[3], snap.coupling_quat[0],
+                snap.coupling_quat[1], snap.coupling_quat[2]);
+            iso.linear() = q.normalized().toRotationMatrix();
+            coupling = iso;
+        }
+
+        vector_t left_goal;
+        vector_t right_goal;
+        if (!pose_reference_manager_->sampleDesiredEndEffectorPoses(
+                std::numeric_limits<double>::infinity(), left_goal, right_goal, coupling))
+        {
+            interface_->setHomeJointReferenceScale(1.0);
+            return;
+        }
+
+        const bool use_left = snap.left_active && left_goal.size() >= 7;
+        const bool use_right = snap.right_active && right_goal.size() >= 7;
+        const scalar_t scale = computeHomeJointReferenceScale(
+            fade_cfg,
+            use_left, snap.left.data(), use_left ? left_goal.data() : nullptr,
+            use_right, snap.right.data(), use_right ? right_goal.data() : nullptr);
+        interface_->setHomeJointReferenceScale(scale);
+    }
+
     void CtrlComponent::advanceMpc()
     {
         const auto t0 = std::chrono::steady_clock::now();
         {
             std::lock_guard lock(mpc_run_mutex_);
+            updateHomeJointReferenceFadeScale();
             mpc_mrt_interface_->advanceMpc();
         }
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -962,6 +1054,8 @@ namespace ocs2::mobile_manipulator
         return pose_reference_manager_->tryResetSplitArmTargets(poses.left, poses.right, std::move(coupling), [&] {
             interface_->setBimanualCouplingReference(reference);
             mpc_mrt_interface_->reset();
+            latest_ee_pose_buffer_.reset();
+            interface_->setHomeJointReferenceScale(1.0);
             policy_active_ = false;
             pending_viz_pred_count_ = 0;
             mpc_mrt_interface_->setCurrentObservation(observation_);
@@ -1071,10 +1165,12 @@ namespace ocs2::mobile_manipulator
 
     void CtrlComponent::resetHomeJointReferenceToHome()
     {
+        latest_ee_pose_buffer_.reset();
         if (!interface_ || !interface_->hasHomeJointReference())
         {
             return;
         }
+        interface_->setHomeJointReferenceScale(1.0);
         const auto& home_1 = home_joint_ref_manager_.home1Joints();
         if (home_1.empty() ||
             !home_joint_ref_manager_.validateAgainstJointLimits(

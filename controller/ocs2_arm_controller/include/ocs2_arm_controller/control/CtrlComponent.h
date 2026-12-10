@@ -27,6 +27,7 @@
 #include <ocs2_core/thread_support/ThreadPool.h>
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
 #include <ocs2_mobile_manipulator/MobileManipulatorInterface.h>
+#include <ocs2_mobile_manipulator/reference/HomeJointReferenceFade.h>
 #include <ocs2_mpc/MPC_BASE.h>
 #include <ocs2_mpc/MPC_MRT_Interface.h>
 #include <arms_ros2_control_msgs/msg/mpc_timing.hpp>
@@ -318,6 +319,7 @@ namespace ocs2::mobile_manipulator
 
         void setHomeJointReferenceJoints(const std::vector<double>& home_joints);
         void disableHomeJointReference(const char* reason);
+        void updateHomeJointReferenceFadeScale();
 
         std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node_;
         CtrlInterfaces& ctrl_interfaces_;
@@ -403,5 +405,6 @@ namespace ocs2::mobile_manipulator
         double dds_publish_period_sec_{0.02};
         rclcpp::Time last_dds_publish_time_{0, 0, RCL_ROS_TIME};
         mutable std::optional<pinocchio::Data> rnea_data_;
+        LatestEePoseBuffer latest_ee_pose_buffer_;
     };
 }
