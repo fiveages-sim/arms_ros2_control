@@ -39,10 +39,14 @@ private:
         unsigned generation{0};
     };
 
+    void updateObservationPublishing(bool enabled);
     void run();
 
     LatestSample<PoseSample> poses_;
     LatestSample<ObservationSample> observations_;
+    // The low bit enables publication; the upper bits invalidate pending samples on toggles and OCS2 exit.
+    static constexpr unsigned kObservationEnabled = 1;
+    static constexpr unsigned kObservationGenerationStep = 2;
     std::atomic<unsigned> observation_generation_{0};
     std::atomic<bool> running_{false};
     pthread_t worker_{};
