@@ -13,6 +13,7 @@ from robot_common_launch import (
     get_robot_package_path,
     prepare_arms_target_manager_parameters,
 )
+from robot_common_launch.common.launch_arg_utils import build_xacro_mappings, resolve_profile_path
 
 _launch_dir = os.path.dirname(os.path.abspath(__file__))
 if _launch_dir not in sys.path:
@@ -21,6 +22,17 @@ import _ocs2_launch_common as ocs2_common
 
 
 def launch_setup(context, *args, **kwargs):
+    configs = context.launch_configurations
+    # Inspect the selected hardware profile even for a mock launch. This
+    # entry point has no waist hardware, so it cannot silently ignore body.
+    mappings = build_xacro_mappings("real", configs, resolve_profile_path(configs) or None)
+    if mappings.get("rokae_dynamic_gravity", "off").strip().lower() == "body":
+        raise RuntimeError(
+            '双臂控制不支持 rokae_dynamic_gravity: "body"：此入口不提供整机 '
+            'base_footprint → arm_base TF。请改用「分体控制」或「全身控制」，'
+            '或将 rokae_dynamic_gravity 改为 "off"。'
+        )
+
     ctx = ocs2_common.build_ocs2_control_context(context)
 
     planning_robot_name = ocs2_common.resolve_planning_robot_name_from_config(

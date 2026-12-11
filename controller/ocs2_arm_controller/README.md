@@ -19,6 +19,13 @@ This controller implements a finite state machine (FSM) for arm control with the
 - Configurable control parameters
 - Support for both simulation and real hardware
 
+## MPC observation telemetry
+
+`<robot_name>_mpc_observation` is published only in OCS2 mode and only when the
+controller's effective ROS logger level is `DEBUG`, subject to the existing
+`dds_publish_hz` limit. The in-process MPC and `*_current_pose` topics are not
+affected by this log level check.
+
 ## States
 
 ### StateHome

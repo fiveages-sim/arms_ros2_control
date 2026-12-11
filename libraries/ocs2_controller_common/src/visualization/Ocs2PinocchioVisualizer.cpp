@@ -277,6 +277,18 @@ namespace ocs2::controller_common
     Ocs2PinocchioVisualizer::EndEffectorPoses
     Ocs2PinocchioVisualizer::computeEndEffectorPoses(const vector_t& state) const
     {
+        return computeEndEffectorPosesWithData(state, rt_data_);
+    }
+
+    Ocs2PinocchioVisualizer::EndEffectorPoses
+    Ocs2PinocchioVisualizer::computeEndEffectorPosesForVisualization(const vector_t& state) const
+    {
+        return computeEndEffectorPosesWithData(state, viz_data_);
+    }
+
+    Ocs2PinocchioVisualizer::EndEffectorPoses
+    Ocs2PinocchioVisualizer::computeEndEffectorPosesWithData(const vector_t& state, pinocchio::Data& data) const
+    {
         EndEffectorPoses poses;
         poses.left(6) = 1.0;
         poses.right(6) = 1.0;
@@ -288,12 +300,12 @@ namespace ocs2::controller_common
                              body_frame_valid_ || head_frame_valid_;
         if (need_fk)
         {
-            forwardKinematicsInto(rt_data_, state);
+            forwardKinematicsInto(data, state);
         }
 
         if (left_ee_frame_valid_)
         {
-            poses.left = extractFramePose7(rt_data_, left_ee_frame_id_);
+            poses.left = extractFramePose7(data, left_ee_frame_id_);
         }
         else
         {
@@ -306,7 +318,7 @@ namespace ocs2::controller_common
         {
             if (right_ee_frame_valid_)
             {
-                poses.right = extractFramePose7(rt_data_, right_ee_frame_id_);
+                poses.right = extractFramePose7(data, right_ee_frame_id_);
             }
             else
             {
@@ -318,7 +330,7 @@ namespace ocs2::controller_common
 
         if (body_frame_valid_)
         {
-            poses.body = extractFramePose7(rt_data_, body_frame_id_);
+            poses.body = extractFramePose7(data, body_frame_id_);
         }
         else if (!config_.body_frame.empty())
         {
@@ -328,7 +340,7 @@ namespace ocs2::controller_common
         }
         if (head_frame_valid_)
         {
-            poses.head = extractFramePose7(rt_data_, head_frame_id_);
+            poses.head = extractFramePose7(data, head_frame_id_);
         }
         return poses;
     }
@@ -389,36 +401,40 @@ namespace ocs2::controller_common
 
     void Ocs2PinocchioVisualizer::suppressEndEffectorTrajectory() const
     {
-        trajectory_suppressed_.store(true, std::memory_order_release);
+        const unsigned state = trajectory_state_.load(std::memory_order_relaxed);
+        if (!(state & kTrajectorySuppressed))
+        {
+            trajectory_state_.store((state + 2) | kTrajectorySuppressed, std::memory_order_release);
+        }
     }
 
     void Ocs2PinocchioVisualizer::resumeEndEffectorTrajectory() const
     {
-        trajectory_suppressed_.store(false, std::memory_order_release);
+        trajectory_state_.fetch_and(~kTrajectorySuppressed, std::memory_order_release);
     }
 
     bool Ocs2PinocchioVisualizer::trajectorySuppressed() const
     {
-        return trajectory_suppressed_.load(std::memory_order_acquire);
+        return trajectory_state_.load(std::memory_order_acquire) & kTrajectorySuppressed;
+    }
+
+    unsigned Ocs2PinocchioVisualizer::trajectoryGeneration() const
+    {
+        return trajectory_state_.load(std::memory_order_acquire) >> 1;
     }
 
     bool Ocs2PinocchioVisualizer::consumeTrajectorySuppression(const rclcpp::Time& time)
     {
-        if (!trajectory_suppressed_.load(std::memory_order_acquire))
+        const unsigned state = trajectory_state_.load(std::memory_order_acquire);
+        const unsigned generation = state >> 1;
+        if (generation != cleared_trajectory_generation_)
         {
-            trajectory_markers_cleared_ = false;
-            return false;
+            left_arm_trajectory_history_.clear();
+            right_arm_trajectory_history_.clear();
+            publishTrajectoryDeleteAll(time);
+            cleared_trajectory_generation_ = generation;
         }
-        if (trajectory_markers_cleared_)
-        {
-            return true;
-        }
-
-        left_arm_trajectory_history_.clear();
-        right_arm_trajectory_history_.clear();
-        publishTrajectoryDeleteAll(time);
-        trajectory_markers_cleared_ = true;
-        return true;
+        return state & kTrajectorySuppressed;
     }
 
     void Ocs2PinocchioVisualizer::publishTrajectoryDeleteAll(const rclcpp::Time& time)

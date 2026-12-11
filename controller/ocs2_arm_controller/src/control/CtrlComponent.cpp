@@ -11,7 +11,6 @@
 #include <ocs2_core/misc/LinearInterpolation.h>
 #include <ocs2_core/misc/LoadData.h>
 #include <ocs2_mpc/MPC_MRT_Interface.h>
-#include <ocs2_ros_interfaces/common/RosMsgConversions.h>
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
 #include <ocs2_mobile_manipulator/reference/HomeJointReferenceSource.h>
 #include <pinocchio/algorithm/frames.hpp>
@@ -21,15 +20,20 @@
 #include <boost/property_tree/ptree.hpp>
 #include <exception>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <chrono>
 #include <optional>
 #include <regex>
 #include <sstream>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 
 namespace ocs2::mobile_manipulator
 {
@@ -265,7 +269,7 @@ namespace ocs2::mobile_manipulator
                 poses = visualizer_->computeEndEffectorPoses(observation_.state);
             }
             auto pub_scope = rt_timing_.scope(&rt_timing_.ee_pub_us);
-            visualizer_->publishEndEffectorPoses(time, poses);
+            telemetry_.queuePoses(time, poses);
         }
     }
 
@@ -305,7 +309,7 @@ namespace ocs2::mobile_manipulator
             auto pub_scope = rt_timing_.scope(&rt_timing_.eval_obs_pub_us);
             if (shouldPublishDds(time))
             {
-                mpc_observation_publisher_->publish(ros_msg_conversions::createObservationMsg(observation_));
+                telemetry_.queueObservation(observation_);
             }
         }
 
@@ -532,11 +536,18 @@ namespace ocs2::mobile_manipulator
         if (visualizer_)
         {
             visualizer_->setPosePublishPeriod(visualization_period_sec_);
+            visualizer_->suppressEndEffectorTrajectory();
         }
+        VisualizationSnapshot initial;
+        initial.observation = observation_;
+        initial.collision_state = observation_.state;
+        initial.pred_state.setZero(observation_.state.size());
+        visualization_snapshots_.reset(initial);
+        pending_viz_pred_state_.resize(observation_.state.size());
+        pending_viz_has_pred_ = false;
+        pending_viz_pred_time_ = 0.0;
+        last_visualization_request_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
         visualization_running_ = true;
-        // Do not set visualization_update_requested_ here — caller must call
-        // requestVisualizationUpdate() after observation_ is ready (e.g. post-resetMpc),
-        // otherwise the first snapshot can be empty/stale.
         visualization_thread_ = std::thread(&CtrlComponent::visualizationThreadLoop, this);
     }
 
@@ -555,28 +566,23 @@ namespace ocs2::mobile_manipulator
 
     void CtrlComponent::requestVisualizationUpdate()
     {
-        auto snap = std::make_shared<VisualizationSnapshot>();
-        snap->observation = observation_;
-        snap->collision_state = buildCollisionState();
-        snap->has_pred = pending_viz_has_pred_;
-        snap->pred_time = pending_viz_pred_time_;
-        snap->pred_state = std::move(pending_viz_pred_state_);
+        if (!visualization_running_.load(std::memory_order_relaxed)) return;
+        auto& snap = visualization_snapshots_.writeSlot();
+        snap.observation = observation_;
+        buildCollisionState(snap.collision_state);
+        snap.has_pred = pending_viz_has_pred_;
+        if (snap.has_pred) {
+            snap.pred_time = pending_viz_pred_time_;
+            snap.pred_state = pending_viz_pred_state_;
+        }
         pending_viz_has_pred_ = false;
         pending_viz_pred_time_ = 0.0;
         {
             auto traj_scope = rt_timing_.scope(&rt_timing_.eval_traj_us);
-            if (visualizer_->trajectorySuppressed())
-            {
-                snap->has_policy_traj = false;
-            }
-            else if (policy_active_ && mpc_mrt_interface_)
-            {
-                snap->stateTrajectory = mpc_mrt_interface_->getVisualizationStateTrajectory();
-                snap->has_policy_traj = snap->stateTrajectory && !snap->stateTrajectory->empty();
-            }
+            snap.trajectory_generation = visualizer_->trajectoryGeneration();
+            snap.has_policy_traj = policy_active_ && mpc_mrt_interface_ && !visualizer_->trajectorySuppressed();
         }
-        std::atomic_store_explicit(&visualization_snapshot_, std::move(snap), std::memory_order_release);
-        visualization_update_requested_ = true;
+        visualization_snapshots_.commit();
     }
 
     void CtrlComponent::maybeRequestVisualizationUpdate(const rclcpp::Time& time)
@@ -602,14 +608,8 @@ namespace ocs2::mobile_manipulator
                      visualization_thread_sleep_ms_);
         while (visualization_running_.load())
         {
-            if (visualization_update_requested_.load())
-            {
-                auto snap = std::atomic_load_explicit(&visualization_snapshot_, std::memory_order_acquire);
-                if (snap)
-                {
-                    runVisualizationOnce(*snap);
-                }
-                visualization_update_requested_ = false;
+            if (const auto* snap = visualization_snapshots_.take()) {
+                runVisualizationOnce(*snap);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(visualization_thread_sleep_ms_));
         }
@@ -636,17 +636,22 @@ namespace ocs2::mobile_manipulator
         collision_active_.store(active, std::memory_order_release);
 
         if (!visualizer_->consumeTrajectorySuppression(node_->now()) && snap.has_policy_traj &&
-            snap.stateTrajectory && !snap.stateTrajectory->empty())
-        {
-            visualizer_->updateEndEffectorTrajectoryFromStates(*snap.stateTrajectory);
-            visualizer_->publishEndEffectorTrajectory(node_->now());
+            snap.trajectory_generation == visualizer_->trajectoryGeneration()) {
+            const auto trajectory = mpc_mrt_interface_->getVisualizationStateTrajectory();
+            if (trajectory && !trajectory->empty()) {
+                visualizer_->updateEndEffectorTrajectoryFromStates(*trajectory);
+                if (snap.trajectory_generation == visualizer_->trajectoryGeneration()) {
+                    visualizer_->publishEndEffectorTrajectory(node_->now());
+                }
+            }
         }
 
         auto& rec = arms_controller_common::TrajectoryRecorder::instance();
         if (rec.enabled())
         {
             const double t = obs.time;
-            const vector_t lp = visualizer_->computeEndEffectorPose(obs.state);
+            const auto poses = visualizer_->computeEndEffectorPosesForVisualization(obs.state);
+            const auto& lp = poses.left;
             arms_controller_common::TrajSample ls;
             ls.stamp_sec = t;
             ls.position = {lp(0), lp(1), lp(2)};
@@ -654,7 +659,7 @@ namespace ocs2::mobile_manipulator
             rec.appendReal("left", ls);
             if (dual_arm_mode_)
             {
-                const vector_t rp = visualizer_->computeRightEndEffectorPose(obs.state);
+                const auto& rp = poses.right;
                 arms_controller_common::TrajSample rs;
                 rs.stamp_sec = t;
                 rs.position = {rp(0), rp(1), rp(2)};
@@ -662,11 +667,13 @@ namespace ocs2::mobile_manipulator
                 rec.appendReal("right", rs);
             }
 
-            if (snap.has_pred && snap.pred_state.size() > 0)
+            if (snap.has_pred && snap.pred_state.size() > 0 &&
+                snap.trajectory_generation == visualizer_->trajectoryGeneration())
             {
                 arms_controller_common::TrajSample lps;
                 lps.stamp_sec = snap.pred_time;
-                const vector_t lpe = visualizer_->computeEndEffectorPose(snap.pred_state);
+                const auto pred_poses = visualizer_->computeEndEffectorPosesForVisualization(snap.pred_state);
+                const auto& lpe = pred_poses.left;
                 lps.position = {lpe(0), lpe(1), lpe(2)};
                 lps.quat_xyzw = {lpe(3), lpe(4), lpe(5), lpe(6)};
                 rec.appendPred("left", lps);
@@ -674,7 +681,7 @@ namespace ocs2::mobile_manipulator
                 {
                     arms_controller_common::TrajSample rps;
                     rps.stamp_sec = snap.pred_time;
-                    const vector_t rpe = visualizer_->computeRightEndEffectorPose(snap.pred_state);
+                    const auto& rpe = pred_poses.right;
                     rps.position = {rpe(0), rpe(1), rpe(2)};
                     rps.quat_xyzw = {rpe(3), rpe(4), rpe(5), rpe(6)};
                     rec.appendPred("right", rps);
@@ -686,6 +693,8 @@ namespace ocs2::mobile_manipulator
     void CtrlComponent::clearTrajectoryVisualization()
     {
         visualizer_->suppressEndEffectorTrajectory();
+        pending_viz_has_pred_ = false;
+        pending_viz_pred_time_ = 0.0;
         pose_reference_manager_->resetTargetStateCache();
     }
 
@@ -751,9 +760,34 @@ namespace ocs2::mobile_manipulator
                 thread_priority_, cpus, node_->get_logger(), thread_name);
             return;
         }
-        // viz: CFS on the MPC core. FIFO 85 on DDP cores would preempt DDP workers (priority 50).
-        const std::vector<int>& cpus = mpc_thread_cpus_.empty() ? cpu_affinity_ : mpc_thread_cpus_;
-        ocs2::controller_common::applyThisThreadSchedulingLogged(0, cpus, node_->get_logger(), thread_name);
+        const auto thread = pthread_self();
+        pthread_setname_np(thread, "ocs2_arm_viz");
+
+        // The visualization thread can inherit FIFO scheduling from the control loop.
+        const sched_param normal_priority{};
+        const int policy_error = pthread_setschedparam(thread, SCHED_OTHER, &normal_priority);
+        if (policy_error != 0)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Could not set ocs2_arm_viz to SCHED_OTHER: %s",
+                        std::strerror(policy_error));
+        }
+
+        // Use the process leader's CPU mask to undo the control thread's inherited affinity.
+        cpu_set_t main_thread_mask;
+        if (sched_getaffinity(getpid(), sizeof(main_thread_mask), &main_thread_mask) == -1)
+        {
+            const int error = errno;
+            RCLCPP_WARN(node_->get_logger(), "Could not read main thread CPU affinity: %s",
+                        std::strerror(error));
+            return;
+        }
+
+        const int affinity_error = pthread_setaffinity_np(thread, sizeof(main_thread_mask), &main_thread_mask);
+        if (affinity_error != 0)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Could not restore ocs2_arm_viz CPU affinity: %s",
+                        std::strerror(affinity_error));
+        }
     }
 
     void CtrlComponent::applyRtLoopSchedulingOnce()
@@ -789,15 +823,14 @@ namespace ocs2::mobile_manipulator
         }
     }
 
-    vector_t CtrlComponent::buildCollisionState() const
+    void CtrlComponent::buildCollisionState(vector_t& q) const
     {
-        vector_t q = observation_.state;
+        q = observation_.state;
         const auto& cmd = ctrl_interfaces_.last_sent_joint_positions_;
         for (size_t i = 0; i < joint_names_.size() && i < cmd.size() && i < static_cast<size_t>(q.size()); ++i)
         {
             q[static_cast<Eigen::Index>(i)] = cmd[i];
         }
-        return q;
     }
 
     void CtrlComponent::publishFsmCommand(int32_t command) const
