@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <functional>
@@ -28,6 +29,7 @@
 #include <ocs2_core/thread_support/ThreadPool.h>
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
 #include <ocs2_mobile_manipulator/MobileManipulatorInterface.h>
+#include <ocs2_mobile_manipulator/reference/HomeJointReferenceFade.h>
 #include <ocs2_mpc/MPC_BASE.h>
 #include <ocs2_mpc/MPC_MRT_Interface.h>
 #include <arms_ros2_control_msgs/msg/mpc_timing.hpp>
@@ -312,6 +314,7 @@ namespace ocs2::mobile_manipulator
     private:
         std::mutex mpc_run_mutex_;
         bool bimanual_coupled_{false};
+        std::optional<Eigen::Isometry3d> bimanual_coupling_cache_;
         bool measured_state_valid_{false};
 
         void setupInterface(const std::string& task_file,
@@ -327,6 +330,7 @@ namespace ocs2::mobile_manipulator
 
         void setHomeJointReferenceJoints(const std::vector<double>& home_joints);
         void disableHomeJointReference(const char* reason);
+        void updateHomeJointReferenceFadeScale();
 
         std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node_;
         CtrlInterfaces& ctrl_interfaces_;
@@ -349,6 +353,8 @@ namespace ocs2::mobile_manipulator
             bool has_pred{false};
             double pred_time{0.0};
             vector_t pred_state;
+            bool has_bimanual_coupling{false};
+            Eigen::Isometry3d bimanual_coupling{Eigen::Isometry3d::Identity()};
             bool has_policy_traj{false};
             unsigned trajectory_generation{0};
         };
@@ -366,10 +372,15 @@ namespace ocs2::mobile_manipulator
         /** Viz-thread judgment (valid FCL && min_dist <= configured thr); RT only loads. */
         std::atomic_bool collision_active_{false};
         controller_common::LatestSample<VisualizationSnapshot> visualization_snapshots_;
-        /** RT-only staging for pred samples; folded into snapshot in requestVisualizationUpdate(). */
-        bool pending_viz_has_pred_{false};
-        double pending_viz_pred_time_{0.0};
-        vector_t pending_viz_pred_state_;
+        struct PendingPredSample
+        {
+            double time{0.0};
+            vector_t state;
+        };
+        static constexpr size_t kPendingPredRingCapacity = 16;
+        std::array<PendingPredSample, kPendingPredRingCapacity> pending_viz_pred_ring_;
+        size_t pending_viz_pred_head_{0};
+        size_t pending_viz_pred_count_{0};
 
         // Configuration
         std::string robot_name_;
@@ -404,5 +415,6 @@ namespace ocs2::mobile_manipulator
         double dds_publish_period_sec_{0.02};
         rclcpp::Time last_dds_publish_time_{0, 0, RCL_ROS_TIME};
         mutable std::optional<pinocchio::Data> rnea_data_;
+        LatestEePoseBuffer latest_ee_pose_buffer_;
     };
 }
