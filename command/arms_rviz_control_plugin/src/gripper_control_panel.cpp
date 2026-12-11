@@ -79,7 +79,8 @@ namespace arms_rviz_control_plugin
                 lower == "hand_controller" ||
                 lower == "left_hand_controller" ||
                 lower == "right_hand_controller";
-            if (!is_gripper ||
+            if (lower.rfind("spawner_", 0) == 0 ||
+                !is_gripper ||
                 lower.size() <= suffix.size() ||
                 lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) != 0)
             {

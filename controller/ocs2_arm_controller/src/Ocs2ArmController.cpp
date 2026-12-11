@@ -581,6 +581,10 @@ namespace ocs2::mobile_manipulator
         publishCurrentFsmState();
         syncPoseTargetAcceptance();
 
+        if (!ctrl_comp_->startTelemetry()) {
+            ctrl_comp_->stopVisualizationThread();
+            return CallbackReturn::ERROR;
+        }
         publishModeState();
         setModeCommandsActive(true);
         return CallbackReturn::SUCCESS;
@@ -595,6 +599,7 @@ namespace ocs2::mobile_manipulator
         publishModeState();
         if (ctrl_comp_)
         {
+            ctrl_comp_->stopTelemetry();
             ctrl_comp_->stopVisualizationThread();
         }
         release_interfaces();
@@ -620,6 +625,7 @@ namespace ocs2::mobile_manipulator
         finishOcs2Session();
         publishCurrentFsmState(false);
         publishModeState();
+        if (ctrl_comp_) ctrl_comp_->stopTelemetry();
         return CallbackReturn::SUCCESS;
     }
 
@@ -630,6 +636,7 @@ namespace ocs2::mobile_manipulator
         finishOcs2Session();
         publishCurrentFsmState(false);
         publishModeState();
+        if (ctrl_comp_) ctrl_comp_->stopTelemetry();
         return CallbackReturn::SUCCESS;
     }
 

@@ -350,6 +350,10 @@ namespace arms_rviz_control_plugin
         bool waist_backward_pressed_ = false;
         bool is_waist_enabled_ = false;
         bool waist_enabled_checked_ = false;
+        std::shared_ptr<rclcpp::AsyncParametersClient> waist_parameter_client_;
+        std::shared_future<std::vector<rclcpp::Parameter>> waist_parameter_future_;
+        std::chrono::steady_clock::time_point waist_parameter_requested_at_{};
+        std::chrono::steady_clock::time_point waist_parameter_retry_at_{};
         bool shouldShowWaistControls() const;
     };
 } // namespace arms_rviz_control_plugin

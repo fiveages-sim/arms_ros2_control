@@ -21,6 +21,8 @@
 #include <ocs2_controller_common/logging/Ros2LogBridge.h>
 #include <ocs2_controller_common/reference/HomeJointReferenceManager.h>
 #include <ocs2_controller_common/reference/PoseBasedReferenceManager.h>
+#include <ocs2_controller_common/rt/AsyncTelemetryPublisher.h>
+#include <ocs2_controller_common/rt/LatestSample.h>
 #include <ocs2_controller_common/rt/RtCycleTiming.h>
 #include <ocs2_controller_common/visualization/Ocs2PinocchioVisualizer.h>
 #include <ocs2_core/Types.h>
@@ -206,7 +208,10 @@ namespace ocs2::mobile_manipulator
             cached_last_action_ = observation_.state;
         }
 
-        ~CtrlComponent() { stopVisualizationThread(); }
+        ~CtrlComponent() {
+            stopTelemetry();
+            stopVisualizationThread();
+        }
 
         void updateObservation(const rclcpp::Time& time);
         void evaluatePolicy(const rclcpp::Time& time);
@@ -221,6 +226,12 @@ namespace ocs2::mobile_manipulator
         void holdLastSentPositions() const;
         /** Publish left/right(/body) current_target from cache (call on OCS2 enter for marker sync). */
         void publishCachedCurrentTargets() const;
+
+        bool startTelemetry() {
+            return telemetry_.start(*visualizer_, mpc_observation_publisher_, observation_, node_->get_logger());
+        }
+        void stopTelemetry() { telemetry_.stop(); }
+        void discardTelemetryObservation() { telemetry_.discardObservation(); }
 
         /**
          * Self-collision markers + traj recording at MPC cadence on a dedicated thread
@@ -331,6 +342,7 @@ namespace ocs2::mobile_manipulator
 
         // Visualization component
         std::unique_ptr<ocs2::controller_common::Ocs2PinocchioVisualizer> visualizer_;
+        controller_common::AsyncTelemetryPublisher telemetry_;
 
         // Visualization worker (MPC-rate, off RT update path)
         struct VisualizationSnapshot
@@ -344,24 +356,22 @@ namespace ocs2::mobile_manipulator
             bool has_bimanual_coupling{false};
             Eigen::Isometry3d bimanual_coupling{Eigen::Isometry3d::Identity()};
             bool has_policy_traj{false};
-            std::shared_ptr<const vector_array_t> stateTrajectory;
+            unsigned trajectory_generation{0};
         };
 
         void visualizationThreadLoop();
         void runVisualizationOnce(const VisualizationSnapshot& snap);
-        vector_t buildCollisionState() const;
+        void buildCollisionState(vector_t& q) const;
         [[nodiscard]] bool shouldPublishDds(const rclcpp::Time& time);
 
         std::thread visualization_thread_;
         std::atomic_bool visualization_running_{false};
-        std::atomic_bool visualization_update_requested_{false};
         int visualization_thread_sleep_ms_{2};
         double visualization_period_sec_{0.05};
         rclcpp::Time last_visualization_request_time_{0, 0, RCL_ROS_TIME};
         /** Viz-thread judgment (valid FCL && min_dist <= configured thr); RT only loads. */
         std::atomic_bool collision_active_{false};
-        /** Published via atomic_store/load only (RT → viz handoff, no mutex). */
-        std::shared_ptr<VisualizationSnapshot> visualization_snapshot_;
+        controller_common::LatestSample<VisualizationSnapshot> visualization_snapshots_;
         struct PendingPredSample
         {
             double time{0.0};
