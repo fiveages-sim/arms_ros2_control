@@ -804,37 +804,35 @@ namespace ocs2::mobile_manipulator
         if (rec.enabled())
         {
             const double t = obs.time;
-            const vector_t lp = visualizer_->computeEndEffectorPose(obs.state);
+            const auto real_poses = visualizer_->computeEndEffectorPosesViz(obs.state);
             arms_controller_common::TrajSample ls;
             ls.stamp_sec = t;
-            ls.position = {lp(0), lp(1), lp(2)};
-            ls.quat_xyzw = {lp(3), lp(4), lp(5), lp(6)};
+            ls.position = {real_poses.left(0), real_poses.left(1), real_poses.left(2)};
+            ls.quat_xyzw = {real_poses.left(3), real_poses.left(4), real_poses.left(5), real_poses.left(6)};
             rec.appendReal("left", ls);
             if (dual_arm_mode_)
             {
-                const vector_t rp = visualizer_->computeRightEndEffectorPose(obs.state);
                 arms_controller_common::TrajSample rs;
                 rs.stamp_sec = t;
-                rs.position = {rp(0), rp(1), rp(2)};
-                rs.quat_xyzw = {rp(3), rp(4), rp(5), rp(6)};
+                rs.position = {real_poses.right(0), real_poses.right(1), real_poses.right(2)};
+                rs.quat_xyzw = {real_poses.right(3), real_poses.right(4), real_poses.right(5), real_poses.right(6)};
                 rec.appendReal("right", rs);
             }
 
             if (snap.has_pred && snap.pred_state.size() > 0)
             {
+                const auto pred_poses = visualizer_->computeEndEffectorPosesViz(snap.pred_state);
                 arms_controller_common::TrajSample lps;
                 lps.stamp_sec = snap.pred_time;
-                const vector_t lpe = visualizer_->computeEndEffectorPose(snap.pred_state);
-                lps.position = {lpe(0), lpe(1), lpe(2)};
-                lps.quat_xyzw = {lpe(3), lpe(4), lpe(5), lpe(6)};
+                lps.position = {pred_poses.left(0), pred_poses.left(1), pred_poses.left(2)};
+                lps.quat_xyzw = {pred_poses.left(3), pred_poses.left(4), pred_poses.left(5), pred_poses.left(6)};
                 rec.appendPred("left", lps);
                 if (dual_arm_mode_)
                 {
                     arms_controller_common::TrajSample rps;
                     rps.stamp_sec = snap.pred_time;
-                    const vector_t rpe = visualizer_->computeRightEndEffectorPose(snap.pred_state);
-                    rps.position = {rpe(0), rpe(1), rpe(2)};
-                    rps.quat_xyzw = {rpe(3), rpe(4), rpe(5), rpe(6)};
+                    rps.position = {pred_poses.right(0), pred_poses.right(1), pred_poses.right(2)};
+                    rps.quat_xyzw = {pred_poses.right(3), pred_poses.right(4), pred_poses.right(5), pred_poses.right(6)};
                     rec.appendPred("right", rps);
                 }
 

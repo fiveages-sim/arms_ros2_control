@@ -63,6 +63,7 @@ public:
         vector_t head = vector_t::Zero(7);
     };
     EndEffectorPoses computeEndEffectorPoses(const vector_t& state) const;
+    EndEffectorPoses computeEndEffectorPosesViz(const vector_t& state) const;
 
     void publishEndEffectorPoses(const rclcpp::Time& time, const EndEffectorPoses& poses) const;
     void publishEndEffectorPose(const rclcpp::Time& time, const vector_t& state) const;
@@ -83,6 +84,7 @@ private:
     void publishTrajectoryDeleteAll(const rclcpp::Time& time);
     void forwardKinematicsInto(pinocchio::Data& data, const vector_t& state) const;
     vector_t extractFramePose7(const pinocchio::Data& data, pinocchio::FrameIndex frame_id) const;
+    EndEffectorPoses computeEndEffectorPosesInto(pinocchio::Data& data, const vector_t& state) const;
     static void fillPoseStamped(geometry_msgs::msg::PoseStamped& msg, const rclcpp::Time& time,
                                 const std::string& frame_id, const vector_t& pose7);
     void publishPose(const rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr& pub,

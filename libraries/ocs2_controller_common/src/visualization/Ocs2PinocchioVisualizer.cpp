@@ -275,7 +275,7 @@ namespace ocs2::controller_common
     }
 
     Ocs2PinocchioVisualizer::EndEffectorPoses
-    Ocs2PinocchioVisualizer::computeEndEffectorPoses(const vector_t& state) const
+    Ocs2PinocchioVisualizer::computeEndEffectorPosesInto(pinocchio::Data& data, const vector_t& state) const
     {
         EndEffectorPoses poses;
         poses.left(6) = 1.0;
@@ -288,12 +288,12 @@ namespace ocs2::controller_common
                              body_frame_valid_ || head_frame_valid_;
         if (need_fk)
         {
-            forwardKinematicsInto(rt_data_, state);
+            forwardKinematicsInto(data, state);
         }
 
         if (left_ee_frame_valid_)
         {
-            poses.left = extractFramePose7(rt_data_, left_ee_frame_id_);
+            poses.left = extractFramePose7(data, left_ee_frame_id_);
         }
         else
         {
@@ -306,7 +306,7 @@ namespace ocs2::controller_common
         {
             if (right_ee_frame_valid_)
             {
-                poses.right = extractFramePose7(rt_data_, right_ee_frame_id_);
+                poses.right = extractFramePose7(data, right_ee_frame_id_);
             }
             else
             {
@@ -318,7 +318,7 @@ namespace ocs2::controller_common
 
         if (body_frame_valid_)
         {
-            poses.body = extractFramePose7(rt_data_, body_frame_id_);
+            poses.body = extractFramePose7(data, body_frame_id_);
         }
         else if (!config_.body_frame.empty())
         {
@@ -328,9 +328,21 @@ namespace ocs2::controller_common
         }
         if (head_frame_valid_)
         {
-            poses.head = extractFramePose7(rt_data_, head_frame_id_);
+            poses.head = extractFramePose7(data, head_frame_id_);
         }
         return poses;
+    }
+
+    Ocs2PinocchioVisualizer::EndEffectorPoses
+    Ocs2PinocchioVisualizer::computeEndEffectorPoses(const vector_t& state) const
+    {
+        return computeEndEffectorPosesInto(rt_data_, state);
+    }
+
+    Ocs2PinocchioVisualizer::EndEffectorPoses
+    Ocs2PinocchioVisualizer::computeEndEffectorPosesViz(const vector_t& state) const
+    {
+        return computeEndEffectorPosesInto(viz_data_, state);
     }
 
     void Ocs2PinocchioVisualizer::publishEndEffectorPoses(const rclcpp::Time& time,
