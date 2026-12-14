@@ -79,8 +79,11 @@ private:
   std::unique_ptr<QTimer> wbc_poll_timer_;
   std::chrono::steady_clock::time_point wbc_poll_started_{};
   void publishModeCommand(const std::string& cmd);
-  void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg);
-  void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);
+  void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg, bool split);
+  void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg, bool split);
+  void setupSplitModeControls();
+  void refreshSplitModeUi();
+  bool split_mode_state_received_ = false;
 
   void refreshWbcUi();
   void updateBaseComboBox();
@@ -96,37 +99,6 @@ private:
 
   int getCurrentBaseModeIndex() const;
   QString getBaseModeCommand(int modeIndex) const;
-
-  struct CapabilityState
-  {
-    bool has_mobile_base = false;
-    bool has_body_relative_constraint = false;
-    bool has_waist_lock = false;
-    bool has_head_coupling = false;
-    bool has_custom_joint_lock = false;
-    bool has_bimanual_coupling = false;
-    bool body_tracking_ee_enabled = false;
-    bool head_tracking_ee_enabled = false;
-    bool head_midpoint_gaze_enabled = false;
-    bool has_home_joint_reference = false;
-    bool base_tracking_enabled = false;
-  };
-
-  struct CurrentWbcState
-  {
-    uint8_t base_state = 0;
-    uint8_t body_state = 0;
-    uint8_t head_state = 0;
-    uint8_t bimanual_state = 0;
-    uint8_t left_arm_state = 0;
-    uint8_t right_arm_state = 0;
-    bool home_joint_reference_enabled = false;
-  };
-
-  // ROS2
-  rclcpp::Node::SharedPtr node_;
-  rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr fsm_command_publisher_;
-  rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_state_sub_;
 
   // WBC ROS2
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mode_command_pub_;
@@ -146,6 +118,12 @@ private:
 
   // WBC UI Elements
   std::unique_ptr<QWidget> wbc_container_;  // Container that shows/hides based on mode
+  std::unique_ptr<QWidget> split_mode_container_;
+  QWidget* split_home_row_ = nullptr;
+  QWidget* split_coupling_row_ = nullptr;
+  QWidget* split_divider_ = nullptr;
+  SwitchButton* split_home_switch_ = nullptr;
+  SwitchButton* split_coupling_switch_ = nullptr;
   std::unique_ptr<QVBoxLayout> wbc_layout_;
   std::unique_ptr<QGridLayout> upper_button_layout_;
   std::unique_ptr<QHBoxLayout> body_control_layout_;
@@ -172,8 +150,8 @@ private:
   std::string current_state_ = "HOLD";
 
   // WBC state tracking
-  CapabilityState capability_state_;
-  CurrentWbcState current_wbc_state_;
+  arms_ros2_control_msgs::msg::WbcCapability capability_state_{};
+  arms_ros2_control_msgs::msg::WbcCurrentState current_wbc_state_{};
 
   // Switch pose button state
   bool switch_pose_pressed_ = false;

@@ -4,6 +4,9 @@
 接收多个来源（VR、RViz 拖拽、摇杆/键盘、其它程序）的目标意图，仲裁控制权，
 换算到下游约定的坐标系后统一发布。
 
+分体与全身控制的双臂耦合 marker 采用相同的预览规则。耦合时拖动一侧，另一侧用相对位姿同步预览。
+Marker 在收到控制器状态时，根据实际存在的发布者自动选择 `ocs2_arm_controller/current_state` 或 `ocs2_wbc_controller/current_state`，两路同时可用时采用全身状态。
+
 ## 文档
 
 | 文档 | 内容 |
@@ -57,3 +60,7 @@ ros2 launch ocs2_arm_controller demo.launch.py robot:=cr5
 ```
 
 `enable_vr=false` 时退化为纯 RViz / 摇杆目标管理器。
+
+### 下游速度流话题补充（`PoseBasedReferenceManager`）
+
+- 除 `left|right|body|head_target/twist`（裸 `Twist`，基座系）外，也支持带 `header.frame_id` 的 `left|right|body|head_target/twist/stamped`（`geometry_msgs/TwistStamped`，回调内经 TF 旋到 base）。

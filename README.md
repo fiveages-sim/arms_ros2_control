@@ -29,6 +29,7 @@ arms_ros2_control/
 ├── libraries/
 │   └── ocs2_humanoid/            # ocs2_wheel_humanoid (+ ROS wrappers)
 ├── hardwares/                    # Hardware interface implementations
+│   ├── motrix_ros2_control/      # In-process MotrixSim hardware interface
 │   ├── topic_based_ros2_control/ # Topic-based hardware interface
 │   └── unitree_ros2_control/    # Unitree robot hardware interface
 ├── command/                      # Command input implementations
@@ -225,6 +226,15 @@ The `topic_based_ros2_control` package provides a generic hardware interface tha
 - Generic interface for any hardware
 - Topic-based communication
 - Easy integration with custom hardware
+
+#### MotrixSim Hardware Interface
+
+The [`motrix_ros2_control`](https://github.com/fiveages-sim/motrix-ros2-control) submodule provides an in-process `ros2_control` `SystemInterface` plugin (`motrix_ros2_control/MotrixSystem`), `MotrixControlManager` C ABI/ctypes host, and `motrix_emit_control` config generator for MotrixSim.
+
+**Features:**
+
+- Zero-copy `float64` joint buffer binding (lock-free, allocation-free `read()`/`write()`)
+- In-process `ControllerManager` + `/clock` publisher + host `robot_state_publisher` / `arms_target_manager` companions
 
 #### Unitree Hardware Interface
 

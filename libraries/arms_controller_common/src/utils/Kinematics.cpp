@@ -1,13 +1,21 @@
 #include "arms_controller_common/utils/Kinematics.h"
 #include <algorithm>
 #include <chrono>
-#include <iostream>
 #include <limits>
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <rclcpp/rclcpp.hpp>
 // #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <stdexcept>  // for std::runtime_error
 #include <fstream>
 #include <cstdlib>
+
+namespace
+{
+    rclcpp::Logger kinematicsLogger()
+    {
+        return rclcpp::get_logger("arm_kinematics");
+    }
+}
 
 namespace arms_controller_common
 {
@@ -155,8 +163,8 @@ namespace arms_controller_common
         int jointCount = (arm_type == "left") ? leftArmJointCount_ : rightArmJointCount_;
         if (initialGuess.size() != static_cast<Eigen::Index>(jointCount))
         {
-            std::cerr << "Initial guess size mismatch: expected " << jointCount
-                << ", got " << initialGuess.size() << std::endl;
+            RCLCPP_ERROR(kinematicsLogger(), "Initial guess size mismatch: expected %d, got %ld",
+                         jointCount, static_cast<long>(initialGuess.size()));
             return false;
         }
 
@@ -189,7 +197,7 @@ namespace arms_controller_common
             // 如果 DLS 失败，尝试 BFGS
             if (result.second.status != "success")
             {
-                std::cout << "DLS failed, trying BFGS..." << std::endl;
+                RCLCPP_DEBUG(kinematicsLogger(), "DLS failed, trying BFGS...");
                 result = solveBFGS(initialGuess, lower, upper, arm_type, targetPose);
                 result.second.usedSolver = SolverType::BFGS;
             }
@@ -208,8 +216,8 @@ namespace arms_controller_common
             return true;
         }
 
-        std::cerr << "IK failed (" << solverTypeName(info.usedSolver)
-            << "): " << info.status << ", final error: " << info.poseErrorNorm << std::endl;
+        RCLCPP_WARN(kinematicsLogger(), "IK failed (%s): %s, final error: %.6f",
+                    solverTypeName(info.usedSolver).c_str(), info.status.c_str(), info.poseErrorNorm);
         return false;
     }
 
@@ -382,7 +390,8 @@ namespace arms_controller_common
             int frameId = getFrameId(leftEndEffectorName_);
             if (frameId < 0)
             {
-                std::cerr << "Invalid end effector name: " << leftEndEffectorName_ << std::endl;
+                RCLCPP_ERROR(kinematicsLogger(), "Invalid end effector name: %s",
+                             leftEndEffectorName_.c_str());
                 return Eigen::MatrixXd::Zero(6, leftArmJointCount_);
             }
             Eigen::MatrixXd fullJacobian(6, model_.nv);
@@ -396,7 +405,8 @@ namespace arms_controller_common
             int frameId = getFrameId(rightEndEffectorName_);
             if (frameId < 0)
             {
-                std::cerr << "Invalid end effector name: " << rightEndEffectorName_ << std::endl;
+                RCLCPP_ERROR(kinematicsLogger(), "Invalid end effector name: %s",
+                             rightEndEffectorName_.c_str());
                 return Eigen::MatrixXd::Zero(6, rightArmJointCount_);
             }
             Eigen::MatrixXd fullJacobian(6, model_.nv);
@@ -558,8 +568,8 @@ namespace arms_controller_common
         if (leftArmJointCount_ != state.leftArmJointCount ||
             rightArmJointCount_ != state.rightArmJointCount)
         {
-            std::cerr << "Error: RobotState joint counts do not match Kinematics model!"
-                << std::endl;
+            RCLCPP_ERROR(kinematicsLogger(),
+                         "RobotState joint counts do not match Kinematics model!");
             return Eigen::VectorXd();
         }
 

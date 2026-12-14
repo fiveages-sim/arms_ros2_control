@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include <array>
 #include <atomic>
+#include <mutex>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -16,14 +18,18 @@
 #include <vector>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <ocs2_controller_common/logging/Ros2LogBridge.h>
 #include <ocs2_controller_common/reference/HomeJointReferenceManager.h>
 #include <ocs2_controller_common/reference/PoseBasedReferenceManager.h>
+#include <ocs2_controller_common/rt/AsyncTelemetryPublisher.h>
+#include <ocs2_controller_common/rt/LatestSample.h>
 #include <ocs2_controller_common/rt/RtCycleTiming.h>
 #include <ocs2_controller_common/visualization/Ocs2PinocchioVisualizer.h>
 #include <ocs2_core/Types.h>
 #include <ocs2_core/thread_support/ThreadPool.h>
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
 #include <ocs2_mobile_manipulator/MobileManipulatorInterface.h>
+#include <ocs2_mobile_manipulator/reference/HomeJointReferenceFade.h>
 #include <ocs2_mpc/MPC_BASE.h>
 #include <ocs2_mpc/MPC_MRT_Interface.h>
 #include <arms_ros2_control_msgs/msg/mpc_timing.hpp>
@@ -117,6 +123,7 @@ namespace ocs2::mobile_manipulator
                 auto_declare("right_ee_frame", info_frames.eeFrame1);
             const bool recompile_libraries = auto_declare(
                 "recompile_libraries", info_frames.recompileLibraries.value_or(true));
+            controller_common::installRos2LogSink();
             FrameOverrides frame_overrides;
             frame_overrides.baseFrame = base_frame;
             frame_overrides.eeFrame = left_ee_frame;
@@ -126,6 +133,15 @@ namespace ocs2::mobile_manipulator
                         recompile_libraries ? "true" : "false");
 
             setupInterface(task_file, lib_folder, urdf_file, frame_overrides);
+            if (interface_ && interface_->hasHomeJointReference())
+            {
+                interface_->setHomeJointReferenceEnabled(false);
+                if (!home_joint_ref_manager_.loadJointLimitsFromUrdfFile(
+                        urdf_file, joint_names_, node_->get_logger()))
+                {
+                    disableHomeJointReference("failed to load planning URDF joint limits");
+                }
+            }
 
             dual_arm_mode_ = interface_->dual_arm_;
 
@@ -192,7 +208,10 @@ namespace ocs2::mobile_manipulator
             cached_last_action_ = observation_.state;
         }
 
-        ~CtrlComponent() { stopVisualizationThread(); }
+        ~CtrlComponent() {
+            stopTelemetry();
+            stopVisualizationThread();
+        }
 
         void updateObservation(const rclcpp::Time& time);
         void evaluatePolicy(const rclcpp::Time& time);
@@ -207,6 +226,12 @@ namespace ocs2::mobile_manipulator
         void holdLastSentPositions() const;
         /** Publish left/right(/body) current_target from cache (call on OCS2 enter for marker sync). */
         void publishCachedCurrentTargets() const;
+
+        bool startTelemetry() {
+            return telemetry_.start(*visualizer_, mpc_observation_publisher_, observation_, node_->get_logger());
+        }
+        void stopTelemetry() { telemetry_.stop(); }
+        void discardTelemetryObservation() { telemetry_.discardObservation(); }
 
         /**
          * Self-collision markers + traj recording at MPC cadence on a dedicated thread
@@ -261,8 +286,10 @@ namespace ocs2::mobile_manipulator
         /** Exit OCS2: q_home ← home_1, enable ← activateDefault (params themselves unchanged). */
         void resetHomeJointReferenceToHome();
 
-        /** Sync URDF joint limits used to gate HOME joint soft-reference enable. */
-        void updateHomeJointReferenceLimitsFromURDF(const std::string& robot_description);
+        void setHomeJointReferenceEnabled(bool enabled);
+        bool trySetBimanualCoupling(bool enabled);
+        void clearBimanualCoupling();
+        [[nodiscard]] bool isBimanualCoupled() const { return bimanual_coupled_; }
 
         // Get node reference
         std::shared_ptr<rclcpp_lifecycle::LifecycleNode> getNode() const { return node_; }
@@ -285,6 +312,11 @@ namespace ocs2::mobile_manipulator
         std::string getTaskFilePath() const { return task_file_; }
 
     private:
+        std::mutex mpc_run_mutex_;
+        bool bimanual_coupled_{false};
+        std::optional<Eigen::Isometry3d> bimanual_coupling_cache_;
+        bool measured_state_valid_{false};
+
         void setupInterface(const std::string& task_file,
                             const std::string& lib_folder,
                             const std::string& urdf_file,
@@ -298,6 +330,7 @@ namespace ocs2::mobile_manipulator
 
         void setHomeJointReferenceJoints(const std::vector<double>& home_joints);
         void disableHomeJointReference(const char* reason);
+        void updateHomeJointReferenceFadeScale();
 
         std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node_;
         CtrlInterfaces& ctrl_interfaces_;
@@ -309,6 +342,7 @@ namespace ocs2::mobile_manipulator
 
         // Visualization component
         std::unique_ptr<ocs2::controller_common::Ocs2PinocchioVisualizer> visualizer_;
+        controller_common::AsyncTelemetryPublisher telemetry_;
 
         // Visualization worker (MPC-rate, off RT update path)
         struct VisualizationSnapshot
@@ -319,29 +353,34 @@ namespace ocs2::mobile_manipulator
             bool has_pred{false};
             double pred_time{0.0};
             vector_t pred_state;
+            bool has_bimanual_coupling{false};
+            Eigen::Isometry3d bimanual_coupling{Eigen::Isometry3d::Identity()};
             bool has_policy_traj{false};
-            std::shared_ptr<const vector_array_t> stateTrajectory;
+            unsigned trajectory_generation{0};
         };
 
         void visualizationThreadLoop();
         void runVisualizationOnce(const VisualizationSnapshot& snap);
-        vector_t buildCollisionState() const;
+        void buildCollisionState(vector_t& q) const;
         [[nodiscard]] bool shouldPublishDds(const rclcpp::Time& time);
 
         std::thread visualization_thread_;
         std::atomic_bool visualization_running_{false};
-        std::atomic_bool visualization_update_requested_{false};
         int visualization_thread_sleep_ms_{2};
         double visualization_period_sec_{0.05};
         rclcpp::Time last_visualization_request_time_{0, 0, RCL_ROS_TIME};
         /** Viz-thread judgment (valid FCL && min_dist <= configured thr); RT only loads. */
         std::atomic_bool collision_active_{false};
-        /** Published via atomic_store/load only (RT → viz handoff, no mutex). */
-        std::shared_ptr<VisualizationSnapshot> visualization_snapshot_;
-        /** RT-only staging for pred samples; folded into snapshot in requestVisualizationUpdate(). */
-        bool pending_viz_has_pred_{false};
-        double pending_viz_pred_time_{0.0};
-        vector_t pending_viz_pred_state_;
+        controller_common::LatestSample<VisualizationSnapshot> visualization_snapshots_;
+        struct PendingPredSample
+        {
+            double time{0.0};
+            vector_t state;
+        };
+        static constexpr size_t kPendingPredRingCapacity = 16;
+        std::array<PendingPredSample, kPendingPredRingCapacity> pending_viz_pred_ring_;
+        size_t pending_viz_pred_head_{0};
+        size_t pending_viz_pred_count_{0};
 
         // Configuration
         std::string robot_name_;
@@ -376,5 +415,6 @@ namespace ocs2::mobile_manipulator
         double dds_publish_period_sec_{0.02};
         rclcpp::Time last_dds_publish_time_{0, 0, RCL_ROS_TIME};
         mutable std::optional<pinocchio::Data> rnea_data_;
+        LatestEePoseBuffer latest_ee_pose_buffer_;
     };
 }

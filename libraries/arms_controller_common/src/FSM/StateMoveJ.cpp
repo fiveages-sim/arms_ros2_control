@@ -5790,6 +5790,9 @@ namespace arms_controller_common
     void StateMoveJ::setCollisionThreshold(double threshold)
     {
         collision_threshold_ = threshold;
-        std::cout << "collision threshold set to [" << threshold << "]" << std::endl;
+        if (node_)
+        {
+            RCLCPP_DEBUG(node_->get_logger(), "Collision threshold set to %.4f", threshold);
+        }
     }
 } // namespace arms_controller_common

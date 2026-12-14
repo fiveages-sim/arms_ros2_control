@@ -62,7 +62,10 @@ public:
         vector_t body = vector_t::Zero(7);
         vector_t head = vector_t::Zero(7);
     };
+    /** Controller thread only: uses the real-time FK workspace. */
     EndEffectorPoses computeEndEffectorPoses(const vector_t& state) const;
+    /** Visualization thread only: shares its FK workspace with trajectory drawing, not with control. */
+    EndEffectorPoses computeEndEffectorPosesForVisualization(const vector_t& state) const;
 
     void publishEndEffectorPoses(const rclcpp::Time& time, const EndEffectorPoses& poses) const;
     void publishEndEffectorPose(const rclcpp::Time& time, const vector_t& state) const;
@@ -76,11 +79,13 @@ public:
     void suppressEndEffectorTrajectory() const;
     void resumeEndEffectorTrajectory() const;
     [[nodiscard]] bool trajectorySuppressed() const;
+    [[nodiscard]] unsigned trajectoryGeneration() const;
     /** Viz thread. True means this tick must not draw the end-effector trajectory. */
     bool consumeTrajectorySuppression(const rclcpp::Time& time);
 
 private:
     void publishTrajectoryDeleteAll(const rclcpp::Time& time);
+    EndEffectorPoses computeEndEffectorPosesWithData(const vector_t& state, pinocchio::Data& data) const;
     void forwardKinematicsInto(pinocchio::Data& data, const vector_t& state) const;
     vector_t extractFramePose7(const pinocchio::Data& data, pinocchio::FrameIndex frame_id) const;
     static void fillPoseStamped(geometry_msgs::msg::PoseStamped& msg, const rclcpp::Time& time,
@@ -108,8 +113,10 @@ private:
 
     std::vector<vector_t> left_arm_trajectory_history_;
     std::vector<vector_t> right_arm_trajectory_history_;
-    mutable std::atomic<bool> trajectory_suppressed_{false};
-    bool trajectory_markers_cleared_{false};
+    // Low bit is suppression; the remaining bits count clear requests.
+    static constexpr unsigned kTrajectorySuppressed = 1;
+    mutable std::atomic<unsigned> trajectory_state_{0};
+    unsigned cleared_trajectory_generation_{0};
 
     bool dual_arm_mode_{false};
     std::string base_frame_;

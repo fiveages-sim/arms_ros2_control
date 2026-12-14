@@ -157,19 +157,35 @@ namespace arms_ros2_control::command
                 SourceId::ControlInput, active);
         }
     }
-            /**
-     * @brief 收到 WBC 模式状态
+    /**
+     * @brief 收到或切换控制器模式状态
      *
-     * 更新本地缓存，并在 WBC 状态变化时刷新 marker 显示：
+     * 根据实际存在的发布者自动选择全身或分体状态，并在状态变化时刷新 marker 显示：
      * 耦合状态变化要用实测位姿重锚，其余变化只需重建形态。
      */
-    void ArmsTargetManager::wbcStateCallback(
-        const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg)
+    void ArmsTargetManager::updateControllerState()
     {
-        if (!msg)
+        if (!rclcpp::ok(node_->get_node_base_interface()->get_context()))
         {
             return;
         }
+        const bool wbc_available =
+            wbc_state_sub_ && node_->count_publishers(wbc_state_sub_->get_topic_name()) > 0;
+        if (!wbc_available)
+        {
+            wbc_state_.reset();
+        }
+        if (!split_state_sub_ || node_->count_publishers(split_state_sub_->get_topic_name()) == 0)
+        {
+            split_state_.reset();
+        }
+
+        const auto& state = wbc_available ? wbc_state_ : split_state_;
+        if (state == applied_controller_state_)
+        {
+            return;
+        }
+        applied_controller_state_ = state;
 
         const int prev_left_arm_state = left_arm_state_;
         const int prev_right_arm_state = right_arm_state_;
@@ -178,12 +194,13 @@ namespace arms_ros2_control::command
         const int prev_head_state = head_state_;
         const int prev_base_state = base_state_;
 
-        left_arm_state_ = msg->left_arm_state;
-        right_arm_state_ = msg->right_arm_state;
-        bimanual_state_ = msg->bimanual_state;
-        body_state_ = msg->body_state;
-        head_state_ = msg->head_state;
-        base_state_ = msg->base_state;
+        const bool use_wbc_fields = wbc_available && state;
+        left_arm_state_ = use_wbc_fields ? state->left_arm_state : ControllerState::ARM_ENABLED;
+        right_arm_state_ = use_wbc_fields ? state->right_arm_state : ControllerState::ARM_ENABLED;
+        body_state_ = use_wbc_fields ? state->body_state : ControllerState::BODY_FREE;
+        head_state_ = use_wbc_fields ? state->head_state : ControllerState::HEAD_DISABLED;
+        base_state_ = use_wbc_fields ? state->base_state : ControllerState::BASE_LOCKED;
+        bimanual_state_ = state ? state->bimanual_state : ControllerState::BIMANUAL_INDEPENDENT;
 
         const bool bimanual_state_changed = (prev_bimanual_state != bimanual_state_);
 
@@ -679,7 +696,7 @@ namespace arms_ros2_control::command
 
     void ArmsTargetManager::createPublishersAndSubscribers()
     {
-        // FSM 与 WBC 模式各自一条订阅，本类直接持有状态。
+        // FSM 与控制器模式各自订阅，本类直接持有状态。
         // 早先这两条由 FsmClient / HumanoidModeClient 两个包装类持有，但它们都只有
         // 少数几个消费者，却要引入 attach + observer token 的整套生命周期仪式。
         fsm_state_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
@@ -695,16 +712,23 @@ namespace arms_ros2_control::command
 
         const std::string wbc_controller =
             stringParam(node_.get(), "wbc_controller_name", "ocs2_wbc_controller");
-        wbc_state_sub_ =
-            node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
-                wbcStateTopic(wbc_controller), stateTopicQos(),
-                [this](const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg)
-                {
-                    wbcStateCallback(msg);
-                });
+        wbc_state_sub_ = node_->create_subscription<ControllerState>(
+            wbcStateTopic(wbc_controller), stateTopicQos(),
+            [this](ControllerState::ConstSharedPtr msg)
+            {
+                wbc_state_ = std::move(msg);
+                updateControllerState();
+            });
+        split_state_sub_ = node_->create_subscription<ControllerState>(
+            "ocs2_arm_controller/current_state", stateTopicQos(),
+            [this](ControllerState::ConstSharedPtr msg)
+            {
+                split_state_ = std::move(msg);
+                updateControllerState();
+            });
 
         RCLCPP_INFO(node_->get_logger(),
-                    "🕹️ 状态订阅：%s（默认 %s）、%s",
+                    "🕹️ 状态订阅：%s（默认 %s）、%s、ocs2_arm_controller/current_state",
                     stringParam(node_.get(), "fsm_state_topic", "fsm_state").c_str(),
                     fsmStateName(fsm_state_), wbcStateTopic(wbc_controller).c_str());
 

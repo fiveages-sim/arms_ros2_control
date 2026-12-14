@@ -144,9 +144,8 @@ namespace arms_ros2_control::command
         /** 当前 FSM 状态（只读；来源是控制器的 fsm_state）。 */
         [[nodiscard]] FsmState fsmState() const { return fsm_state_; }
 
-        /** 收到控制器报的 WBC 模式状态。 */
-        void wbcStateCallback(
-            const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg);
+        /** 收到或切换控制器模式状态时刷新。 */
+        void updateControllerState();
 
         /**
          * 转发某条通道的实测位姿消息（复用 marker 已有的订阅，不重复建订阅）。
@@ -268,9 +267,13 @@ namespace arms_ros2_control::command
         FsmState fsm_state_{FsmState::Hold};
         bool has_fsm_state_{false};
 
-        // WBC 模式：只订阅 current_state，状态由控制器算好。
-        rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr
-            wbc_state_sub_;
+        // WBC / Split 模式：优先使用全身控制器 current_state，无全身发布者时回退分体控制器。
+        using ControllerState = arms_ros2_control_msgs::msg::WbcCurrentState;
+        rclcpp::Subscription<ControllerState>::SharedPtr wbc_state_sub_;
+        rclcpp::Subscription<ControllerState>::SharedPtr split_state_sub_;
+        ControllerState::ConstSharedPtr wbc_state_;
+        ControllerState::ConstSharedPtr split_state_;
+        ControllerState::ConstSharedPtr applied_controller_state_;
 
         int left_arm_state_{1};
         int right_arm_state_{1};

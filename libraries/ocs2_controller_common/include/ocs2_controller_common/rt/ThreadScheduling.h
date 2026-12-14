@@ -4,11 +4,11 @@
 #include <sched.h>
 
 #include <algorithm>
-#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include <ocs2_core/misc/Log.h>
 #include <ocs2_core/thread_support/SetThreadPriority.h>
 #include <rclcpp/logger.hpp>
 #include <rclcpp/logging.hpp>
@@ -56,7 +56,7 @@ inline void applyThisThreadCpuAffinity(const std::vector<int>& cpus)
     }
     if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0)
     {
-        std::cerr << "WARNING: Failed to set thread CPU affinity\n";
+        OCS2_CH_WARN("ocs2.thread") << "Failed to set thread CPU affinity";
     }
 }
 

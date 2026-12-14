@@ -314,7 +314,8 @@ namespace arms_rviz_control_plugin
             std::string lower = name;
             std::transform(lower.begin(), lower.end(), lower.begin(),
                            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-            if (lower == "hand_controller" ||
+            if (lower.rfind("spawner_", 0) == 0 ||
+                lower == "hand_controller" ||
                 lower.find("gripper") != std::string::npos ||
                 lower.size() <= suffix.size() ||
                 lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) != 0)
@@ -763,44 +764,38 @@ namespace arms_rviz_control_plugin
 
     void JointControlPanel::onJointStateReceived(const sensor_msgs::msg::JointState::SharedPtr msg)
     {
-        if (!waist_enabled_checked_)
+        // Initialize joint names and positions on first message (GUI thread).
+        if (!joints_initialized_ && !msg->name.empty())
         {
-            refreshWaistEnabledState();
-            waist_enabled_checked_ = true;
-            if (is_waist_enabled_)
-            {
-                const std::string waist_controller = getWaistControllerName();
-
-                waist_lifting_publisher_ = node_->create_publisher<std_msgs::msg::Float64>(
-                    "/" + waist_controller + "/waist_lifting_command", 10);
-
-                waist_turning_publisher_ = node_->create_publisher<std_msgs::msg::Float64>(
-                    "/" + waist_controller + "/waist_turning_command", 10);
-
-                waist_phi_publisher_ = node_->create_publisher<std_msgs::msg::Float64>(
-                    "/" + waist_controller + "/waist_phi_command", 10);
-
-                body_current_target_subscriber_ = node_->create_subscription<std_msgs::msg::Float64MultiArray>(
-                    "/" + waist_controller + "/current_target_joint", 10,
-                    std::bind(&JointControlPanel::onBodyCurrentTargetReceived, this, std::placeholders::_1));
-
-                RCLCPP_INFO(node_->get_logger(),
-                            "Waist control interfaces created on controller: %s",
-                            waist_controller.c_str());
-            }
-            else
-            {
-                waist_lifting_publisher_.reset();
-                waist_turning_publisher_.reset();
-                waist_phi_publisher_.reset();
-                body_current_target_subscriber_.reset();
-
-                if (!getWaistControllerName().empty())
+            // 建控件必须回到 GUI 线程；重复投递时由 lambda 内的标志位过滤。
+            const std::vector<std::string> names = msg->name;
+            QMetaObject::invokeMethod(
+                this,
+                [this, names]()
                 {
-                    RCLCPP_INFO(node_->get_logger(),
-                                "Waist control interfaces not created because waist_lifting_enabled is false or unavailable");
-                }
-            }
+                    if (!joints_initialized_ && !names.empty())
+                    {
+                        initializeJoints(names);
+                    }
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+
+        // Wait for joint initialization to settle the discovered controller mapping,
+        // then run the async waist parameter poll on the GUI thread.
+        if (joints_initialized_ && !waist_enabled_checked_)
+        {
+            QMetaObject::invokeMethod(
+                this,
+                [this]()
+                {
+                    if (joints_initialized_ && !waist_enabled_checked_)
+                    {
+                        refreshWaistEnabledState();
+                    }
+                },
+                Qt::QueuedConnection);
         }
 
         // 先把数据落到缓存（回调线程只碰数据，不碰控件）。
@@ -819,24 +814,6 @@ namespace arms_rviz_control_plugin
                     joint_positions_[i] = msg->position[msg_index];
                 }
             }
-        }
-
-        // Initialize joint names and positions on first message
-        if (!joints_initialized_ && !msg->name.empty())
-        {
-            // 建控件必须回到 GUI 线程；重复投递时由 lambda 内的标志位过滤。
-            const std::vector<std::string> names = msg->name;
-            QMetaObject::invokeMethod(
-                this,
-                [this, names]()
-                {
-                    if (!joints_initialized_ && !names.empty())
-                    {
-                        initializeJoints(names);
-                    }
-                },
-                Qt::QueuedConnection);
-            return;
         }
 
         // Update joint positions from joint state
@@ -1952,56 +1929,88 @@ namespace arms_rviz_control_plugin
 
     void JointControlPanel::refreshWaistEnabledState()
     {
-        is_waist_enabled_ = false;
-
         const std::string waist_controller = getWaistControllerName();
         if (waist_controller.empty())
         {
-            updateWaistControlsVisibility(false);
             return;
         }
-        const std::string remote_node = "/" + waist_controller;
 
+        const auto now = std::chrono::steady_clock::now();
         try
         {
-            auto temp_node = std::make_shared<rclcpp::Node>("waist_param_checker");
-            auto param_client = std::make_shared<rclcpp::SyncParametersClient>(
-                temp_node, remote_node);
-
-            if (!param_client->wait_for_service(std::chrono::milliseconds(1000)))
+            if (waist_parameter_future_.valid())
             {
-                RCLCPP_WARN(node_->get_logger(),
-                            "Parameter service of %s is not available",
-                            remote_node.c_str());
-                updateWaistControlsVisibility(false);
+                if (waist_parameter_future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                {
+                    if (now - waist_parameter_requested_at_ < std::chrono::seconds(2))
+                    {
+                        return;
+                    }
+                    throw std::runtime_error("parameter request timed out");
+                }
+
+                const auto parameters = waist_parameter_future_.get();
+                waist_parameter_future_ = {};
+                if (parameters.size() != 1 ||
+                    parameters.front().get_type() != rclcpp::ParameterType::PARAMETER_BOOL)
+                {
+                    // The controller may not have declared the parameter yet.
+                    waist_parameter_retry_at_ = now + std::chrono::seconds(1);
+                    return;
+                }
+
+                const bool enabled = parameters.front().as_bool();
+                if (enabled)
+                {
+                    const std::string topic_prefix = "/" + waist_controller;
+                    waist_lifting_publisher_ = node_->create_publisher<std_msgs::msg::Float64>(
+                        topic_prefix + "/waist_lifting_command", 10);
+                    waist_turning_publisher_ = node_->create_publisher<std_msgs::msg::Float64>(
+                        topic_prefix + "/waist_turning_command", 10);
+                    waist_phi_publisher_ = node_->create_publisher<std_msgs::msg::Float64>(
+                        topic_prefix + "/waist_phi_command", 10);
+                    body_current_target_subscriber_ = node_->create_subscription<std_msgs::msg::Float64MultiArray>(
+                        topic_prefix + "/current_target_joint", 10,
+                        std::bind(&JointControlPanel::onBodyCurrentTargetReceived, this, std::placeholders::_1));
+                }
+
+                // Only a successful boolean response (including false) completes the check.
+                is_waist_enabled_ = enabled;
+                waist_enabled_checked_ = true;
+                waist_parameter_client_.reset();
+                RCLCPP_INFO(node_->get_logger(), "/%s/waist_lifting_enabled = %s",
+                            waist_controller.c_str(), enabled ? "true" : "false");
+                updateWaistControlsVisibility(shouldShowWaistControls());
                 return;
             }
 
-            if (!param_client->has_parameter("waist_lifting_enabled"))
+            if (now < waist_parameter_retry_at_)
             {
-                RCLCPP_INFO(node_->get_logger(),
-                            "Parameter %s/waist_lifting_enabled does not exist",
-                            remote_node.c_str());
-                updateWaistControlsVisibility(false);
+                return;
+            }
+            waist_parameter_retry_at_ = now + std::chrono::seconds(1);
+            if (!waist_parameter_client_)
+            {
+                waist_parameter_client_ =
+                    std::make_shared<rclcpp::AsyncParametersClient>(node_, "/" + waist_controller);
+            }
+            if (!waist_parameter_client_->service_is_ready())
+            {
                 return;
             }
 
-            is_waist_enabled_ = param_client->get_parameter<bool>("waist_lifting_enabled");
-
-            RCLCPP_INFO(node_->get_logger(),
-                        "%s/waist_lifting_enabled = %s",
-                        remote_node.c_str(),
-                        is_waist_enabled_ ? "true" : "false");
+            waist_parameter_requested_at_ = now;
+            waist_parameter_future_ = waist_parameter_client_->get_parameters({"waist_lifting_enabled"});
         }
         catch (const std::exception& e)
         {
-            RCLCPP_WARN(node_->get_logger(),
-                        "Failed to query %s/waist_lifting_enabled: %s",
-                        remote_node.c_str(), e.what());
-            is_waist_enabled_ = false;
+            waist_parameter_future_ = {};
+            waist_parameter_client_.reset();
+            waist_parameter_retry_at_ = now + std::chrono::seconds(1);
+            RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                                 "Failed to query /%s/waist_lifting_enabled: %s",
+                                 waist_controller.c_str(), e.what());
         }
-
-        updateWaistControlsVisibility(shouldShowWaistControls());
     }
 
     void JointControlPanel::refreshHeadCouplingParameters(bool send_after_refresh)

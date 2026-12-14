@@ -11,8 +11,8 @@
 #include <ocs2_core/misc/LinearInterpolation.h>
 #include <ocs2_core/misc/LoadData.h>
 #include <ocs2_mpc/MPC_MRT_Interface.h>
-#include <ocs2_ros_interfaces/common/RosMsgConversions.h>
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
+#include <ocs2_mobile_manipulator/reference/HomeJointReferenceSource.h>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
@@ -20,15 +20,21 @@
 #include <boost/property_tree/ptree.hpp>
 #include <exception>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <sstream>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 
 namespace ocs2::mobile_manipulator
 {
@@ -177,17 +183,15 @@ namespace ocs2::mobile_manipulator
                         session, joint_names_, node_->get_logger()))
                 {
                     disableHomeJointReference(
-                        "live home_joint_reference update exceeds joint limits");
+                        "live home_joint_reference update exceeds planning URDF joint limits");
                 }
                 else
                 {
                     try
                     {
                         interface_->setHomeJointReferenceFromArmJoints(session);
-                        RCLCPP_INFO(node_->get_logger(),
-                                    "HOME joint reference applied live from %s (%zu joints)",
-                                    home_joint_ref_manager_.sourceDescription().c_str(),
-                                    session.size());
+                        home_joint_ref_manager_.logAppliedReference(
+                            node_->get_logger(), interface_->isHomeJointReferenceEnabled(), session);
                     }
                     catch (const std::exception& e)
                     {
@@ -243,9 +247,11 @@ namespace ocs2::mobile_manipulator
         }
         // Update observation state
         observation_.time = time.seconds();
+        measured_state_valid_ = true;
         for (size_t i = 0; i < joint_names_.size(); ++i)
         {
             auto value = ctrl_interfaces_.joint_position_state_interface_[i].get().get_optional();
+            measured_state_valid_ = measured_state_valid_ && value && std::isfinite(*value);
             observation_.state[i] = value.value_or(0.0);
         }
         observation_.input = vector_t::Zero(interface_->getManipulatorModelInfo().inputDim);
@@ -263,8 +269,38 @@ namespace ocs2::mobile_manipulator
                 auto fk_scope = rt_timing_.scope(&rt_timing_.ee_fk_us);
                 poses = visualizer_->computeEndEffectorPoses(observation_.state);
             }
+            if (interface_ && interface_->hasHomeJointReference() &&
+                interface_->getHomeJointReferenceFadeConfig().enabled())
+            {
+                LatestEePoseBuffer::Snapshot snap;
+                if (poses.left.size() >= 7)
+                {
+                    std::copy_n(poses.left.data(), 7, snap.left.data());
+                    snap.left_active = true;
+                }
+                if (dual_arm_mode_ && poses.right.size() >= 7)
+                {
+                    std::copy_n(poses.right.data(), 7, snap.right.data());
+                    snap.right_active = true;
+                }
+                if (dual_arm_mode_ && bimanual_coupled_ && bimanual_coupling_cache_.has_value())
+                {
+                    const auto& pos = bimanual_coupling_cache_->translation();
+                    const Eigen::Quaterniond quat(bimanual_coupling_cache_->linear());
+                    const double qnorm = quat.norm();
+                    if (qnorm >= 1e-9)
+                    {
+                        snap.has_coupling = true;
+                        snap.coupling_pos = {pos.x(), pos.y(), pos.z()};
+                        snap.coupling_quat = {
+                            quat.x() / qnorm, quat.y() / qnorm,
+                            quat.z() / qnorm, quat.w() / qnorm};
+                    }
+                }
+                latest_ee_pose_buffer_.write(snap);
+            }
             auto pub_scope = rt_timing_.scope(&rt_timing_.ee_pub_us);
-            visualizer_->publishEndEffectorPoses(time, poses);
+            telemetry_.queuePoses(time, poses);
         }
     }
 
@@ -304,12 +340,13 @@ namespace ocs2::mobile_manipulator
             auto pub_scope = rt_timing_.scope(&rt_timing_.eval_obs_pub_us);
             if (shouldPublishDds(time))
             {
-                mpc_observation_publisher_->publish(ros_msg_conversions::createObservationMsg(observation_));
+                telemetry_.queueObservation(observation_);
             }
         }
 
         if (!policy_active_)
         {
+            pending_viz_pred_count_ = 0;
             RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
                                  "Policy not ready (no active MRT policy yet), holding");
             holdLastSentPositions();
@@ -329,9 +366,18 @@ namespace ocs2::mobile_manipulator
                 future_time, policy.timeTrajectory_, policy.stateTrajectory_);
             future_input = LinearInterpolation::interpolate(
                 future_time, policy.timeTrajectory_, policy.inputTrajectory_);
-            pending_viz_has_pred_ = true;
-            pending_viz_pred_time_ = future_time;
-            pending_viz_pred_state_ = future_state;
+            const size_t tail =
+                (pending_viz_pred_head_ + pending_viz_pred_count_) % kPendingPredRingCapacity;
+            pending_viz_pred_ring_[tail].time = future_time;
+            pending_viz_pred_ring_[tail].state = future_state;
+            if (pending_viz_pred_count_ == kPendingPredRingCapacity)
+            {
+                pending_viz_pred_head_ = (pending_viz_pred_head_ + 1) % kPendingPredRingCapacity;
+            }
+            else
+            {
+                ++pending_viz_pred_count_;
+            }
         }
 
         auto cmd_scope = rt_timing_.scope(&rt_timing_.eval_cmd_us);
@@ -455,9 +501,19 @@ namespace ocs2::mobile_manipulator
         // Waiting for initialPolicyReceived() must happen on the MPC worker thread —
         // blocking here runs inside controller_manager::update and causes overruns.
         mpc_mrt_interface_->reset();
+        latest_ee_pose_buffer_.reset();
+        if (interface_)
+        {
+            interface_->setHomeJointReferenceScale(1.0);
+        }
         policy_active_ = false;
+        pending_viz_pred_count_ = 0;
         collision_active_.store(false, std::memory_order_release);
         mpc_mrt_interface_->setCurrentObservation(observation_);
+        if (pose_reference_manager_)
+        {
+            pose_reference_manager_->cacheTargetTrajectoriesSnapshot(target_trajectories);
+        }
         mpc_mrt_interface_->resetMpcNode(target_trajectories);
         RCLCPP_INFO(node_->get_logger(),
                     "MPC reset complete; waiting for initial policy on MPC thread");
@@ -473,6 +529,13 @@ namespace ocs2::mobile_manipulator
         for (size_t i = 0; i < joint_names_.size() && i < ctrl_interfaces_.last_sent_joint_positions_.size(); ++i)
         {
             ctrl_interfaces_.setJointPositionCommand(i, ctrl_interfaces_.last_sent_joint_positions_[i]);
+        }
+        if (ctrl_interfaces_.control_mode_ == ControlMode::MIX)
+        {
+            for (const auto& velocity : ctrl_interfaces_.joint_velocity_command_interface_)
+            {
+                std::ignore = velocity.get().set_value(0.0);
+            }
         }
     }
 
@@ -493,10 +556,69 @@ namespace ocs2::mobile_manipulator
         mpc_period_us_.store(static_cast<int64_t>(period_sec * 1e6 + 0.5), std::memory_order_relaxed);
     }
 
+    void CtrlComponent::updateHomeJointReferenceFadeScale()
+    {
+        if (!interface_ || !interface_->hasHomeJointReference())
+        {
+            return;
+        }
+        const auto& fade_cfg = interface_->getHomeJointReferenceFadeConfig();
+        if (!fade_cfg.enabled())
+        {
+            return;
+        }
+        if (!pose_reference_manager_)
+        {
+            interface_->setHomeJointReferenceScale(1.0);
+            return;
+        }
+
+        LatestEePoseBuffer::Snapshot snap;
+        if (!latest_ee_pose_buffer_.read(snap) || (!snap.left_active && !snap.right_active))
+        {
+            interface_->setHomeJointReferenceScale(1.0);
+            return;
+        }
+
+        std::optional<Eigen::Isometry3d> coupling;
+        if (snap.has_coupling)
+        {
+            Eigen::Isometry3d iso = Eigen::Isometry3d::Identity();
+            iso.translation() = Eigen::Vector3d(
+                snap.coupling_pos[0], snap.coupling_pos[1], snap.coupling_pos[2]);
+            const Eigen::Quaterniond q(
+                snap.coupling_quat[3], snap.coupling_quat[0],
+                snap.coupling_quat[1], snap.coupling_quat[2]);
+            iso.linear() = q.normalized().toRotationMatrix();
+            coupling = iso;
+        }
+
+        vector_t left_goal;
+        vector_t right_goal;
+        if (!pose_reference_manager_->sampleDesiredEndEffectorPoses(
+                std::numeric_limits<double>::infinity(), left_goal, right_goal, coupling))
+        {
+            interface_->setHomeJointReferenceScale(1.0);
+            return;
+        }
+
+        const bool use_left = snap.left_active && left_goal.size() >= 7;
+        const bool use_right = snap.right_active && right_goal.size() >= 7;
+        const scalar_t scale = computeHomeJointReferenceScale(
+            fade_cfg,
+            use_left, snap.left.data(), use_left ? left_goal.data() : nullptr,
+            use_right, snap.right.data(), use_right ? right_goal.data() : nullptr);
+        interface_->setHomeJointReferenceScale(scale);
+    }
+
     void CtrlComponent::advanceMpc()
     {
         const auto t0 = std::chrono::steady_clock::now();
-        mpc_mrt_interface_->advanceMpc();
+        {
+            std::lock_guard lock(mpc_run_mutex_);
+            updateHomeJointReferenceFadeScale();
+            mpc_mrt_interface_->advanceMpc();
+        }
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
@@ -521,11 +643,22 @@ namespace ocs2::mobile_manipulator
         if (visualizer_)
         {
             visualizer_->setPosePublishPeriod(visualization_period_sec_);
+            visualizer_->suppressEndEffectorTrajectory();
         }
+        VisualizationSnapshot initial;
+        initial.observation = observation_;
+        initial.collision_state = observation_.state;
+        initial.pred_state.setZero(observation_.state.size());
+        visualization_snapshots_.reset(initial);
+        for (auto& sample : pending_viz_pred_ring_)
+        {
+            sample.time = 0.0;
+            sample.state.setZero(observation_.state.size());
+        }
+        pending_viz_pred_head_ = 0;
+        pending_viz_pred_count_ = 0;
+        last_visualization_request_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
         visualization_running_ = true;
-        // Do not set visualization_update_requested_ here — caller must call
-        // requestVisualizationUpdate() after observation_ is ready (e.g. post-resetMpc),
-        // otherwise the first snapshot can be empty/stale.
         visualization_thread_ = std::thread(&CtrlComponent::visualizationThreadLoop, this);
     }
 
@@ -544,28 +677,78 @@ namespace ocs2::mobile_manipulator
 
     void CtrlComponent::requestVisualizationUpdate()
     {
-        auto snap = std::make_shared<VisualizationSnapshot>();
-        snap->observation = observation_;
-        snap->collision_state = buildCollisionState();
-        snap->has_pred = pending_viz_has_pred_;
-        snap->pred_time = pending_viz_pred_time_;
-        snap->pred_state = std::move(pending_viz_pred_state_);
-        pending_viz_has_pred_ = false;
-        pending_viz_pred_time_ = 0.0;
+        if (!visualization_running_.load(std::memory_order_relaxed))
         {
-            auto traj_scope = rt_timing_.scope(&rt_timing_.eval_traj_us);
-            if (visualizer_->trajectorySuppressed())
+            return;
+        }
+        auto& snap = visualization_snapshots_.writeSlot();
+        snap.observation = observation_;
+        buildCollisionState(snap.collision_state);
+        snap.has_pred = false;
+        snap.pred_time = 0.0;
+        snap.has_bimanual_coupling = false;
+        const double dt = ctrl_interfaces_.frequency_ > 0
+            ? 1.0 / static_cast<double>(ctrl_interfaces_.frequency_)
+            : 0.002;
+        const double obs_time = observation_.time;
+        while (pending_viz_pred_count_ >= 2 &&
+               pending_viz_pred_ring_[(pending_viz_pred_head_ + 1) % kPendingPredRingCapacity].time <= obs_time)
+        {
+            pending_viz_pred_head_ = (pending_viz_pred_head_ + 1) % kPendingPredRingCapacity;
+            --pending_viz_pred_count_;
+        }
+        if (pending_viz_pred_count_ > 0)
+        {
+            const size_t last_idx =
+                (pending_viz_pred_head_ + pending_viz_pred_count_ - 1) % kPendingPredRingCapacity;
+            if (obs_time - pending_viz_pred_ring_[last_idx].time > 1.5 * dt)
             {
-                snap->has_policy_traj = false;
+                pending_viz_pred_count_ = 0;
             }
-            else if (policy_active_ && mpc_mrt_interface_)
+            else
             {
-                snap->stateTrajectory = mpc_mrt_interface_->getVisualizationStateTrajectory();
-                snap->has_policy_traj = snap->stateTrajectory && !snap->stateTrajectory->empty();
+                const auto& first = pending_viz_pred_ring_[pending_viz_pred_head_];
+                if (std::abs(first.time - obs_time) <= 0.25 * dt)
+                {
+                    snap.has_pred = true;
+                    snap.pred_time = obs_time;
+                    snap.pred_state = first.state;
+                }
+                else if (pending_viz_pred_count_ >= 2)
+                {
+                    const size_t next_idx = (pending_viz_pred_head_ + 1) % kPendingPredRingCapacity;
+                    const auto& second = pending_viz_pred_ring_[next_idx];
+                    if (std::abs(second.time - obs_time) <= 0.25 * dt)
+                    {
+                        pending_viz_pred_head_ = next_idx;
+                        --pending_viz_pred_count_;
+                        snap.has_pred = true;
+                        snap.pred_time = obs_time;
+                        snap.pred_state = second.state;
+                    }
+                    else if (first.time < obs_time && obs_time < second.time &&
+                             first.state.size() == second.state.size() &&
+                             second.time > first.time + 1e-9)
+                    {
+                        const double alpha = (obs_time - first.time) / (second.time - first.time);
+                        snap.has_pred = true;
+                        snap.pred_time = obs_time;
+                        snap.pred_state = (1.0 - alpha) * first.state + alpha * second.state;
+                    }
+                }
             }
         }
-        std::atomic_store_explicit(&visualization_snapshot_, std::move(snap), std::memory_order_release);
-        visualization_update_requested_ = true;
+        if (bimanual_coupled_ && bimanual_coupling_cache_.has_value())
+        {
+            snap.has_bimanual_coupling = true;
+            snap.bimanual_coupling = *bimanual_coupling_cache_;
+        }
+        {
+            auto traj_scope = rt_timing_.scope(&rt_timing_.eval_traj_us);
+            snap.trajectory_generation = visualizer_->trajectoryGeneration();
+            snap.has_policy_traj = policy_active_ && mpc_mrt_interface_ && !visualizer_->trajectorySuppressed();
+        }
+        visualization_snapshots_.commit();
     }
 
     void CtrlComponent::maybeRequestVisualizationUpdate(const rclcpp::Time& time)
@@ -591,14 +774,8 @@ namespace ocs2::mobile_manipulator
                      visualization_thread_sleep_ms_);
         while (visualization_running_.load())
         {
-            if (visualization_update_requested_.load())
-            {
-                auto snap = std::atomic_load_explicit(&visualization_snapshot_, std::memory_order_acquire);
-                if (snap)
-                {
-                    runVisualizationOnce(*snap);
-                }
-                visualization_update_requested_ = false;
+            if (const auto* snap = visualization_snapshots_.take()) {
+                runVisualizationOnce(*snap);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(visualization_thread_sleep_ms_));
         }
@@ -625,17 +802,22 @@ namespace ocs2::mobile_manipulator
         collision_active_.store(active, std::memory_order_release);
 
         if (!visualizer_->consumeTrajectorySuppression(node_->now()) && snap.has_policy_traj &&
-            snap.stateTrajectory && !snap.stateTrajectory->empty())
-        {
-            visualizer_->updateEndEffectorTrajectoryFromStates(*snap.stateTrajectory);
-            visualizer_->publishEndEffectorTrajectory(node_->now());
+            snap.trajectory_generation == visualizer_->trajectoryGeneration()) {
+            const auto trajectory = mpc_mrt_interface_->getVisualizationStateTrajectory();
+            if (trajectory && !trajectory->empty()) {
+                visualizer_->updateEndEffectorTrajectoryFromStates(*trajectory);
+                if (snap.trajectory_generation == visualizer_->trajectoryGeneration()) {
+                    visualizer_->publishEndEffectorTrajectory(node_->now());
+                }
+            }
         }
 
         auto& rec = arms_controller_common::TrajectoryRecorder::instance();
         if (rec.enabled())
         {
             const double t = obs.time;
-            const vector_t lp = visualizer_->computeEndEffectorPose(obs.state);
+            const auto poses = visualizer_->computeEndEffectorPosesForVisualization(obs.state);
+            const auto& lp = poses.left;
             arms_controller_common::TrajSample ls;
             ls.stamp_sec = t;
             ls.position = {lp(0), lp(1), lp(2)};
@@ -643,7 +825,7 @@ namespace ocs2::mobile_manipulator
             rec.appendReal("left", ls);
             if (dual_arm_mode_)
             {
-                const vector_t rp = visualizer_->computeRightEndEffectorPose(obs.state);
+                const auto& rp = poses.right;
                 arms_controller_common::TrajSample rs;
                 rs.stamp_sec = t;
                 rs.position = {rp(0), rp(1), rp(2)};
@@ -651,11 +833,13 @@ namespace ocs2::mobile_manipulator
                 rec.appendReal("right", rs);
             }
 
-            if (snap.has_pred && snap.pred_state.size() > 0)
+            if (snap.has_pred && snap.pred_state.size() > 0 &&
+                snap.trajectory_generation == visualizer_->trajectoryGeneration())
             {
+                const auto pred_poses = visualizer_->computeEndEffectorPosesForVisualization(snap.pred_state);
                 arms_controller_common::TrajSample lps;
                 lps.stamp_sec = snap.pred_time;
-                const vector_t lpe = visualizer_->computeEndEffectorPose(snap.pred_state);
+                const auto& lpe = pred_poses.left;
                 lps.position = {lpe(0), lpe(1), lpe(2)};
                 lps.quat_xyzw = {lpe(3), lpe(4), lpe(5), lpe(6)};
                 rec.appendPred("left", lps);
@@ -663,10 +847,37 @@ namespace ocs2::mobile_manipulator
                 {
                     arms_controller_common::TrajSample rps;
                     rps.stamp_sec = snap.pred_time;
-                    const vector_t rpe = visualizer_->computeRightEndEffectorPose(snap.pred_state);
+                    const auto& rpe = pred_poses.right;
                     rps.position = {rpe(0), rpe(1), rpe(2)};
                     rps.quat_xyzw = {rpe(3), rpe(4), rpe(5), rpe(6)};
                     rec.appendPred("right", rps);
+                }
+
+                if (pose_reference_manager_)
+                {
+                    vector_t left_target;
+                    vector_t right_target;
+                    const std::optional<Eigen::Isometry3d> coupling_override =
+                        snap.has_bimanual_coupling
+                            ? std::optional<Eigen::Isometry3d>(snap.bimanual_coupling)
+                            : std::nullopt;
+                    if (pose_reference_manager_->sampleDesiredEndEffectorPoses(
+                            t, left_target, right_target, coupling_override))
+                    {
+                        arms_controller_common::TrajSample lts;
+                        lts.stamp_sec = t;
+                        lts.position = {left_target(0), left_target(1), left_target(2)};
+                        lts.quat_xyzw = {left_target(3), left_target(4), left_target(5), left_target(6)};
+                        rec.appendTarget("left", lts);
+                        if (dual_arm_mode_ && right_target.size() >= 7)
+                        {
+                            arms_controller_common::TrajSample rts;
+                            rts.stamp_sec = t;
+                            rts.position = {right_target(0), right_target(1), right_target(2)};
+                            rts.quat_xyzw = {right_target(3), right_target(4), right_target(5), right_target(6)};
+                            rec.appendTarget("right", rts);
+                        }
+                    }
                 }
             }
         }
@@ -675,6 +886,8 @@ namespace ocs2::mobile_manipulator
     void CtrlComponent::clearTrajectoryVisualization()
     {
         visualizer_->suppressEndEffectorTrajectory();
+        pending_viz_pred_head_ = 0;
+        pending_viz_pred_count_ = 0;
         pose_reference_manager_->resetTargetStateCache();
     }
 
@@ -740,9 +953,34 @@ namespace ocs2::mobile_manipulator
                 thread_priority_, cpus, node_->get_logger(), thread_name);
             return;
         }
-        // viz: CFS on the MPC core. FIFO 85 on DDP cores would preempt DDP workers (priority 50).
-        const std::vector<int>& cpus = mpc_thread_cpus_.empty() ? cpu_affinity_ : mpc_thread_cpus_;
-        ocs2::controller_common::applyThisThreadSchedulingLogged(0, cpus, node_->get_logger(), thread_name);
+        const auto thread = pthread_self();
+        pthread_setname_np(thread, "ocs2_arm_viz");
+
+        // The visualization thread can inherit FIFO scheduling from the control loop.
+        const sched_param normal_priority{};
+        const int policy_error = pthread_setschedparam(thread, SCHED_OTHER, &normal_priority);
+        if (policy_error != 0)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Could not set ocs2_arm_viz to SCHED_OTHER: %s",
+                        std::strerror(policy_error));
+        }
+
+        // Use the process leader's CPU mask to undo the control thread's inherited affinity.
+        cpu_set_t main_thread_mask;
+        if (sched_getaffinity(getpid(), sizeof(main_thread_mask), &main_thread_mask) == -1)
+        {
+            const int error = errno;
+            RCLCPP_WARN(node_->get_logger(), "Could not read main thread CPU affinity: %s",
+                        std::strerror(error));
+            return;
+        }
+
+        const int affinity_error = pthread_setaffinity_np(thread, sizeof(main_thread_mask), &main_thread_mask);
+        if (affinity_error != 0)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Could not restore ocs2_arm_viz CPU affinity: %s",
+                        std::strerror(affinity_error));
+        }
     }
 
     void CtrlComponent::applyRtLoopSchedulingOnce()
@@ -778,15 +1016,14 @@ namespace ocs2::mobile_manipulator
         }
     }
 
-    vector_t CtrlComponent::buildCollisionState() const
+    void CtrlComponent::buildCollisionState(vector_t& q) const
     {
-        vector_t q = observation_.state;
+        q = observation_.state;
         const auto& cmd = ctrl_interfaces_.last_sent_joint_positions_;
         for (size_t i = 0; i < joint_names_.size() && i < cmd.size() && i < static_cast<size_t>(q.size()); ++i)
         {
             q[static_cast<Eigen::Index>(i)] = cmd[i];
         }
-        return q;
     }
 
     void CtrlComponent::publishFsmCommand(int32_t command) const
@@ -796,18 +1033,6 @@ namespace ocs2::mobile_manipulator
             std_msgs::msg::Int32 fsm_cmd;
             fsm_cmd.data = command;
             fsm_command_publisher_->publish(fsm_cmd);
-        }
-    }
-
-    void CtrlComponent::updateHomeJointReferenceLimitsFromURDF(
-        const std::string& robot_description)
-    {
-        home_joint_ref_manager_.updateJointLimitsFromURDF(
-            robot_description, joint_names_, node_->get_logger());
-        // Init may run before robot_description; re-apply once limits are ready.
-        if (interface_ && interface_->hasHomeJointReference())
-        {
-            applyConfiguredHomeJointReference();
         }
     }
 
@@ -823,31 +1048,131 @@ namespace ocs2::mobile_manipulator
                      reason != nullptr ? reason : "invalid home");
     }
 
+    bool CtrlComponent::trySetBimanualCoupling(bool enabled)
+    {
+        if (!interface_->hasBimanualCoupling())
+        {
+            RCLCPP_WARN(node_->get_logger(), "Bimanual coupling is unavailable in this configuration");
+            return true;
+        }
+        if (enabled == bimanual_coupled_)
+        {
+            return true;
+        }
+
+        std::unique_lock lock(mpc_run_mutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            return false;
+        }
+        if (!measured_state_valid_)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Bimanual coupling switch rejected: measured joints unavailable");
+            return true;
+        }
+        const auto poses = visualizer_->computeEndEffectorPoses(observation_.state);
+        const Eigen::Quaterniond left_orientation(poses.left.tail<4>());
+        const Eigen::Quaterniond right_orientation(poses.right.tail<4>());
+        if (!poses.left.allFinite() || !poses.right.allFinite() ||
+            left_orientation.squaredNorm() < 0.5 || right_orientation.squaredNorm() < 0.5)
+        {
+            RCLCPP_WARN(node_->get_logger(), "Bimanual coupling switch rejected: invalid measured end-effector poses");
+            return true;
+        }
+        BimanualCouplingReference reference;
+        reference.enabled = enabled;
+        std::optional<Eigen::Isometry3d> coupling;
+        if (enabled)
+        {
+            reference.relativePosition = left_orientation.inverse() * (poses.right.head<3>() - poses.left.head<3>());
+            reference.relativeOrientation = (left_orientation.inverse() * right_orientation).normalized();
+            coupling = Eigen::Isometry3d::Identity();
+            coupling->translation() = reference.relativePosition;
+            coupling->linear() = reference.relativeOrientation.toRotationMatrix();
+        }
+        const vector_t target = (vector_t(14) << poses.left, poses.right).finished();
+        const auto coupling_for_cache = coupling;
+        return pose_reference_manager_->tryResetSplitArmTargets(poses.left, poses.right, std::move(coupling), [&] {
+            interface_->setBimanualCouplingReference(reference);
+            mpc_mrt_interface_->reset();
+            latest_ee_pose_buffer_.reset();
+            interface_->setHomeJointReferenceScale(1.0);
+            policy_active_ = false;
+            pending_viz_pred_count_ = 0;
+            mpc_mrt_interface_->setCurrentObservation(observation_);
+            const TargetTrajectories reset_target({observation_.time}, {target}, {observation_.input});
+            pose_reference_manager_->cacheTargetTrajectoriesSnapshot(reset_target);
+            mpc_mrt_interface_->resetMpcNode(reset_target);
+            bimanual_coupled_ = enabled;
+            bimanual_coupling_cache_ = enabled ? coupling_for_cache : std::nullopt;
+        });
+    }
+
+    void CtrlComponent::clearBimanualCoupling()
+    {
+        if (bimanual_coupled_)
+        {
+            interface_->setBimanualCouplingReference({});
+            bimanual_coupled_ = false;
+        }
+        bimanual_coupling_cache_.reset();
+        pose_reference_manager_->clearSplitArmCoupling();
+    }
+
+    void CtrlComponent::setHomeJointReferenceEnabled(bool enabled)
+    {
+        if (!interface_ || !interface_->hasHomeJointReference())
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                "HOME joint reference command rejected: homeJointReference.activate is false");
+            return;
+        }
+        if (enabled)
+        {
+            const auto source = std::dynamic_pointer_cast<HomeJointReferenceSource>(
+                interface_->getReferenceManagerPtr());
+            if (!source)
+            {
+                disableHomeJointReference("HOME_JOINT_ON rejected: reference source unavailable");
+                return;
+            }
+            const auto& q_home = source->getHomeJointReference();
+            const std::vector<double> joints(q_home.data(), q_home.data() + q_home.size());
+            std::string reason;
+            if (!home_joint_ref_manager_.validateEnable(joints, joint_names_, node_->get_logger(), reason))
+            {
+                disableHomeJointReference(reason.c_str());
+                return;
+            }
+            interface_->setHomeJointReferenceEnabled(true);
+            home_joint_ref_manager_.logAppliedReference(node_->get_logger(), true, joints);
+            return;
+        }
+        interface_->setHomeJointReferenceEnabled(false);
+        RCLCPP_INFO(node_->get_logger(), "HOME joint reference OFF");
+    }
+
     void CtrlComponent::setHomeJointReferenceJoints(const std::vector<double>& home_joints)
     {
-        if (!interface_ || home_joints.empty())
+        if (!interface_ || !interface_->hasHomeJointReference() || home_joints.empty())
         {
             return;
         }
         if (!home_joint_ref_manager_.validateAgainstJointLimits(
                 home_joints, joint_names_, node_->get_logger()))
         {
-            disableHomeJointReference("configured home exceeds joint limits");
+            const std::string reason =
+                home_joint_ref_manager_.sourceDescription() + " exceeds planning URDF joint limits";
+            disableHomeJointReference(reason.c_str());
             return;
         }
         try
         {
             interface_->setHomeJointReferenceFromArmJoints(home_joints);
-            if (interface_->hasHomeJointReference())
-            {
-                interface_->setHomeJointReferenceEnabled(
-                    interface_->homeJointReferenceDefaultEnabled());
-            }
-            RCLCPP_INFO(node_->get_logger(),
-                        "HOME joint reference set from %s (%zu joints), enabled=%s",
-                        home_joint_ref_manager_.sourceDescription().c_str(),
-                        home_joints.size(),
-                        interface_->homeJointReferenceDefaultEnabled() ? "true" : "false");
+            interface_->setHomeJointReferenceEnabled(
+                interface_->homeJointReferenceDefaultEnabled());
+            home_joint_ref_manager_.logAppliedReference(
+                node_->get_logger(), interface_->isHomeJointReferenceEnabled(), home_joints);
         }
         catch (const std::exception& e)
         {
@@ -865,33 +1190,39 @@ namespace ocs2::mobile_manipulator
 
     void CtrlComponent::applyConfiguredHomeJointReference()
     {
-        home_joint_ref_manager_.refreshFromParameters(node_);
-        const auto& session = home_joint_ref_manager_.sessionJoints();
-        if (!session.empty())
-        {
-            setHomeJointReferenceJoints(session);
-        }
-    }
-
-    void CtrlComponent::resetHomeJointReferenceToHome()
-    {
         if (!interface_ || !interface_->hasHomeJointReference())
         {
             return;
         }
+        home_joint_ref_manager_.refreshFromParameters(node_);
+        const auto& session = home_joint_ref_manager_.sessionJoints();
+        if (session.empty())
+        {
+            disableHomeJointReference("no valid HOME joint reference configured");
+            return;
+        }
+        setHomeJointReferenceJoints(session);
+    }
+
+    void CtrlComponent::resetHomeJointReferenceToHome()
+    {
+        latest_ee_pose_buffer_.reset();
+        if (!interface_ || !interface_->hasHomeJointReference())
+        {
+            return;
+        }
+        interface_->setHomeJointReferenceScale(1.0);
         const auto& home_1 = home_joint_ref_manager_.home1Joints();
         if (home_1.empty() ||
             !home_joint_ref_manager_.validateAgainstJointLimits(
-                home_1, joint_names_, node_->get_logger()))
+                home_1, joint_names_, node_->get_logger(), "home_1"))
         {
-            disableHomeJointReference("home_1 exceeds joint limits on reset");
+            disableHomeJointReference("home_1 exceeds planning URDF joint limits on reset");
             return;
         }
         interface_->setHomeJointReferenceFromArmJoints(home_1);
         interface_->setHomeJointReferenceEnabled(interface_->homeJointReferenceDefaultEnabled());
-        RCLCPP_INFO(node_->get_logger(),
-                    "HOME joint reference reset to home_1 (%zu joints), enabled=%s",
-                    home_1.size(),
-                    interface_->homeJointReferenceDefaultEnabled() ? "true" : "false");
+        home_joint_ref_manager_.logAppliedReference(
+            node_->get_logger(), interface_->isHomeJointReferenceEnabled(), home_1, true);
     }
 } // namespace ocs2::mobile_manipulator

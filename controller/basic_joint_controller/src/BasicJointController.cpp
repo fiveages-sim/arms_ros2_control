@@ -214,7 +214,9 @@ namespace basic_joint_controller
         }
         catch (const std::exception& e)
         {
-            fprintf(stderr, "Exception thrown during init stage with message: %s \n", e.what());
+            RCLCPP_ERROR(
+                get_node() ? get_node()->get_logger() : rclcpp::get_logger("basic_joint_controller"),
+                "Exception thrown during init stage with message: %s", e.what());
             return controller_interface::CallbackReturn::ERROR;
         }
     }
