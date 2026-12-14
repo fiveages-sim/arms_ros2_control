@@ -52,7 +52,7 @@ namespace arms_ros2_control::command
         const char* tf_link_default;            ///< tf_link_param 的默认值
         const char* enable_param;               ///< 非空：该 bool 参数为 false 时整个 marker 不显示
         bool refresh_on_show;                   ///< 首次显示时跳到最近一帧实测位姿
-        bool always_live;                       ///< 始终可拖动，且始终用实测位姿驱动显示
+        bool always_live;                       ///< 不受 disable_auto_update_states 限制，显示时始终可拖动
     };
 
     /** 五个可交互目标的静态规格表。 */
@@ -66,7 +66,7 @@ namespace arms_ros2_control::command
          "enable_wbc_head_tracking_marker", false, false},
         {"body_target", "Body Target", "green", MarkerKind::ArmLike, 0.2,
          {0.0, 0.0, 0.9}, nullptr, nullptr, nullptr, false, true},
-        {"base_target", "Base Target", "yellow", MarkerKind::BaseLike, 0.25,
+        {"base_target", "Base Target", "yellow", MarkerKind::BaseLike, 0.75,
          {0.0, 0.0, 0.0}, "base_link_name", "base_footprint", nullptr, false, true},
     }};
 

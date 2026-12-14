@@ -33,7 +33,8 @@ namespace arms_ros2_control::command
         MarkerId id,
         const geometry_msgs::msg::Pose& pose,
         MarkerState mode,
-        bool interactive) const
+        bool interactive,
+        bool allow_base_lateral) const
     {
         const MarkerSpec& spec = markerSpec(id);
 
@@ -79,7 +80,7 @@ namespace arms_ros2_control::command
         {
             if (spec.kind == MarkerKind::BaseLike)
             {
-                appendPlanar(marker);
+                appendPlanar(marker, allow_base_lateral);
             }
             else
             {
@@ -153,24 +154,30 @@ namespace arms_ros2_control::command
         }
     }
 
-    // 底盘平面手柄（x/y 平移 + 偏航旋转）。
+    // 底盘平面手柄（allow_lateral 为真时含 x/y 平移 + 偏航旋转，否则仅 x 平移 + 偏航）。
     void MarkerBuilder::appendPlanar(
-        visualization_msgs::msg::InteractiveMarker& marker)
+        visualization_msgs::msg::InteractiveMarker& marker,
+        bool allow_lateral)
     {
         struct Axis
         {
             double x, y, z; // 四元数的 xyz（w 恒为 1）
             const char* name;
             std::uint8_t mode;
+            bool lateral;
         };
         const Axis axes[] = {
-            {1.0, 0.0, 0.0, "move_x", Control::MOVE_AXIS},
-            {0.0, 0.0, 1.0, "move_y", Control::MOVE_AXIS},
-            {0.0, 1.0, 0.0, "rotate_z", Control::ROTATE_AXIS},
+            {1.0, 0.0, 0.0, "move_x", Control::MOVE_AXIS, false},
+            {0.0, 0.0, 1.0, "move_y", Control::MOVE_AXIS, true},
+            {0.0, 1.0, 0.0, "rotate_z", Control::ROTATE_AXIS, false},
         };
 
         for (const Axis& axis : axes)
         {
+            if (axis.lateral && !allow_lateral)
+            {
+                continue;
+            }
             Control control;
             control.orientation.w = 1.0;
             control.orientation.x = axis.x;

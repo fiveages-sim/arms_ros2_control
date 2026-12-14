@@ -77,15 +77,20 @@ namespace arms_ros2_control::command
         for (size_t i = 0; i < kTopics.size(); ++i)
         {
             const auto channel = static_cast<Channel>(i);
-            node_->create_subscription<geometry_msgs::msg::PoseStamped>(
-                kTopics[i], 10,
-                [this, channel](const geometry_msgs::msg::PoseStamped::ConstSharedPtr msg)
-                {
-                    if (msg)
+            if (channel == Channel::ArmRight && !config_.dual_arm)
+            {
+                continue;
+            }
+            reported_subs_[i] =
+                node_->create_subscription<geometry_msgs::msg::PoseStamped>(
+                    kTopics[i], 10,
+                    [this, channel](const geometry_msgs::msg::PoseStamped::ConstSharedPtr msg)
                     {
-                        onReportedTarget(channel, *msg);
-                    }
-                });
+                        if (msg)
+                        {
+                            onReportedTarget(channel, *msg);
+                        }
+                    });
         }
 
         // 定期回收过期租约。
@@ -169,14 +174,8 @@ namespace arms_ros2_control::command
             return {true, VerdictCode::Preview, st.last_reason};
         }
 
-        PoseTargetSink::Options options;
         // 单次（stamped）发送经由 publishNow()，submit() 走连续目标。
-        options.stamped = false;
-        options.manual = intent.source == SourceId::Rviz;
-        options.handover = kHandoverRamp;
-        options.echo_hold = kEchoHoldAfterManual;
-
-        if (!st.sink.publish(pose, options))
+        if (!st.sink.publish(pose, /*stamped=*/false))
         {
             st.rejected++;
             st.last_reason = "publish_failed";
@@ -312,36 +311,56 @@ const auto now = std::chrono::steady_clock::now();
     bool TargetRouter::publishNow(Channel channel, bool stamped)
     {
         auto& st = state(channel);
-        PoseTargetSink::Options options;
-        options.stamped = stamped;
-        options.echo_hold = kEchoHoldAfterManual;
-        if (!st.sink.republish(options))
+        if (!st.sink.republish(stamped))
         {
             return false;
         }
-        if (currentOwner(channel) == SourceId::Rviz)
-        {
-            st.sink.holdEcho(kEchoHoldAfterManual);
-        }
+        st.sink.holdEcho(kEchoHoldAfterManual);
         return true;
     }
 
     bool TargetRouter::resetChannelToMeasured(
         Channel channel, const geometry_msgs::msg::PoseStamped& measured)
     {
+        return resetChannelToPose(channel, measured.pose, measured.header.frame_id);
+    }
+
+    bool TargetRouter::resetChannelToPose(
+        Channel channel, const geometry_msgs::msg::Pose& pose, const std::string& frame)
+    {
         auto& st = state(channel);
-        if (!st.sink.hasPublisher() || measured.header.frame_id.empty())
+        if (!st.sink.hasPublisher() || frame.empty())
         {
             return false;
         }
-        geometry_msgs::msg::Pose pose;
-        if (!transformBetween(measured.pose, measured.header.frame_id,
-                              config_.control_frame, pose))
+        geometry_msgs::msg::Pose control_pose;
+        if (!transformBetween(pose, frame, config_.control_frame, control_pose))
         {
             return false;
         }
-        st.sink.resetToPose(pose);
+        st.sink.resetToPose(control_pose);
         return true;
+    }
+
+    bool TargetRouter::syncFromReported(Channel channel)
+    {
+        return state(channel).sink.syncFromReported();
+    }
+
+    std::optional<geometry_msgs::msg::Pose> TargetRouter::stagedPoseInFrame(
+        Channel channel, const std::string& target_frame) const
+    {
+        const auto& staged = state(channel).sink.lastCommand();
+        if (!staged)
+        {
+            return std::nullopt;
+        }
+        geometry_msgs::msg::Pose out;
+        if (!transformBetween(*staged, config_.control_frame, target_frame, out))
+        {
+            return std::nullopt;
+        }
+        return out;
     }
 
     bool TargetRouter::publishDual(bool include_body)
@@ -350,8 +369,8 @@ const auto now = std::chrono::steady_clock::now();
         {
             return false;
         }
-        const auto& left = state(Channel::ArmLeft).sink.lastPublished();
-        const auto& right = state(Channel::ArmRight).sink.lastPublished();
+        const auto left = state(Channel::ArmLeft).sink.lastCommand();
+        const auto right = state(Channel::ArmRight).sink.lastCommand();
         if (!left || !right)
         {
             RCLCPP_WARN_THROTTLE(
@@ -371,9 +390,10 @@ const auto now = std::chrono::steady_clock::now();
         item.pose = *right;
         path.poses.push_back(item);
 
+        std::optional<geometry_msgs::msg::Pose> body;
         if (include_body)
         {
-            const auto& body = state(Channel::Body).sink.lastPublished();
+            body = state(Channel::Body).sink.lastCommand();
             if (body)
             {
                 item.pose = *body;
@@ -382,6 +402,21 @@ const auto now = std::chrono::steady_clock::now();
         }
 
         dual_publisher_->publish(path);
+
+        auto& left_sink = state(Channel::ArmLeft).sink;
+        left_sink.markPublished(*left);
+        left_sink.holdEcho(kEchoHoldAfterManual);
+
+        auto& right_sink = state(Channel::ArmRight).sink;
+        right_sink.markPublished(*right);
+        right_sink.holdEcho(kEchoHoldAfterManual);
+
+        if (body)
+        {
+            auto& body_sink = state(Channel::Body).sink;
+            body_sink.markPublished(*body);
+            body_sink.holdEcho(kEchoHoldAfterManual);
+        }
         return true;
     }
 
@@ -453,7 +488,7 @@ const auto now = std::chrono::steady_clock::now();
     void TargetRouter::onReportedTarget(
         Channel channel, const geometry_msgs::msg::PoseStamped& msg)
     {
-        state(channel).sink.onReported(msg);
+        state(channel).sink.onReported(msg, echo_to_view_);
     }
 
 } // namespace arms_ros2_control::command

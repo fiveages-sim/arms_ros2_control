@@ -20,7 +20,8 @@ namespace arms_ros2_control::command
             MarkerId id,
             const geometry_msgs::msg::Pose& pose,
             MarkerState mode,
-            bool interactive) const;
+            bool interactive,
+            bool allow_base_lateral = true) const;
 
     private:
         /** 主体形状：连续=球，单次=方块；不可交互时全透明。 */
@@ -33,8 +34,9 @@ namespace arms_ros2_control::command
         /** 追加 3 个平移轴 + 3 个旋转轴手柄。 */
         static void appendFull6Dof(visualization_msgs::msg::InteractiveMarker& marker);
 
-        /** 追加平面手柄：x/y 平移 + 偏航旋转。 */
-        static void appendPlanar(visualization_msgs::msg::InteractiveMarker& marker);
+        /** 追加平面手柄：allow_lateral 为真时含 x/y 平移 + 偏航旋转，否则仅 x 平移 + 偏航。 */
+        static void appendPlanar(visualization_msgs::msg::InteractiveMarker& marker,
+                                 bool allow_lateral);
 
         static void applyColor(visualization_msgs::msg::Marker& marker, const char* color);
 

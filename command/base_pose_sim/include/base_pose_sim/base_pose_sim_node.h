@@ -28,8 +28,7 @@ namespace base_pose_sim
      *
      * 支持两种运动模型，二者共用同一份积分公式：
      *   - omni：消费 vx、vy、ω（全向轮、舵轮、麦克纳姆等可横移底盘）；
-     *   - differential：只用 vx、ω（差速、履带等），vy 被强制忽略。
-     * 差速模型下若收到非零 vy，会限频告警，用来暴露"参数配错"而不是静默吞掉。
+     *   - differential：只用 vx、ω（差速、履带等），vy 被静默忽略。
      *
      * odom 语义：启动瞬间的位姿即 odom 原点，world→odom 用静态变换锁存，
      * 之后只发 odom→base（与常见仿真器的 latch 行为一致），这样 /odom 从零开始。

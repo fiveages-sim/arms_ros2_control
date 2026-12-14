@@ -18,6 +18,7 @@
 #include <tf2_ros/buffer.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 #include <std_msgs/msg/int32.hpp>
+#include <arms_ros2_control_msgs/msg/wbc_capability.hpp>
 #include <arms_ros2_control_msgs/msg/wbc_current_state.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include "arms_target_manager/marker/MarkerScene.h"
@@ -121,7 +122,11 @@ namespace arms_ros2_control::command
 
         [[nodiscard]] MarkerScene::Snapshot markerSnapshot() const;
 
-        void refreshArmMarkersFromLatestCurrentTargets();
+        void syncEchoPolicy();
+
+        void resetArmsToMeasured();
+
+        void alignTargetsToReportedOrMeasured();
 
         rclcpp::Node::SharedPtr node_;
 
@@ -155,25 +160,6 @@ namespace arms_ros2_control::command
 
         std::unique_ptr<TargetRouter> router_;
 
-        std::shared_ptr<interactive_markers::MenuHandler> left_menu_handler_;
-        std::shared_ptr<interactive_markers::MenuHandler> right_menu_handler_;
-        std::shared_ptr<interactive_markers::MenuHandler> head_menu_handler_;
-        std::shared_ptr<interactive_markers::MenuHandler> body_menu_handler_;
-        std::shared_ptr<interactive_markers::MenuHandler> base_menu_handler_;
-
-        interactive_markers::MenuHandler::EntryHandle left_send_handle_{};
-        interactive_markers::MenuHandler::EntryHandle left_toggle_handle_{};
-        interactive_markers::MenuHandler::EntryHandle left_both_handle_{};
-        interactive_markers::MenuHandler::EntryHandle right_send_handle_{};
-        interactive_markers::MenuHandler::EntryHandle right_toggle_handle_{};
-        interactive_markers::MenuHandler::EntryHandle right_both_handle_{};
-        interactive_markers::MenuHandler::EntryHandle head_send_handle_{};
-        interactive_markers::MenuHandler::EntryHandle head_toggle_handle_{};
-        interactive_markers::MenuHandler::EntryHandle body_send_handle_{};
-        interactive_markers::MenuHandler::EntryHandle body_toggle_handle_{};
-        interactive_markers::MenuHandler::EntryHandle base_send_handle_{};
-        interactive_markers::MenuHandler::EntryHandle base_toggle_handle_{};
-
         bool dual_arm_mode_;
         std::string control_base_frame_;
         std::string marker_fixed_frame_;
@@ -194,7 +180,9 @@ namespace arms_ros2_control::command
         bool has_fsm_state_{false};
 
         // 优先使用全身控制器 current_state，无发布者时回退到分体控制器。
+        using ControllerCapability = arms_ros2_control_msgs::msg::WbcCapability;
         using ControllerState = arms_ros2_control_msgs::msg::WbcCurrentState;
+        rclcpp::Subscription<ControllerCapability>::SharedPtr wbc_capability_sub_;
         rclcpp::Subscription<ControllerState>::SharedPtr wbc_state_sub_;
         rclcpp::Subscription<ControllerState>::SharedPtr split_state_sub_;
         ControllerState::ConstSharedPtr wbc_state_;
@@ -208,6 +196,7 @@ namespace arms_ros2_control::command
         int head_state_{0};
         int base_state_{
             arms_ros2_control_msgs::msg::WbcCurrentState::BASE_LOCKED};
+        bool has_holonomic_base_{false};
         bool head_vr_active_{false};
         bool left_arm_vr_active_{false};
         bool right_arm_vr_active_{false};

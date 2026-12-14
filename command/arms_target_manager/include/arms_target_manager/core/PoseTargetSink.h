@@ -23,14 +23,6 @@ namespace arms_ros2_control::command
         /** 显示回调：参数为 marker 坐标系下的位姿。 */
         using ViewFn = std::function<void(const geometry_msgs::msg::Pose&)>;
 
-        struct Options
-        {
-            bool stamped{false};
-            bool manual{false};              // 手动输入：占住回显
-            std::chrono::milliseconds handover{0};
-            std::chrono::milliseconds echo_hold{1000};
-        };
-
         PoseTargetSink(std::string control_frame, std::string marker_frame);
 
         void bind(rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr pose_pub,
@@ -45,10 +37,13 @@ namespace arms_ros2_control::command
         }
 
         /** 发送一个控制坐标系下的目标。 */
-        bool publish(const geometry_msgs::msg::Pose& control_pose, const Options& options);
+        bool publish(const geometry_msgs::msg::Pose& control_pose, bool stamped = false);
 
         /** 重发最近一次目标（菜单“发送目标”）。 */
-        bool republish(const Options& options);
+        bool republish(bool stamped = false);
+
+        /** 记录已通过合成通道等外部路径发出的位姿，并同步视图。 */
+        void markPublished(const geometry_msgs::msg::Pose& control_pose);
 
         /** 只记录目标，不发送（预览模式）。 */
         void recordCommand(const geometry_msgs::msg::Pose& control_pose);
@@ -62,8 +57,11 @@ namespace arms_ros2_control::command
         /** 手动输入占住回显：期间控制器回传不刷新显示。 */
         void holdEcho(std::chrono::milliseconds duration);
 
-        /** 控制器回传的目标；在回显抑制期内只记录不显示。 */
-        void onReported(const geometry_msgs::msg::PoseStamped& msg);
+        /** 控制器回传的目标；仅当允许刷新且未处于回显抑制期时更新视图。 */
+        void onReported(const geometry_msgs::msg::PoseStamped& msg, bool allow_view_update);
+
+        /** 用最近收到的控制器回传目标同步命令缓存与视图。 */
+        bool syncFromReported();
 
         void clearEchoHold() { echo_hold_until_ = std::chrono::steady_clock::time_point{}; }
 

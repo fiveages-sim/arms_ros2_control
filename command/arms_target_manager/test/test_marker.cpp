@@ -1,15 +1,27 @@
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <thread>
 
 #include <gtest/gtest.h>
 
+#include <arms_ros2_control_msgs/msg/wbc_capability.hpp>
+#include <arms_ros2_control_msgs/msg/wbc_current_state.hpp>
 #include <geometry_msgs/msg/pose.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/transform_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/int32.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
 #include <tf2_ros/buffer.hpp>
 #include <visualization_msgs/msg/interactive_marker.hpp>
+#include <visualization_msgs/msg/interactive_marker_update.hpp>
 
+#include "arms_target_manager/ArmsTargetManager.h"
 #include "arms_target_manager/detail/PoseFilters.h"
 #include "arms_target_manager/marker/MarkerBuilder.h"
 #include "arms_target_manager/marker/MarkerScene.h"
@@ -63,6 +75,19 @@ namespace
             }
         }
         return count;
+    }
+
+    bool hasControlNamed(const visualization_msgs::msg::InteractiveMarker& marker,
+                         const std::string& name)
+    {
+        for (const auto& control : marker.controls)
+        {
+            if (control.name == name)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 } // namespace
 
@@ -207,7 +232,26 @@ TEST(MarkerBuilder, BaseLikeGetsPlanarHandlesOnly)
     // 平面手柄：仅含 x/y 平移与偏航旋转。
     EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::MOVE_AXIS), 2u);
     EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::ROTATE_AXIS), 1u);
+    EXPECT_TRUE(hasControlNamed(marker, "move_x"));
+    EXPECT_TRUE(hasControlNamed(marker, "move_y"));
+    EXPECT_TRUE(hasControlNamed(marker, "rotate_z"));
     // 主体只弹菜单，不参与拖动。
+    EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::MOVE_ROTATE_3D), 0u);
+    EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::MENU), 1u);
+}
+
+TEST(MarkerBuilder, BaseLikeWithoutLateralOmitsMoveY)
+{
+    const arc::MarkerBuilder builder("world");
+    const auto marker = builder.build(
+        arc::MarkerId::Base, makePose(0, 0, 0), arc::MarkerState::Continuous, true, false);
+
+    // 差速底盘平面手柄：仅含 x 平移与偏航旋转，不含横向 move_y。
+    EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::MOVE_AXIS), 1u);
+    EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::ROTATE_AXIS), 1u);
+    EXPECT_TRUE(hasControlNamed(marker, "move_x"));
+    EXPECT_FALSE(hasControlNamed(marker, "move_y"));
+    EXPECT_TRUE(hasControlNamed(marker, "rotate_z"));
     EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::MOVE_ROTATE_3D), 0u);
     EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::MENU), 1u);
 }
@@ -423,4 +467,188 @@ TEST_F(SceneFixture, ModeToggleKeepsSceneUsable)
     scene_->setMode(arc::MarkerState::SingleShot);
     scene_->rebuild();
     EXPECT_TRUE(scene_->visible(arc::MarkerId::ArmLeft));
+}
+
+TEST_F(SceneFixture, BaseFirstShowSyncsFromTfAndNotifiesPort)
+{
+    geometry_msgs::msg::TransformStamped tf;
+    tf.header.frame_id = "world";
+    tf.child_frame_id = "base_footprint";
+    tf.transform.translation.x = 1.5;
+    tf.transform.translation.y = -0.7;
+    tf.transform.rotation.w = 1.0;
+    tf_buffer_->setTransform(tf, "test", true);
+
+    int calls = 0;
+    arc::MarkerId synced_id = arc::MarkerId::Count;
+    geometry_msgs::msg::Pose synced_pose;
+
+    scene_.reset();
+    arc::MarkerScene::Ports ports;
+    ports.snapshot = [this]() { return snapshot_; };
+    ports.on_pose_synced = [&](arc::MarkerId id, const geometry_msgs::msg::Pose& pose)
+    {
+        ++calls;
+        synced_id = id;
+        synced_pose = pose;
+    };
+    scene_ = std::make_unique<arc::MarkerScene>(
+        node_, tf_buffer_, "world", dual_arm_, 0.05, std::move(ports));
+
+    show({arc::MarkerId::Base});
+    scene_->start();
+
+    EXPECT_TRUE(scene_->visible(arc::MarkerId::Base));
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(synced_id, arc::MarkerId::Base);
+    EXPECT_NEAR(synced_pose.position.x, 1.5, 1e-9);
+    EXPECT_NEAR(synced_pose.position.y, -0.7, 1e-9);
+}
+
+TEST(CoupledFollow, MarkerSceneComputeCoupledPosePreservesRelativePose)
+{
+    const auto old_left = makePose(0.0, 0.5, 1.0);
+    const auto old_right = makePose(0.0, -0.5, 1.0);
+    const auto new_left = makePose(0.4, 0.6, 1.1);
+
+    const auto new_right =
+        arc::MarkerScene::computeCoupledPose(old_left, old_right, new_left);
+
+    EXPECT_NEAR(new_right.position.x, 0.4, 1e-9);
+    EXPECT_NEAR(new_right.position.y, -0.4, 1e-9);
+    EXPECT_NEAR(new_right.position.z, 1.1, 1e-9);
+}
+
+// ===========================================================================
+// ArmsTargetManager: WbcCapability.has_holonomic_base 控制 base_target 横向手柄
+// ===========================================================================
+
+TEST(ArmsTargetManagerBaseMarker, LateralHandleGatedByHolonomicCapability)
+{
+    vr_test::ensureRosInitialized();
+
+    const std::string ns = "/base_marker_cap_test";
+    rclcpp::NodeOptions sut_opts;
+    sut_opts.arguments({"--ros-args", "-r", "__ns:=" + ns});
+    auto sut = std::make_shared<rclcpp::Node>("base_marker_sut", sut_opts);
+    sut->declare_parameter<std::string>("wbc_controller_name", "test_wbc");
+
+    rclcpp::NodeOptions io_opts;
+    io_opts.arguments({"--ros-args", "-r", "__ns:=" + ns});
+    auto io = std::make_shared<rclcpp::Node>("base_marker_io", io_opts);
+
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(sut);
+    executor.add_node(io);
+
+    auto left_pub = sut->create_publisher<geometry_msgs::msg::Pose>("left_target", 1);
+    auto left_stamped_pub =
+        sut->create_publisher<geometry_msgs::msg::PoseStamped>("left_target/stamped", 1);
+
+    arc::ArmsTargetManager manager(
+        sut, /*dualArmMode=*/false, "world", "world", 20.0, {3}, 0.01);
+    manager.initialize(left_pub, left_stamped_pub);
+
+    std::optional<visualization_msgs::msg::InteractiveMarker> latest_base_marker;
+    auto update_sub =
+        io->create_subscription<visualization_msgs::msg::InteractiveMarkerUpdate>(
+            "arms_target_manager/update", rclcpp::QoS(10),
+            [&](const visualization_msgs::msg::InteractiveMarkerUpdate::ConstSharedPtr msg)
+            {
+                for (const auto& m : msg->markers)
+                {
+                    if (m.name == "base_target")
+                    {
+                        latest_base_marker = m;
+                    }
+                }
+            });
+
+    auto tf_static_pub = io->create_publisher<tf2_msgs::msg::TFMessage>(
+        "tf_static", rclcpp::QoS(1).reliable().transient_local());
+    auto fsm_pub = io->create_publisher<std_msgs::msg::Int32>(
+        "fsm_state", arc::stateTopicQos());
+    auto wbc_state_pub = io->create_publisher<arms_ros2_control_msgs::msg::WbcCurrentState>(
+        "test_wbc/current_state", arc::stateTopicQos());
+    auto wbc_cap_pub = io->create_publisher<arms_ros2_control_msgs::msg::WbcCapability>(
+        "test_wbc/wbc_capabilities", arc::stateTopicQos());
+
+    auto spin_until = [&](auto&& predicate, std::chrono::milliseconds timeout)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            executor.spin_some();
+            if (predicate())
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return predicate();
+    };
+
+    // 等待所有发布/订阅完成匹配，避免 transient_local/volatile 首发消息丢失。
+    ASSERT_TRUE(spin_until(
+        [&]()
+        {
+            return update_sub->get_publisher_count() > 0 &&
+                tf_static_pub->get_subscription_count() > 0 &&
+                fsm_pub->get_subscription_count() > 0 &&
+                wbc_state_pub->get_subscription_count() > 0 &&
+                wbc_cap_pub->get_subscription_count() > 0;
+        },
+        std::chrono::milliseconds(2000)));
+
+    // 发布静态 TF：world -> base_footprint。
+    tf2_msgs::msg::TFMessage tf_msg;
+    geometry_msgs::msg::TransformStamped tf;
+    tf.header.frame_id = "world";
+    tf.child_frame_id = "base_footprint";
+    tf.transform.rotation.w = 1.0;
+    tf_msg.transforms.push_back(tf);
+    tf_static_pub->publish(tf_msg);
+
+    // 切到 OCS2 + BASE_TRACKING，且初始 has_holonomic_base = false。
+    arms_ros2_control_msgs::msg::WbcCapability cap_msg;
+    cap_msg.has_mobile_base = true;
+    cap_msg.base_tracking_enabled = true;
+    cap_msg.has_holonomic_base = false;
+    wbc_cap_pub->publish(cap_msg);
+
+    std_msgs::msg::Int32 fsm_msg;
+    fsm_msg.data = static_cast<int32_t>(arc::FsmState::Ocs2);
+    fsm_pub->publish(fsm_msg);
+
+    arms_ros2_control_msgs::msg::WbcCurrentState state_msg;
+    state_msg.base_state = arms_ros2_control_msgs::msg::WbcCurrentState::BASE_TRACKING;
+    wbc_state_pub->publish(state_msg);
+
+    ASSERT_TRUE(spin_until([&]() { return latest_base_marker.has_value(); },
+                           std::chrono::milliseconds(1500)));
+    EXPECT_TRUE(hasControlNamed(*latest_base_marker, "move_x"));
+    EXPECT_FALSE(hasControlNamed(*latest_base_marker, "move_y"));
+    EXPECT_TRUE(hasControlNamed(*latest_base_marker, "rotate_z"));
+
+    // 切换为全向底盘能力后，base_target 应重建并带出 move_y。
+    latest_base_marker.reset();
+    cap_msg.has_holonomic_base = true;
+    wbc_cap_pub->publish(cap_msg);
+
+    ASSERT_TRUE(spin_until([&]() { return latest_base_marker.has_value(); },
+                           std::chrono::milliseconds(1500)));
+    EXPECT_TRUE(hasControlNamed(*latest_base_marker, "move_x"));
+    EXPECT_TRUE(hasControlNamed(*latest_base_marker, "move_y"));
+    EXPECT_TRUE(hasControlNamed(*latest_base_marker, "rotate_z"));
+
+    // 切回非全向底盘能力后，base_target 应再次移除 move_y。
+    latest_base_marker.reset();
+    cap_msg.has_holonomic_base = false;
+    wbc_cap_pub->publish(cap_msg);
+
+    ASSERT_TRUE(spin_until([&]() { return latest_base_marker.has_value(); },
+                           std::chrono::milliseconds(1500)));
+    EXPECT_TRUE(hasControlNamed(*latest_base_marker, "move_x"));
+    EXPECT_FALSE(hasControlNamed(*latest_base_marker, "move_y"));
+    EXPECT_TRUE(hasControlNamed(*latest_base_marker, "rotate_z"));
 }

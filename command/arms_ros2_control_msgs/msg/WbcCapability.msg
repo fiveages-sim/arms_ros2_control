@@ -9,3 +9,4 @@ bool head_tracking_ee_enabled
 bool has_home_joint_reference
 bool head_midpoint_gaze_enabled
 bool base_tracking_enabled
+bool has_holonomic_base

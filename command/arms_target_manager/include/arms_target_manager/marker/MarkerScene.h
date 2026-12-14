@@ -34,6 +34,7 @@ namespace arms_ros2_control::command
             MarkerState mode{MarkerState::SingleShot};
             bool movej{false};      ///< MOVEJ 下隐藏「切换发布模式」菜单项
             bool enable_interaction{false};
+            bool base_lateral{true};               ///< 底盘 marker 是否允许横向（y 轴）拖动
             std::array<bool, kMarkerCount> show{}; ///< 按 MarkerId 索引
         };
 
@@ -45,6 +46,8 @@ namespace arms_ros2_control::command
             std::function<void(MarkerId)> on_send;          ///< 菜单「发送目标」
             std::function<void()> on_toggle_mode;           ///< 菜单切换发布模式
             std::function<void()> on_send_dual;             ///< 菜单「发送双臂」
+            std::function<void(MarkerId, const geometry_msgs::msg::Pose&)>
+                on_pose_synced;                             ///< 首次显示按 TF/实测同步后回写路由
         };
 
         MarkerScene(rclcpp::Node::SharedPtr node,
@@ -89,6 +92,12 @@ namespace arms_ros2_control::command
 
         void refreshArmsFromMeasured();
 
+        /** 计算耦合拖动时 follower 保持相对位姿的目标位姿。 */
+        [[nodiscard]] static geometry_msgs::msg::Pose computeCoupledPose(
+            const geometry_msgs::msg::Pose& old_moved,
+            const geometry_msgs::msg::Pose& old_follower,
+            const geometry_msgs::msg::Pose& new_moved);
+
         /** 拖动 moved 时保持 follower 相对位姿同步跟随。 */
         void followCoupled(MarkerId moved,
                            const geometry_msgs::msg::Pose& old_moved,
@@ -101,9 +110,10 @@ namespace arms_ros2_control::command
 
         [[nodiscard]] bool headEnabled() const { return entries_[markerIndex(MarkerId::Head)].enabled; }
 
-        /** 订阅胸部关节目标，在 enabled 为真且目标变化时刷新双臂显示。 */
+        /** 订阅胸部关节目标，在 enabled 为真且目标变化时刷新双臂。 */
         void watchBodyJointTarget(const std::string& body_controller,
-                                  std::function<bool()> enabled);
+                                  std::function<bool()> enabled,
+                                  std::function<void()> on_changed = {});
 
     private:
         /** 单个 marker 的运行时状态。 */

@@ -58,7 +58,7 @@ namespace arms_ros2_control::command
     }
 
     bool PoseTargetSink::publish(
-        const geometry_msgs::msg::Pose& control_pose, const Options& options)
+        const geometry_msgs::msg::Pose& control_pose, bool stamped)
     {
         if (!hasPublisher())
         {
@@ -83,7 +83,7 @@ namespace arms_ros2_control::command
             }
         }
 
-        if (options.stamped)
+        if (stamped)
         {
             if (!stamped_pub_)
             {
@@ -97,6 +97,10 @@ namespace arms_ros2_control::command
         }
         else
         {
+            if (!pose_pub_)
+            {
+                return false;
+            }
             pose_pub_->publish(out);
         }
 
@@ -105,13 +109,19 @@ namespace arms_ros2_control::command
         return true;
     }
 
-    bool PoseTargetSink::republish(const Options& options)
+    bool PoseTargetSink::republish(bool stamped)
     {
         if (!last_command_)
         {
             return false;
         }
-        return publish(*last_command_, options);
+        return publish(*last_command_, stamped);
+    }
+
+    void PoseTargetSink::markPublished(const geometry_msgs::msg::Pose& control_pose)
+    {
+        last_published_ = control_pose;
+        notifyView(control_pose);
     }
 
     void PoseTargetSink::recordCommand(const geometry_msgs::msg::Pose& control_pose)
@@ -152,10 +162,11 @@ namespace arms_ros2_control::command
         }
     }
 
-    void PoseTargetSink::onReported(const geometry_msgs::msg::PoseStamped& msg)
+    void PoseTargetSink::onReported(const geometry_msgs::msg::PoseStamped& msg,
+                                    bool allow_view_update)
     {
         last_reported_ = msg;
-        if (std::chrono::steady_clock::now() < echo_hold_until_)
+        if (!allow_view_update || std::chrono::steady_clock::now() < echo_hold_until_)
         {
             return;
         }
@@ -169,6 +180,24 @@ namespace arms_ros2_control::command
             return;
         }
         view_(marker_pose);
+    }
+
+    bool PoseTargetSink::syncFromReported()
+    {
+        if (!last_reported_ || last_reported_->header.frame_id.empty() || !transform_)
+        {
+            return false;
+        }
+        geometry_msgs::msg::Pose control_pose;
+        if (!transform_(last_reported_->pose, last_reported_->header.frame_id,
+                        control_frame_, control_pose))
+        {
+            return false;
+        }
+        last_command_ = control_pose;
+        echo_hold_until_ = std::chrono::steady_clock::time_point{};
+        notifyView(control_pose);
+        return true;
     }
 
     bool PoseTargetSink::refreshViewFromLastCommand()

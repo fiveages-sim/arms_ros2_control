@@ -67,6 +67,22 @@ namespace arms_ros2_control::command
         bool resetChannelToMeasured(Channel channel,
                                     const geometry_msgs::msg::PoseStamped& measured);
 
+        /** 用指定坐标系下的位姿重置通道的命令与发布缓存。 */
+        bool resetChannelToPose(Channel channel,
+                                const geometry_msgs::msg::Pose& pose,
+                                const std::string& frame);
+
+        /** 用最近收到的控制器回传目标同步通道命令缓存与视图。 */
+        bool syncFromReported(Channel channel);
+
+        /** 获取通道当前待发位姿并换算到目标坐标系。 */
+        [[nodiscard]] std::optional<geometry_msgs::msg::Pose> stagedPoseInFrame(
+            Channel channel, const std::string& target_frame) const;
+
+        /** 控制回传的 *_current_target 是否实时刷新视图。 */
+        void setEchoToView(bool enabled) { echo_to_view_ = enabled; }
+        [[nodiscard]] bool echoToView() const { return echo_to_view_; }
+
         /** 合成双臂（可选含胸部）Path 并发布。 */
         bool publishDual(bool include_body);
 
@@ -151,6 +167,10 @@ namespace arms_ros2_control::command
         std::array<Arbiter, static_cast<size_t>(Channel::Count)> arbiters_;
 
         rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr dual_publisher_;
+        std::array<rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr,
+                   static_cast<size_t>(Channel::Count)>
+            reported_subs_{};
+        bool echo_to_view_{true};
         rclcpp::TimerBase::SharedPtr expiry_timer_;
     };
 

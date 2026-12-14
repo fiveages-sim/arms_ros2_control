@@ -41,9 +41,8 @@ $$
 | `omni`（默认） | $v_x, v_y, \omega$ | 全向轮、麦克纳姆、四轮独立转向（舵轮） |
 | `differential` | $v_x, \omega$（$v_y$ 强制为 0） | 二轮差速、履带、单舵轮 |
 
-差速底盘天然只收到 $v_x, \omega$，积分结果与 `omni` 完全一致；把 `base_model`
-配成 `differential` 的额外价值是**收到非零 $v_y$ 时给出限频告警**，用来暴露"模型选错"
-或"上游算错"，而不是静默吞掉。
+差速底盘以 `vx, ω` 积分；把 `base_model` 配成 `differential` 时，节点会静默忽略
+横向分量 `linear.y`（强制置零）。
 
 对应关系参考规划配置里的底盘类型：差速式 → `differential`，全向式 → `omni`，
 固定基座不需要本节点。

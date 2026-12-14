@@ -99,6 +99,7 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 | `head_midpoint_gaze_enabled` | `bool` | 双手末端中点注视已配置 |
 | `has_home_joint_reference` | `bool` | HOME 关节参考软约束可用 |
 | `base_tracking_enabled` | `bool` | 底盘平面跟随可用（具备移动底盘且外部 `world->base` TF 就绪） |
+| `has_holonomic_base` | `bool` | 底盘支持横向移动（全向底盘，可输出 `linear.y`）；差速或固定底盘为 `false` |
 
 ### `WbcCurrentState`（msg）
 

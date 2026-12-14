@@ -137,6 +137,7 @@ namespace
         }
 
         TargetRouter& router() { return *router_; }
+        const rclcpp::Node::SharedPtr& ioNode() const { return io_; }
 
         const std::vector<Pose>& left() const { return left_; }
         const std::vector<PoseStamped>& leftStamped() const { return left_stamped_; }
@@ -579,4 +580,135 @@ TEST(TargetRouter, InvalidateClearsCommands)
     harness.router().invalidate();
     EXPECT_FALSE(harness.router().refreshViewFromLastCommand(Channel::ArmLeft));
     EXPECT_FALSE(harness.router().publishNow(Channel::ArmLeft, false));
+}
+
+/** 单次预览与实测复位后，publishDual 应读取待发命令并记录已发布位姿以供后续交接。 */
+TEST(TargetRouter, DualPublishUsesStagedCommandsAfterResetAndPreview)
+{
+    RouterHarness harness(/*dual_arm=*/true);
+
+    PoseStamped left_meas;
+    left_meas.header.frame_id = kFrame;
+    left_meas.pose = makePose(0.5, 0.4, 0.9);
+    PoseStamped right_meas;
+    right_meas.header.frame_id = kFrame;
+    right_meas.pose = makePose(0.5, -0.4, 0.9);
+    PoseStamped body_meas;
+    body_meas.header.frame_id = kFrame;
+    body_meas.pose = makePose(0.0, 0.0, 0.8);
+
+    ASSERT_TRUE(harness.router().resetChannelToMeasured(Channel::ArmLeft, left_meas));
+    ASSERT_TRUE(harness.router().resetChannelToMeasured(Channel::ArmRight, right_meas));
+    ASSERT_TRUE(harness.router().resetChannelToMeasured(Channel::Body, body_meas));
+
+    harness.clear();
+    ASSERT_TRUE(harness.router().publishDual(/*include_body=*/true));
+    harness.spin(50);
+
+    ASSERT_EQ(harness.dual().size(), 1U);
+    ASSERT_EQ(harness.dual().front().poses.size(), 3U);
+    EXPECT_NEAR(harness.dual().front().poses[0].pose.position.y, 0.4, 1e-9);
+    EXPECT_NEAR(harness.dual().front().poses[1].pose.position.y, -0.4, 1e-9);
+    EXPECT_NEAR(harness.dual().front().poses[2].pose.position.z, 0.8, 1e-9);
+
+    ASSERT_TRUE(harness.router()
+                    .submit(makeIntent(Channel::ArmLeft, SourceId::Rviz, Priority::High,
+                                       makePose(1.5, 0.3, 1.0),
+                                       std::chrono::milliseconds(80),
+                                       /*publish=*/false))
+                    .accepted);
+    ASSERT_TRUE(harness.router()
+                    .submit(makeIntent(Channel::ArmRight, SourceId::Rviz, Priority::High,
+                                       makePose(1.5, -0.3, 1.0),
+                                       std::chrono::milliseconds(80),
+                                       /*publish=*/false))
+                    .accepted);
+
+    harness.clear();
+    ASSERT_TRUE(harness.router().publishDual(/*include_body=*/false));
+    harness.spin(50);
+
+    ASSERT_EQ(harness.dual().size(), 1U);
+    ASSERT_EQ(harness.dual().front().poses.size(), 2U);
+    EXPECT_NEAR(harness.dual().front().poses[0].pose.position.x, 1.5, 1e-9);
+    EXPECT_NEAR(harness.dual().front().poses[1].pose.position.x, 1.5, 1e-9);
+
+    // 租约过期后切换输入源，应从双臂发布记录的 1.5 处开始交接渐入。
+    harness.spin(120);
+    harness.clear();
+    ASSERT_TRUE(harness.router()
+                    .submit(makeIntent(Channel::ArmLeft, SourceId::ControlInput,
+                                       Priority::Normal, makePose(3.0, 0.3, 1.0),
+                                       std::chrono::milliseconds(500)))
+                    .accepted);
+    harness.spin(50);
+    ASSERT_EQ(harness.left().size(), 1U);
+    EXPECT_GT(harness.left().front().position.x, 1.4);
+    EXPECT_LT(harness.left().front().position.x, 2.0);
+}
+
+/** *_current_target 回显订阅在连续模式下刷新视图，单次模式下抑制并用 syncFromReported 对齐。 */
+TEST(TargetRouter, ReportedTargetEchoRespectsEchoToViewAndSyncFromReported)
+{
+    RouterHarness harness(/*dual_arm=*/true);
+
+    std::vector<Pose> views;
+    harness.router().setView(Channel::ArmLeft, [&views](const Pose& p) { views.push_back(p); });
+
+    auto reported_pub = harness.ioNode()->create_publisher<PoseStamped>("left_current_target", 10);
+    harness.spin(40);
+
+    PoseStamped reported;
+    reported.header.frame_id = kFrame;
+    reported.pose = makePose(0.4, 0.2, 0.9);
+    harness.router().setEchoToView(true);
+    reported_pub->publish(reported);
+    harness.spin(50);
+
+    ASSERT_FALSE(views.empty());
+    EXPECT_NEAR(views.back().position.x, 0.4, 1e-9);
+
+    harness.router().setEchoToView(false);
+    ASSERT_TRUE(harness.router()
+                    .submit(makeIntent(Channel::ArmLeft, SourceId::Rviz, Priority::High,
+                                       makePose(0.1, 0.2, 0.9),
+                                       std::chrono::milliseconds(200),
+                                       /*publish=*/false))
+                    .accepted);
+    const std::size_t preview_count = views.size();
+    ASSERT_NEAR(views.back().position.x, 0.1, 1e-9);
+
+    reported.pose = makePose(0.8, 0.2, 0.9);
+    reported_pub->publish(reported);
+    harness.spin(50);
+    EXPECT_EQ(views.size(), preview_count);
+    EXPECT_NEAR(views.back().position.x, 0.1, 1e-9);
+
+    ASSERT_TRUE(harness.router().syncFromReported(Channel::ArmLeft));
+    EXPECT_NEAR(views.back().position.x, 0.8, 1e-9);
+
+    harness.clear();
+    ASSERT_TRUE(harness.router().publishNow(Channel::ArmLeft, /*stamped=*/false));
+    harness.spin(40);
+    ASSERT_EQ(harness.left().size(), 1U);
+    EXPECT_NEAR(harness.left().front().position.x, 0.8, 1e-9);
+}
+
+/** resetChannelToPose 与 stagedPoseInFrame 可写入并查询底盘初始位姿。 */
+TEST(TargetRouter, ResetChannelToPoseAndStagedPoseInFrame)
+{
+    RouterHarness harness(/*dual_arm=*/true);
+
+    ASSERT_TRUE(harness.router().resetChannelToPose(
+        Channel::Base, makePose(1.2, -0.4, 0.0), kFrame));
+    const auto staged = harness.router().stagedPoseInFrame(Channel::Base, kFrame);
+    ASSERT_TRUE(staged.has_value());
+    EXPECT_NEAR(staged->position.x, 1.2, 1e-9);
+    EXPECT_NEAR(staged->position.y, -0.4, 1e-9);
+
+    harness.clear();
+    ASSERT_TRUE(harness.router().publishNow(Channel::Base, /*stamped=*/false));
+    harness.spin(40);
+    ASSERT_EQ(harness.base().size(), 1U);
+    EXPECT_NEAR(harness.base().front().position.x, 1.2, 1e-9);
 }

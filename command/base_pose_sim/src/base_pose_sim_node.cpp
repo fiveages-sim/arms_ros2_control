@@ -22,8 +22,6 @@ namespace base_pose_sim
 {
     namespace
     {
-        // 差速模型下允许的横向速度残差：超过即认为模型配错或上游算错了。
-        constexpr double kModelMismatchEps = 1e-3;
         // 单步积分的时间上限：时钟跳变或进程卡顿时防止位姿瞬移。
         constexpr double kMaxStepSec = 0.5;
         // 定时器首帧没有历史 dt 时使用的缺省值。
@@ -46,8 +44,7 @@ namespace base_pose_sim
         max_angular_velocity_ = declare_parameter<double>("max_angular_velocity", 0.0);
         publish_odom_ = declare_parameter<bool>("publish_odom", false);
 
-        // 运动模型：具体档位由底盘实际自由度决定，非法值直接报错而不是静默降级，
-        // 否则"配了差速却在收 vy"这类问题会一直没有迹象。
+        // 运动模型：具体档位由底盘实际自由度决定，非法值回退为 omni 并报错。
         const std::string model = declare_parameter<std::string>("base_model", "omni");
         if (model == "omni")
         {
@@ -142,13 +139,8 @@ namespace base_pose_sim
             return;
         }
 
-        if (model_ == BaseModel::kDifferential && std::abs(vy) > kModelMismatchEps)
+        if (model_ == BaseModel::kDifferential)
         {
-            // 差速底盘物理上做不出横向速度。静默丢弃会让人以为"配了也生效"，
-            // 所以留一条限频告警指向真正的问题（模型选错或上游指令有误）。
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                                 "base_model=differential 但收到 linear.y=%.3f，已忽略横向分量",
-                                 vy);
             vy = 0.0;
         }
 

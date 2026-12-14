@@ -224,6 +224,7 @@ namespace arms_ros2_control::command
 
         if (!e.visible)
         {
+            bool synced = false;
             if (!e.tf_link.empty())
             {
                 if (!syncFromTf(id))
@@ -231,14 +232,20 @@ namespace arms_ros2_control::command
                     hideEntry(id);
                     return;
                 }
+                synced = true;
             }
             else if (spec.refresh_on_show)
             {
-                (void)refreshFromMeasured(id);
+                synced = refreshFromMeasured(id);
+            }
+            if (synced && ports_.on_pose_synced)
+            {
+                ports_.on_pose_synced(id, e.pose);
             }
         }
 
-        auto marker = builder_.build(id, e.pose, snapshot.mode, interactive(id, snapshot));
+        auto marker = builder_.build(
+            id, e.pose, snapshot.mode, interactive(id, snapshot), snapshot.base_lateral);
         if (marker.controls.empty())
         {
             // 防御空 controls 触发 RViz 段错误。
@@ -552,12 +559,6 @@ namespace arms_ros2_control::command
         e.last_measured = now;
 
         e.pose = transformToFrame(msg->pose, msg->header.frame_id);
-
-        if (markerSpec(id).always_live && e.visible)
-        {
-            pushPose(id, e.pose);
-            commit();
-        }
     }
 
     bool MarkerScene::refreshFromMeasured(MarkerId id)
@@ -598,6 +599,15 @@ namespace arms_ros2_control::command
     // 8. 双臂耦合跟随
     // =====================================================================
 
+    geometry_msgs::msg::Pose MarkerScene::computeCoupledPose(
+        const geometry_msgs::msg::Pose& old_moved,
+        const geometry_msgs::msg::Pose& old_follower,
+        const geometry_msgs::msg::Pose& new_moved)
+    {
+        return toPose(detail::followRelative(
+            toIsometry(old_moved), toIsometry(old_follower), toIsometry(new_moved)));
+    }
+
     void MarkerScene::followCoupled(MarkerId moved,
                                     const geometry_msgs::msg::Pose& old_moved,
                                     const geometry_msgs::msg::Pose& old_follower,
@@ -610,11 +620,8 @@ namespace arms_ros2_control::command
             return;
         }
 
-        const Eigen::Isometry3d new_follower = detail::followRelative(
-            toIsometry(old_moved), toIsometry(old_follower), toIsometry(new_moved));
-
         Entry& e = entry(follower);
-        e.pose = toPose(new_follower);
+        e.pose = computeCoupledPose(old_moved, old_follower, new_moved);
 
         if (server_ && interactive(follower, currentSnapshot()))
         {
@@ -675,13 +682,14 @@ namespace arms_ros2_control::command
     // =====================================================================
 
     void MarkerScene::watchBodyJointTarget(const std::string& body_controller,
-                                           std::function<bool()> enabled)
+                                           std::function<bool()> enabled,
+                                           std::function<void()> on_changed)
     {
         const std::string topic = body_controller + "/current_target_joint";
         body_joint_sub_ =
             node_->create_subscription<std_msgs::msg::Float64MultiArray>(
                 topic, 10,
-                [this, enabled = std::move(enabled)](
+                [this, enabled = std::move(enabled), on_changed = std::move(on_changed)](
                     const std_msgs::msg::Float64MultiArray::ConstSharedPtr msg)
                 {
                     if (!msg || (enabled && !enabled()))
@@ -697,7 +705,14 @@ namespace arms_ros2_control::command
                         return;
                     }
                     last_body_joint_targets_ = msg->data;
-                    refreshArmsFromMeasured();
+                    if (on_changed)
+                    {
+                        on_changed();
+                    }
+                    else
+                    {
+                        refreshArmsFromMeasured();
+                    }
                 });
         RCLCPP_INFO(node_->get_logger(),
                     "🕹️ 胸部关节目标订阅：%s（变化时刷新双臂显示）", topic.c_str());
