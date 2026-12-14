@@ -1,167 +1,189 @@
 # arms_ros2_control_msgs
 
-ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / action** 定义。按使用逻辑分类如下。
+ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / action** 定义。接口契约与运行机制统一说明于本文件；`.msg` / `.srv` / `.action` 定义文件内仅保留结构定义与最简分组标签。
+
+## 章节说明
+
+| 章节 | 说明 | 包含接口 |
+|------|------|----------|
+| [1. 遥操（Teleop）](#1-遥操teleop) | 手柄/键盘与事件总线（VR/脚踏/外骨骼）的输入指令及模式状态锁存机制 | `Inputs`, `TeleopMode`, `TeleopModeState` |
+| [2. 全身控制状态与计时（WBC）](#2-全身控制状态与计时wbc) | 全身/分体控制器的约束能力声明、模式状态反馈及 MPC 求解耗时 | `WbcCapability`, `WbcCurrentState`, `MpcTiming` |
+| [3. 笛卡尔轨迹（直线运动 / 圆弧）](#3-笛卡尔轨迹直线运动--圆弧) | 末端直线、圆弧、路径点序列的规划参数、坐标系及执行反馈接口 | `LinearMessage`, `CircleMessage`, `ExecuteLinear`, `ExecuteCircle`, `MovecUseIK`, `ExecutePath`, `CartesianPath` |
+| [4. 关节空间轨迹](#4-关节空间轨迹) | 关节多路点定义及 MoveJ 轨迹动作的时长分配、转接比例与调度规则 | `JointWaypoint`, `JointTrajectory` |
+| [5. 运动学求解](#5-运动学求解) | 正/逆运动学（FK / IK）求解器选择、输入输出约定与默认参数 | `KinematicsService` |
+| [6. 腰部姿态](#6-腰部姿态) | 腰部升降/位姿动作目标及状态错误码 | `WaistLiftingPose` |
 
 ---
 
 ## 1. 遥操（Teleop）
 
-两套并行契约（本阶段不合并）：
+系统提供两套并行的遥操接口契约：
 
-| 路径 | 修改（command） | 反馈（status） | 谁发反馈 |
-|------|-----------------|----------------|----------|
+| 路径 | 修改（command） | 反馈（status） | 反馈发布方 |
+|------|-----------------|----------------|------------|
 | 手柄 / 键盘 | `control_input`（`Inputs`）等 | `teleop_mode`（`TeleopMode`） | `joystick_teleop` / `keyboard_teleop` |
 | 事件总线（VR / 脚踏 / 外骨骼） | `teleop/controller_state`（`Int32` 事件码） | `teleop/mode_state`（`TeleopModeState`） | `VrSession`（ATM） |
 
-**分工**：改模式发修改链路；看当前模式只订反馈链路。灵巧手 / UI **不要**把 `teleop/controller_state` 当模式源。修改与反馈均为**相对话题**，落在机器人 namespace下（如 `/robot_a/teleop/...`），同场景多机互不串扰。
-
-> ATM 内所有遥操话题（VR 设备、光学 R0、镜像锁存、`teleop/mode_state` 反馈）均为**相对名**，跟随节点命名空间；多机部署时各机器人各自一个 ns 即可互不串扰。
+**职责与命名空间**：
+- 模式变更统一经「修改链路」触发；灵巧手、UI 等下游统一订阅「反馈链路」获取当前模式状态。
+- ATM 及遥操侧的修改、反馈、光学 R0、镜像锁存等话题均为**相对话题**，跟随所在节点的 ROS 命名空间（例如 `/robot_a/teleop/...`），支持多机独立部署与隔离。
 
 ### `Inputs`（msg）
 
-高频增量控制（如 topic `control_input`）。
+高频增量控制消息（如话题 `control_input`）。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `x`, `y`, `z` | `float32` | 位置增量 |
 | `roll`, `pitch`, `yaw` | `float32` | 姿态增量 |
-| `target` | `int32` | 目标臂：`1` 左臂，`2` 右臂 |
-| `hand_command` | `float32` | 夹爪：`NaN` 无命令；`0` 闭合 / `1` 张开；其它为 `0~1` 开合比例 |
+| `target` | `int32` | 目标臂：`1` 为左臂，`2` 为右臂 |
+| `hand_command` | `float32` | 夹爪指令：`NaN` 表示保持当前；`0` 闭合 / `1` 张开（`target_command`）；其余 `0~1` 浮点值表示开合比例（`target_percent`） |
 
 ### `TeleopMode`（msg）
 
-手柄 / 键盘遥操模式快照（topic `teleop_mode`）。建议 QoS：`Reliable` + `TransientLocal`；启动发一次，激活状态 / 模式 / 镜像 / 速度切换时再发。目标臂不在此消息中，请读 `Inputs.target`。
+手柄 / 键盘遥操模式快照（话题 `teleop_mode`）。建议 QoS 为 `Reliable` + `TransientLocal`：节点启动时发布初值，并在激活态、控制模式、镜像开关或速度档位变化时同步刷新。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `stamp` | `builtin_interfaces/Time` | 发布时间戳（`sec` + `nanosec`） |
-| `active` | `bool` | 是否激活：joystick 需右摇杆按下启用后才为 `true`；keyboard 始终为 `true` |
-| `control_mode` | `uint8` | `CONTROL_ARM=0` / `CONTROL_CHASSIS=1` |
+| `active` | `bool` | 遥操使能状态：joystick 需右摇杆按下激活后置 `true`；keyboard 始终为 `true` |
+| `control_mode` | `uint8` | `CONTROL_ARM=0`（控制末端）/ `CONTROL_CHASSIS=1`（控制底盘） |
 | `mirror_movement` | `bool` | 镜像开关 |
-| `speed_level` | `int32` | 档位：keyboard `1~10`；joystick `0`=LOW / `1`=HIGH |
+| `speed_level` | `int32` | 速度档位：keyboard 为 `1~10`；joystick 为 `0`（LOW）/ `1`（HIGH） |
 | `speed_scale` | `float32` | 实际速度倍率 |
 
-**分工**：界面用 `TeleopMode` 看手柄/键盘模式，用 `Inputs.target` 看当前目标臂。joystick 在底盘模式下可能暂停周期发 `Inputs`，界面应缓存最近一次 `target`。
+**消费约定**：UI 通过 `TeleopMode` 展示手柄/键盘工作模式，并结合 `Inputs.target` 获取当前目标臂。由于 joystick 在底盘模式下会暂停周期发送 `Inputs`，UI 端需缓存最近一次接收到的 `target`。
 
 ### `TeleopModeState`（msg）
 
-事件总线遥操模式锁存（topic `teleop/mode_state`，由 ATM 的 `VrSession`（`ModeReporter`）发布）。
-VR 面键、脚踏板、外骨骼等只向同命名空间下的 `teleop/controller_state` 发修改事件；
-状态变化后由本消息反馈「当前处于怎样的遥操模式」，与谁按下无关。
-
-建议 QoS：`Reliable` + `TransientLocal`；启动发一次，字段变化再发。
+事件总线遥操模式锁存（话题 `teleop/mode_state`，由 ATM 的 `VrSession` / `ModeReporter` 发布）。VR 面键、脚踏板、外骨骼等外设向同命名空间下的 `teleop/controller_state` 发送事件码；模式状态变更后，由本消息统一广播当前的遥操状态。建议 QoS 为 `Reliable` + `TransientLocal`，启动发布一次并在字段变化时更新。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `stamp` | `builtin_interfaces/Time` | 发布时间戳 |
-| `enabled` | `bool` | 事件总线遥操作是否已使能 |
-| `update_mode` | `bool` | 是否处于更新（TELEOP ON）模式 |
-| `chassis_mode` | `bool` | 是否处于底盘遥控模式 |
-| `yb_pause_semantics` | `bool` | 全身模式下 Y/B 是“暂停”还是“WBC 单臂禁用” |
-| `left_arm_paused` / `right_arm_paused` | `bool` | 左右臂是否暂停 |
-| `left_stick_plane` / `right_stick_plane` | `uint8` | 左右臂摇杆平面：`PLANE_XY` / `PLANE_Z_YAW` |
-| `body_stick_plane` | `uint8` | 腰部左摇杆平面 |
-| `body_right_stick_plane` | `uint8` | 腰部右摇杆平面（预留） |
-| `left_gripper_percent_mode` / `right_gripper_percent_mode` | `bool` | 夹爪是否处于比例模式 |
+| `enabled` | `bool` | 事件总线遥操使能状态 |
+| `update_mode` | `bool` | 跟踪状态：`true` 为更新（TELEOP ON，实时跟随）；`false` 为锁存（STORAGE） |
+| `chassis_mode` | `bool` | 控制对象：`true` 为底盘遥控（事件 20）；`false` 为末端摇杆 |
+| `yb_pause_semantics` | `bool` | `FULL_BODY` 拓扑下 Y/B 键语义：`false` 对应 WBC 单臂禁用/启用；`true` 对应遥操暂停/恢复 |
+| `left_arm_paused` / `right_arm_paused` | `bool` | 左右臂遥操暂停标志（独立于 WBC `arm_state`） |
+| `left_stick_plane` / `right_stick_plane` | `uint8` | 左右臂摇杆映射平面：`PLANE_XY=0` / `PLANE_Z_YAW=1` |
+| `body_stick_plane` | `uint8` | 腰部左摇杆平面：`0` 为 XY；`1` 为 X_ROLL（前后 + 横滚） |
+| `body_right_stick_plane` | `uint8` | 腰部右摇杆平面（预留）：`0` 为 Z_YAW（升降 + 偏航）；`1` 为 PITCH_YAW |
+| `left_gripper_percent_mode` / `right_gripper_percent_mode` | `bool` | 夹爪控制模式：`true` 为比例模式；`false` 为开关模式 |
 | `mirror_movement` | `bool` | 镜像开关 |
-| `mirror_profile` | `uint8` | `MIRROR_PROFILE_A` / `MIRROR_PROFILE_B` |
-| `topology` | `uint8` | `TOPOLOGY_UNKNOWN` / `TOPOLOGY_SPLIT_BODY` / `TOPOLOGY_FULL_BODY` |
+| `mirror_profile` | `uint8` | 镜像映射方案：`MIRROR_PROFILE_A=0` / `MIRROR_PROFILE_B=1`（当 `mirror_movement=true` 时生效） |
+| `topology` | `uint8` | 控制拓扑（由 ATM 依据当前活跃控制器判定）：`TOPOLOGY_UNKNOWN=0` / `TOPOLOGY_SPLIT_BODY=1` / `TOPOLOGY_FULL_BODY=2` |
 
-**消费约定**：灵巧手 / DualHand / UI 订同机器人命名空间下的 `teleop/mode_state`。
-镜像读 `mirror_movement`；按需再读暂停、夹爪模式、`update_mode`、`topology`。
-夹爪开合/比例命令仍走 `*/target_command` / `*/target_percent`，不由本消息下发。
-不要把 `teleop/controller_state` 当模式源；WBC 约束（身体锁 / 臂使能等）请读
-`WbcCurrentState`。
+**消费约定**：灵巧手、DualHand 与 UI 均订阅同命名空间下的 `teleop/mode_state`，按需读取 `mirror_movement`、暂停标志、夹爪模式、`update_mode` 与 `topology`。夹爪的具体控制仍由 `*/target_command` / `*/target_percent` 话题承载，全身约束状态由 `WbcCurrentState` 提供。
 
 ---
 
-## 2. 全身控制状态（WBC）
+## 2. 全身控制状态与计时（WBC）
 
-`ocs2_wbc_controller` 能力与当前约束状态。
+描述 `ocs2_wbc_controller` 的能力声明、当前约束模式及求解耗时。分体控制器 `ocs2_arm_controller` 同样在 `~/wbc_capabilities` 与 `~/current_state` 上复用 `WbcCapability` / `WbcCurrentState`，用于上报 `has_home_joint_reference`、`has_bimanual_coupling`、`bimanual_state` 与 `home_joint_reference_enabled`。
 
 ### `WbcCapability`（msg）
 
-控制器具备哪些约束功能。
+控制器配置并具备的约束能力集合。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `has_mobile_base` | `bool` | 移动底盘 |
-| `has_body_relative_constraint` | `bool` | 身体相对约束 |
-| `has_waist_lock` | `bool` | 腰部锁定 |
-| `has_head_coupling` | `bool` | 头部耦合 |
-| `has_custom_joint_lock` | `bool` | 自定义关节锁定 |
-| `has_bimanual_coupling` | `bool` | 双臂耦合 |
-| `body_tracking_ee_enabled` | `bool` | 身体跟踪末端是否启用 |
-| `head_tracking_ee_enabled` | `bool` | Head 6D 跟踪是否启用 |
-| `head_midpoint_gaze_enabled` | `bool` | 双手末端中点注视能力 |
-| `has_home_joint_reference` | `bool` | HOME 关节参考约束 |
-| `base_tracking_enabled` | `bool` | 底盘平面跟随能力（移动底盘且外部世界 TF 可用） |
+| `has_mobile_base` | `bool` | 移动底盘规划可用 |
+| `has_body_relative_constraint` | `bool` | 身体相对约束可用 |
+| `has_waist_lock` | `bool` | 腰部关节锁定可用 |
+| `has_head_coupling` | `bool` | 头腰耦合可用 |
+| `has_custom_joint_lock` | `bool` | 自定义关节锁定可用 |
+| `has_bimanual_coupling` | `bool` | 双臂耦合可用 |
+| `body_tracking_ee_enabled` | `bool` | 身体 6D 末端跟踪已启用 |
+| `head_tracking_ee_enabled` | `bool` | 头部 6D 跟踪已启用 |
+| `head_midpoint_gaze_enabled` | `bool` | 双手末端中点注视已配置 |
+| `has_home_joint_reference` | `bool` | HOME 关节参考软约束可用 |
+| `base_tracking_enabled` | `bool` | 底盘平面跟随可用（具备移动底盘且外部 `world->base` TF 就绪） |
 
 ### `WbcCurrentState`（msg）
 
-当前约束模式（常量 + 状态字段）。
+控制器当前的实时约束模式。
 
-| 字段 | 类型 | 取值 |
-|------|------|------|
-| `base_state` | `uint8` | `BASE_LOCKED=0` / `BASE_UNLOCKED=1` / `BASE_TRACKING=2` |
-| `body_state` | `uint8` | `BODY_FREE=0` / `VERTICAL=1` / `TRACKING=2` / `LOCKED=3` / `CUSTOM_LOCKED=5`（4 为旧锁头值，不再发布） |
+| 字段 | 类型 | 取值与语义 |
+|------|------|------------|
+| `base_state` | `uint8` | `BASE_LOCKED=0`（底盘速度输入约束为 0）/ `BASE_UNLOCKED=1`（MPC 自由变量，无显式位姿目标）/ `BASE_TRACKING=2`（跟踪平面 `base_target` 的 `x, y, yaw`） |
+| `body_state` | `uint8` | `BODY_FREE=0` / `BODY_VERTICAL=1` / `BODY_TRACKING=2` / `BODY_LOCKED=3` / `BODY_CUSTOM_LOCKED=5` |
 | `bimanual_state` | `uint8` | `BIMANUAL_INDEPENDENT=0` / `BIMANUAL_COUPLED=1` |
 | `left_arm_state` / `right_arm_state` | `uint8` | `ARM_DISABLED=0` / `ARM_ENABLED=1` |
-| `home_joint_reference_enabled` | `bool` | HOME 关节参考约束是否打开 |
+| `home_joint_reference_enabled` | `bool` | HOME 关节参考约束开关状态 |
+| `head_state` | `uint8` | 独立头部任务：`HEAD_DISABLED=0`（禁用）/ `HEAD_TRACKING=1`（6D 追踪）/ `HEAD_GAZE=2`（注视双手末端中点）/ `HEAD_FORWARD=3`（头腰联动朝前及腰部约束） |
+| `head_midpoint_gaze_active` | `bool` | 中点注视任务激活态标志 |
+
+**模式交互与编码机制**：
+- `body_state` 始终上报用户选定的身体模式。进入 `HEAD_FORWARD`（朝前）时，头腰联动约束会临时接管身体约束，退出后恢复原身体模式；期间 RViz 面板保持身体下拉框禁用并隐藏身体 marker。
+- `head_midpoint_gaze_active` 仅反映 `HEAD_GAZE` 约束任务的激活状态，与 `body_state` 相互独立，在切换至其它头部模式或执行 `HEAD_DISABLE` 时清除。
+- 为容纳四态头部模式与底盘跟随位，OCS2 的 `ModeSchedule.mode_sequence` 与 `MpcObservation.mode` 采用 `uint16` 编码。
+
+### `MpcTiming`（msg）
+
+最近一次 MPC 求解耗时与配置的请求周期（单位：微秒 `μs`）。
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `solve_us` | `int64` | 最近一次 MPC 求解耗时（微秒） |
+| `period_us` | `int64` | 配置的 MPC 周期（微秒） |
 
 ---
 
 ## 3. 笛卡尔轨迹（直线运动 / 圆弧）
 
-末端空间规划与执行：消息描述目标，服务同步下发，action 带进度反馈。
+末端空间规划与执行：参数消息描述运动目标与约束，服务接口提供同步调用，动作（Action）接口提供实时进度反馈。
 
 ### 参数消息
 
-#### `LinearMessage`（msg）— 直线
+#### `LinearMessage`（msg）— 直线轨迹
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `endpoint` | `geometry_msgs/Pose` | 直线终点 |
-| `right_endpoint` | `geometry_msgs/Pose` | 双臂右臂终点 |
-| `max_linear_*` / `max_angular_*` | `float64` | 线/角速度、加速度、jerk 上限 |
-| `duration` | `float64` | 时间模式下运动时长 |
-| `time_mode` | `bool` | `true` 时间模式；`false` 参数约束 |
-| `frame_id` | `string` | 坐标系 |
-| `arm_name` | `string` | `"left"` / `"right"` / `"both"` |
-| `ik_type` | `string` | `"BFGS"` / `"DLS"` / `"AUTO"` |
+| `endpoint` | `geometry_msgs/Pose` | 直线终点（单臂或双臂左臂） |
+| `right_endpoint` | `geometry_msgs/Pose` | 双臂模式下右臂直线终点 |
+| `max_linear_*` / `max_angular_*` | `float64` | 线运动约束（`m/s`, `m/s²`, `m/s³`）/ 角运动约束（`rad/s`, `rad/s²`, `rad/s³`） |
+| `duration` | `float64` | 时间模式下的运动总时长（秒） |
+| `time_mode` | `bool` | `true` 为时间模式；`false` 为参数约束模式 |
+| `frame_id` | `string` | 目标参考坐标系 ID |
+| `arm_name` | `string` | 目标机械臂：`"left"` / `"right"` / `"both"` |
+| `ik_type` | `string` | IK 求解类型：`"BFGS"` / `"DLS"` / `"AUTO"` |
 
-#### `CircleMessage`（msg）— 圆弧
+#### `CircleMessage`（msg）— 圆弧轨迹
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `midpoint` / `endpoint`（及 `right_*`） | `geometry_msgs/Pose` | 三点法 |
-| `center` / `axis` / `rotate_angle`（及 `right_*`） | Point / Vector3 / float64 | 参数法 |
-| `max_linear_*` / `max_angular_*` | `float64` | 运动约束 |
-| `duration` | `float64` | 时间模式时长 |
-| `use_three_point_method` | `bool` | `true` 三点法；`false` 参数法 |
-| `use_slerp_for_orientation` | `bool` | 姿态球面插值 |
-| `time_mode` | `bool` | 时间模式 / 参数约束 |
-| `frame_id` / `arm_name` / `ik_type` | `string` | 同直线；`ik_type` 另含 `"SDK"` |
+| `midpoint` / `endpoint`（及 `right_*`） | `geometry_msgs/Pose` | 三点法参数：起点由机器人当前位置确定，消息提供中间点与终点 |
+| `center` / `axis` / `rotate_angle`（及 `right_*`） | `Point` / `Vector3` / `float64` | 参数法参数：圆心位置、旋转轴单位向量与旋转角度（弧度） |
+| `max_linear_*` / `max_angular_*` | `float64` | 线/角运动约束（同直线，单位 `m/s*` / `rad/s*`） |
+| `duration` | `float64` | 时间模式下的运动总时长（秒） |
+| `use_three_point_method` | `bool` | `true` 为三点法；`false` 为参数法 |
+| `use_slerp_for_orientation` | `bool` | 姿态插值：`true` 为球面插值（SLERP）；`false` 为线性插值 |
+| `time_mode` | `bool` | `true` 为时间模式；`false` 为参数约束模式 |
+| `frame_id` / `arm_name` / `ik_type` | `string` | 含义同 `LinearMessage`，其中 `ik_type` 另支持 `"SDK"` |
 
 ### 执行接口
 
-| 接口 | 类型 | 请求 / Goal | 结果要点 |
-|------|------|-------------|----------|
+| 接口 | 类型 | 请求 / Goal | 结果与反馈要点 |
+|------|------|-------------|----------------|
 | `ExecuteLinear` | srv | `LinearMessage` | `success`, `message`, `estimated_duration` |
-| `ExecuteLinear` | action | `LinearMessage` | 另含 `actual_duration`；反馈 `progress` / 时间 |
+| `ExecuteLinear` | action | `LinearMessage` | 结果另含 `actual_duration`；反馈 `progress`, `elapsed_time`, `remaining_time` |
 | `ExecuteCircle` | srv | `CircleMessage` | `success`, `message`, `estimated_duration` |
-| `MovecUseIK` | srv / action | `CircleMessage` | srv 同圆；action 另含实际时长与进度反馈 |
+| `MovecUseIK` | srv / action | `CircleMessage` | srv 返回预估时长；action 另含 `actual_duration` 及实时进度反馈 |
 
-**共享话题（非 action）**：`left_target/stamped` / `right_target/stamped`（`geometry_msgs/PoseStamped`）以及 `dual_target/stamped`（`nav_msgs/Path`）由控制器内 **唯一** 的 `PoseBasedReferenceManager` 订阅（共用其 TF buffer）。**OCS2** 下做笛卡尔 MoveL；**MOVEJ** 仅在 `ocs2_arm_controller`（且编译了 `lina_planning`）时转给 `StateMoveJ`，内部转成 `LinearMessage` 再走与 `execute_linear` 相同的 `startLinearTrajectory`（lina MoveL + 逐点 IK）。`ocs2_wbc_controller` 的 MOVEJ 不消费 stamped，ATM 也不显示可拖手臂 marker。vel/acc/jerk 留空时用控制器 `cartesian_defaults`。无 `lina_planning` 时 MOVEJ 侧为 no-op。RViz Joint 面板 MOVEJ 不发 stamped，只发关节数组。
+**共享位姿话题路由机制**：`left_target/stamped`、`right_target/stamped`（`PoseStamped`）及 `dual_target/stamped`（`nav_msgs/Path`）由控制器内唯一的 `PoseBasedReferenceManager` 订阅并复用同一份 TF buffer：
+- **OCS2 模式下**：作为笛卡尔 MoveL 目标轨迹执行。
+- **MOVEJ 模式下（分体 `ocs2_arm_controller` 且启用 `lina_planning`）**：自动转换为 `LinearMessage` 并委托 `StateMoveJ::startLinearTrajectory` 执行（lina MoveL + 逐点 IK）；若速度/加速度/加加速度留空则采用控制器的 `cartesian_defaults`。
+- **MOVEJ 其它场景**：`ocs2_wbc_controller` 与 RViz Joint 面板直接走关节空间控制（ATM 在该模式下隐藏可拖手臂 marker；未编译 `lina_planning` 时，MOVEJ 侧对 stamped 话题保持空闲）。
 
 ### 路径点序列
 
-按 `nav_msgs/Path` 下发笛卡尔路径（非单段直线/圆弧参数）。
+按 `nav_msgs/Path` 下发连续笛卡尔路径：
 
 | 接口 | 类型 | 请求要点 | 响应要点 |
 |------|------|----------|----------|
-| `ExecutePath` | srv | 左右臂 `Path` + `trajectory_duration` | `success`, `message`, `estimated_duration` |
-| `CartesianPath` | srv | 左右 `Path` + `duration` | 同上 |
+| `ExecutePath` | srv | `left_arm_path`（基于 base frame）、`right_arm_path`（双臂模式下有效）、`trajectory_duration`（秒；设为 `0` 时使用参数默认值） | `success`, `message`, `estimated_duration`（实际生效的轨迹时长） |
+| `CartesianPath` | srv | `left_trajectory`, `right_trajectory`, `duration` | `success`, `message`, `estimated_duration` |
 
 ---
 
@@ -169,30 +191,31 @@ VR 面键、脚踏板、外骨骼等只向同命名空间下的 `teleop/controll
 
 ### `JointWaypoint`（msg）
 
-单路点（movej / speedj）。
+单个关节路点描述（用于 MoveJ / SpeedJ）。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `position` | `float64[]` | 目标关节位置 |
-| `velocity` | `float64[]` | 关节速度 |
-| `blend_ratio_percent` | `float64` | 显式启用时的转接比例 `0~1` |
-| `max_velocity` / `max_acceleration` / `max_jerk` | `float64[]` | 规划上限；空或长度不匹配时，控制器用 `movej_max_velocity` / `movej_max_acceleration` / `movej_max_jerk`（默认 2.0 / 4.0 / 20.0，与 lina 关节默认一致） |
-| `time_from_start` | `builtin_interfaces/Duration` | 从真实轨迹起点到该目标的累计到达时间；全零表示未指定 |
+| `position` | `float64[]` | 目标关节位置（MoveJ） |
+| `velocity` | `float64[]` | 目标关节速度（SpeedJ） |
+| `blend_ratio_percent` | `float64` | 显式启用时的多段平滑转接比例，范围 `[0, 1]` |
+| `max_velocity` / `max_acceleration` / `max_jerk` | `float64[]` | 各关节规划上限；字段为空或长度不匹配时回退至控制器参数 `movej_max_velocity` / `movej_max_acceleration` / `movej_max_jerk`（默认 `2.0` / `4.0` / `20.0`） |
+| `time_from_start` | `builtin_interfaces/Duration` | 自真实轨迹起点起的累计到达时间；全零表示未指定；指定值须非负且非递减（相邻相同时间仅允许相同关节位置并自动跳过，正时间增量伴随零位移则执行定时停留） |
 
-### 执行接口
+### `JointTrajectory`（action）
 
-| 接口 | 类型 | 请求 / Goal | 结果要点 |
-|------|------|-------------|----------|
-| `JointTrajectory` | action | `joint_names` + `JointWaypoint[]` + `time_mode` + `movej_trajectory_duration` | 另含 `actual_duration`；反馈进度与时间 |
+| 部分 | 字段 | 说明 |
+|------|------|------|
+| Goal | `joint_names`, `waypoints` | 关节名列表与 `JointWaypoint[]` 路点序列 |
+| Goal | `use_waypoint_blend_ratio` | 转接比例来源：`false`（默认）在规划开始时读取控制器 `movej_trajectory_blend_ratio` 快照；`true` 采用各路点的 `blend_ratio_percent`（含显式设为 `0` 以关闭转接） |
+| Goal | `time_mode` | `true` 启用定时轨迹；`false` 启用参数约束模式（仅 DOUBLES 规划器） |
+| Goal | `movej_trajectory_duration` | 总时长（秒，`0` 表示未指定）；正值会持久写入控制器 `movej_trajectory_duration` 参数 |
+| Result | `success`, `message`, `planned_duration`, `actual_duration` | 执行结果与规划/实际耗时 |
+| Feedback | `progress`, `elapsed_time`, `remaining_time` | 执行进度、已耗时与剩余时间 |
 
-`time_mode` 和 `movej_trajectory_duration` 现在位于 Goal 层。时间模式需显式设为 true：
-总时长为正且路点时间全零时统一分配段时间，并持久更新控制器
-`movej_trajectory_duration`；仅提供非负且非递减的累计时间时按差值规划，不改参数。
-两者皆空则沿用控制器总时长，两者同时提供则拒绝。
-累计时间相同只允许相同位置并跳过；正时间零位移执行定时停留。
-约束模式仅支持 DOUBLES，所有时间必须未提供（零值）。
-旧 JointTrajectory Service 类型和公共实现已删除。旧路点字段不兼容，须重新构建所有依赖并迁移客户端。
-
+**规划调度规则**：
+- **定时模式（`time_mode=true`）**：总时长 `movej_trajectory_duration` 与逐点非零 `time_from_start` 二选一指定。仅提供正的总时长时统一分配各段时长并持久化更新参数；仅提供有效累计时间时直接按时间差规划且保持参数原值；两者均留空则沿用控制器当前总时长。
+- **约束模式（`time_mode=false`）**：由 DOUBLES 规划器根据速度/加速度/加加速度上限自动规划，各路点 `time_from_start` 保持全零。
+- **平滑转接规则**：启用逐点 `use_waypoint_blend_ratio=true` 仅对本次轨迹生效，同时保持控制器 ROS 参数不变；转接平滑仅在 DOUBLES 规划器的非停留边界启用，`linear` 与 `tanh` 规划器保持点到点直通。客户端如需保留显式转接比例（包括零），应将 `use_waypoint_blend_ratio` 设为 `true`。
 
 ---
 
@@ -200,11 +223,19 @@ VR 面键、脚踏板、外骨骼等只向同命名空间下的 `teleop/controll
 
 ### `KinematicsService`（srv）
 
-正/逆运动学（FK / IK）。
+正运动学（FK）与逆运动学（IK）同步求解服务。
 
-**请求**：`operation_type`（`"fk"` / `"ik"`）、`arm_type`（`"left"` / `"right"` / `"both"`）、`solver_type`（`"dls"` / `"bfgs"` / `"auto"`）、`joint_angles`、`target_poses`，以及迭代/容差等 IK 参数。
-
-**响应**：`success`、`message`、`result_poses` / `result_joint_angles`，以及求解器名、迭代次数、误差、耗时、是否超工作空间等。
+| 部分 | 字段 | 类型 | 说明 |
+|------|------|------|------|
+| Request | `operation_type` | `string` | `"fk"`（正运动学）或 `"ik"`（逆运动学） |
+| Request | `arm_type` | `string` | `"left"` / `"right"` / `"both"` |
+| Request | `solver_type` | `string` | `"dls"`（阻尼最小二乘）/ `"bfgs"`（BFGS 优化）/ `"auto"`（默认，优先自动选择并支持失败回退） |
+| Request | `joint_angles` | `float64[]` | FK 输入关节角或 IK 初始猜测（单臂 7 关节，双臂 14 关节：左 7 + 右 7） |
+| Request | `target_poses` | `geometry_msgs/Pose[]` | IK 目标位姿（单臂 1 个，双臂 2 个：左、右） |
+| Request | `max_iterations` / `tolerance` / `dls_damping` / `enable_random_restart` | `int32` / `float64` / `bool` | IK 求解参数（默认：`100` / `1e-6` / `0.01` / `false`） |
+| Response | `success`, `message` | `bool` / `string` | 求解状态与说明 |
+| Response | `result_poses` / `result_joint_angles` | `Pose[]` / `float64[]` | FK 输出位姿（单臂 1 / 双臂 2）或 IK 输出关节角 |
+| Response | `used_solver`, `iterations`, `final_error`, `computation_time_ms`, `is_out_of_range`, `additional_info` | `string` / `int32` / `float64` / `bool` | 实际求解器、迭代次数、最终误差、耗时（ms）、工作空间越界标志及附加信息 |
 
 ---
 
@@ -216,36 +247,7 @@ VR 面键、脚踏板、外骨骼等只向同命名空间下的 `teleop/controll
 |------|------|------|
 | Goal | `mode` | `MODE_ABSOLUTE=0` / `MODE_RELATIVE=1` |
 | Goal | `x`, `z`, `phi` | 目标腰部位姿参数 |
-| Result | `reachable`, `success`, `error_code`, … | 含规划结果与错误码 |
+| Result | `reachable`, `success`, `planned_x`, `planned_z`, `planned_phi`, `message`, `error_code` | 含可达性、规划位姿与错误码 |
 | Feedback | `progress` | 执行进度 |
 
-错误码常量：`ERROR_NONE`、`INVALID_MODE`、`CONTROLLER_NOT_READY`、`UNREACHABLE`、`RUNTIME_FAILED`、`CANCELED`。
-
----
-
-## 依赖
-
-- `builtin_interfaces`（`TeleopMode.stamp` / `TeleopModeState.stamp`）
-- `std_msgs`
-- `geometry_msgs`
-- `nav_msgs`
-
-### 头部模式
-
-`WbcCurrentState.head_state`：`HEAD_DISABLED=0`（禁用）、`HEAD_TRACKING=1`（追踪）、`HEAD_GAZE=2`（注视双手末端中点）、`HEAD_FORWARD=3`（原锁头的头腰联动及腰部约束）。
-
-`body_state` 回报选择的身体模式。朝前期间由原锁头约束覆盖身体模式；退出朝前后恢复该身体选择。面板在朝前期间禁用身体下拉框，身体 marker 同时隐藏。身体模式不再提供「锁头」。
-
-`WbcCapability.head_midpoint_gaze_enabled` 表示已配置中点注视能力。`head_midpoint_gaze_active` 仅在 `HEAD_GAZE` 生效时为真，与身体自定义模式无关；该字段表示任务激活，不保证已对准或目标可达。`HEAD_DISABLE` 也会停止注视。
-
-消息升级后须重新构建并统一重启发布端和订阅端；OCS2 的 `ModeSchedule.mode_sequence` 和 `MpcObservation.mode` 已扩为 `uint16`，以容纳四种头部状态。
-
-### Action 路点转接默认值
-
-`JointTrajectory.Goal.use_waypoint_blend_ratio=false`（默认）时，在实际开始规划时读取控制器
-`movej_trajectory_blend_ratio`，作为本次轨迹的默认值。为 `true` 时使用各路点的
-`blend_ratio_percent`（范围 `[0, 1]`），其中 `0` 显式关闭转接。
-逐点覆盖不修改 ROS 参数；该规则与总时长/逐点累计时间选择无关。
-只有 DOUBLES 使用转接比例，linear/tanh 不使用；停留边界不转接。
-旧客户端若需保留显式比例（包括零），必须在 Goal 上设置新布尔字段为 `true`。
-消息定义发生变化，需重建消息包、公共库及相关控制器/客户端，并重启并重新 source 工作空间。
+错误码常量：`ERROR_NONE=0`、`INVALID_MODE=1`、`CONTROLLER_NOT_READY=2`、`UNREACHABLE=3`、`RUNTIME_FAILED=4`、`CANCELED=5`。
