@@ -1,12 +1,3 @@
-//
-// arms_target_manager 节点入口。
-//
-// 只做装配：装载参数 → 创建目标发布器 → 按固定顺序构造各模块并注入
-// FSM / WBC / current_pose 回调 → spin。任何业务判断都不应写在这里。
-//
-// 参数声明、单位换算与合法性检查在 src/NodeParams.{h,cpp}；
-// 头部 marker 参数是例外，仍由 MarkerScene 在构造期声明。
-//
 #include <memory>
 
 #include <rclcpp/rclcpp.hpp>
@@ -23,12 +14,9 @@ using namespace arms_ros2_control::command;
 
 namespace
 {
-    /** 目标类话题的发送队列长度：只关心最新目标。 */
     constexpr int kTargetQueueSize = 1;
-    /** 手柄/键盘输入队列长度。 */
     constexpr int kControlInputQueueSize = 10;
 
-    /** 预创建的目标发布器集合，交给 ArmsTargetManager 注入 TargetRouter。 */
     struct TargetPublishers
     {
         rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr left_target;
@@ -37,12 +25,6 @@ namespace
         rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr right_target_stamped;
     };
 
-    /**
-     * @brief 创建目标发布器；单臂模式下不广告右臂话题
-     * @param node 节点
-     * @param dual_arm 是否双臂
-     * @return 发布器集合
-     */
     TargetPublishers createTargetPublishers(const rclcpp::Node::SharedPtr& node,
                                             const bool dual_arm)
     {
@@ -62,10 +44,6 @@ namespace
         return publishers;
     }
 
-    /**
-     * 装配结构：统一持有全部模块与订阅的所有权。
-     * 回调只持有 weak_ptr，模块析构后不会留下悬空引用。
-     */
     struct Assembly
     {
         std::shared_ptr<ArmsTargetManager> target_manager;
@@ -75,17 +53,7 @@ namespace
             control_subscription;
     };
 
-    /**
-     * @brief 按固定顺序装配全部模块
-     *
-     * 顺序不能随意调整：目标发布器先建、目标管理器先初始化，
-     * 之后才注入 FSM / WBC 客户端与实测位姿回调（实测位姿注册时会立即回放一帧）。
-     *
-     * @param node 节点
-     * @param params 入口参数
-     * @param publishers 目标发布器
-     * @return 装配结果
-     */
+    // 按“发布器 -> 目标管理器 -> 控制输入/VR 处理器”顺序装配模块。
     Assembly buildAssembly(const rclcpp::Node::SharedPtr& node,
                            const NodeParams& params,
                            const TargetPublishers& publishers)
@@ -121,11 +89,6 @@ namespace
                     }
                 });
 
-        // FSM 与 WBC 模式各自订阅自己的状态话题，不再有独立的客户端对象：
-        //   门面（marker 显示）读 fsm_state + current_state；
-        //   VR 装配根读 fsm_state + current_state + wbc_capabilities，并持有
-        //   fsm_command / mode_command 两个出口。话题名与 QoS 见 core/StateTopics.h。
-
         if (!params.vr.enable_vr)
         {
             return assembly;
@@ -136,8 +99,7 @@ namespace
             params.vr.thumbstick_linear_scale, params.vr.thumbstick_angular_scale,
             params.vr.pose_scale, params.vr.vr_follow_frame,
             params.vr.absolute_options);
-        // 实测位姿经目标管理器已有的订阅转发给 VR；注册即回放最近一帧。
-        // WBC 模式状态由 VR 装配根自己订阅，不经过门面缓存。
+        // 注册实测位姿转发回调（注册时会立即回放最近一帧）。
         std::weak_ptr<VrTeleopHandler> vr_weak = assembly.vr_handler;
         assembly.target_manager->setCurrentPoseCallback(
             "left",
@@ -160,7 +122,7 @@ namespace
                     }
                 });
         }
-        // 胸部实测位姿：全身接管渐入以实测位姿为锚点，避免带底盘时从旧目标飞过来。
+        // 胸部实测位姿用于全身跟踪接管渐入的初始锚点。
         assembly.target_manager->setCurrentPoseCallback(
             "body",
             [vr_weak](const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg)
@@ -175,10 +137,6 @@ namespace
     }
 } // namespace
 
-/**
- * @brief 节点入口：装载参数、装配模块并进入 spin
- * @return 0 正常退出；1 启动过程抛异常
- */
 int main(int argc, char** argv)
 {
     rclcpp::init(argc, argv);

@@ -1,15 +1,3 @@
-//
-// test_vr_math.cpp - VR 纯计算与模式规则的单元测试。
-//
-// 覆盖范围（不需要 ROS，毫秒级）：
-//   * 相对映射：无镜像 / 方案 A / 方案 B，以及手柄基准姿态参与局部化的方式；
-//   * 摇杆累积：XY 与 Z/Yaw 两个平面、符号约定；
-//   * 摇杆偏移叠加：偏移必须按手柄基准朝向旋到世界系；
-//   * 模式规则表：每种模式允许的动作集合（按键手感的第一道闸门）；
-//   * 目标台账：记录/失效/冻结追赶平滑。
-//
-// 这些期望值就是“行为基线”。改实现前先确认这里是否应该一起改。
-//
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -228,7 +216,7 @@ TEST(ModeRules, WholeBodyDropsChassisAndLocalOnlyActions)
     EXPECT_TRUE(allowed.has(Action::WholeBodyToggle));
     EXPECT_TRUE(allowed.has(Action::FsmNext));
     EXPECT_TRUE(allowed.has(Action::HandSwitchLeft));
-    // 全身模式不允许：底盘遥控、更新/存储、镜像、身体模式、Y/B 语义
+    // 全身模式仅包含全身专属与通用动作，排除底盘遥控/更新/镜像等普通模式动作。
     EXPECT_FALSE(allowed.has(Action::ChassisToggle));
     EXPECT_FALSE(allowed.has(Action::UpdateToggle));
     EXPECT_FALSE(allowed.has(Action::MirrorToggle));

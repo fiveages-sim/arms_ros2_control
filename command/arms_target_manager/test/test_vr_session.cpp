@@ -1,15 +1,3 @@
-//
-// test_vr_session.cpp - 会话层状态机测试。
-//
-// 覆盖范围（真实 ROS 节点 + 假控制器，不需要 TF / marker / 真实硬件）：
-//   * 模式锁存：未使能 → 存储 → 更新，以及镜像/方案切换把状态打回存储；
-//   * 全身会话：缺骨架拒绝进入、进入时下发的命令、全部跟踪开关、自动退出；
-//   * WBC 请求：确认 + 摇杆回中才解除、2 s 超时、耦合时的拒绝条件、底盘三态；
-//   * 单臂相位：暂停/恢复、WBC 禁用抑制、Y/B 语义转换；
-//   * 握把短按：切摇杆平面（含镜像）。
-//
-// 这些用例锁的是“状态迁移”这一层的行为；目标位姿的数值由 test_vr_teleop 覆盖。
-//
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -32,8 +20,7 @@
 
 #include "vr_test_env.h"
 
-// Zenoh 的 atexit 钩子会在进程退出时再次调用 rmw API，此时 Tokio 线程局部存储
-// 已销毁，钩子内部 panic 并 abort。必须在 main 返回前显式 shutdown。
+// 显式 shutdown 以避免 Zenoh RMW atexit 钩子触发 abort。
 [[maybe_unused]] const int kRosShutdownGuard =
     vr_test::registerRosShutdownGuard();
 
@@ -48,31 +35,17 @@ namespace
     constexpr int32_t kOcs2 = 3;
     constexpr int32_t kHold = 2;
 
-    /**
-     * @brief 惰性初始化 rclcpp
-     *
-     * 不用自定义 main（ament_add_gtest 会链接 gtest_main）；退出前由
-     * vr_test::RosShutdownGuard 统一 shutdown。
-     */
     void ensureRosInitialized()
     {
         vr_test::ensureRosInitialized();
     }
 
-    /** 建一个测试用节点（context 只初始化一次）。 */
     rclcpp::Node::SharedPtr makeNode()
     {
         ensureRosInitialized();
         return rclcpp::Node::make_shared("vr_session_test");
     }
 
-    /**
-     * @brief 会话层测试台
-     *
-     * 直接驱动会话的状态入口（setFsmState / onWbcState / onCapability），
-     * 拓扑、缺骨架、命令出口都用可替换的回调注入，因此用例之间互不影响。
-     * 命令出口仍走真实话题：会话自己发 mode_command，这里订阅回来断言。
-     */
     class SessionHarness
     {
     public:
@@ -639,12 +612,7 @@ TEST(VrSession, YbConversionIsRejectedWhileWbcRequestPending)
     EXPECT_FALSE(harness.session_->ybPauseSemantics());
 }
 
-/**
- * 语义锁存与 OCS2 无关：用户经常在进入 OCS2 之前就先配好。
- *
- * 之前的实现要求 OCS2，普通模式下按 16 会被静默拒绝，于是 Y/B 永远停在
- * 默认的「WBC 单臂禁用」语义上——这就是「语义切换不起作用」的现象。
- */
+/** 语义锁存在进入 OCS2 前即可配置，无需当前处于 OCS2。 */
 TEST(VrSession, YbSemanticsTogglesOutsideOcs2)
 {
     SessionHarness harness;
@@ -665,7 +633,7 @@ TEST(VrSession, YbSemanticsTogglesOutsideOcs2)
     EXPECT_FALSE(harness.session_->ybPauseSemantics());
 }
 
-/** 「VR 暂停」语义下，普通模式的 Y/B 不再碰控制器单臂使能。 */
+/** 「VR 暂停」语义下，普通模式的 Y/B 仅切换 VR 暂停而不发送单臂禁用命令。 */
 TEST(VrSession, YbPauseSemanticsMakesNormalModeTogglePauseVr)
 {
     SessionHarness harness;

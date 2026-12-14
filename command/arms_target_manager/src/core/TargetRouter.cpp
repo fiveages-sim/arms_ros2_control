@@ -1,16 +1,3 @@
-//
-// TargetRouter 实现：换算 → 仲裁 → 发送 → 显示。
-//
-// 关键点：
-//   * submit() 的顺序不可颠倒：先换算到控制系数值，再查合法性，
-//     再申请控制权，最后才发布或只写预览；
-//   * 100 ms 定时器只负责回收过期控制权，不打印状态日志；
-//     需要状态时调用 status() 取快照；
-//   * dual 聚合只在这里做，别处不要再拼 Path。
-//
-// 注意：
-//   这里只应出现“通用规则”，任何与 VR / 全身模式相关的判断都不该写进来。
-//
 #include "arms_target_manager/core/TargetRouter.h"
 
 #include <algorithm>
@@ -28,9 +15,6 @@ namespace arms_ros2_control::command
             "head_current_target", "body_current_target", "base_current_target"};
     } // namespace
 
-    /**
-     * @brief 构造路由：只存配置，不建任何 ROS 资源（由 start() 负责）。
-     */
     TargetRouter::TargetRouter(
         rclcpp::Node::SharedPtr node,
         std::shared_ptr<tf2_ros::Buffer> tf_buffer,
@@ -104,7 +88,7 @@ namespace arms_ros2_control::command
                 });
         }
 
-        // 只负责清理过期控制权，不再打印状态日志。
+        // 定期回收过期租约。
         expiry_timer_ = node_->create_wall_timer(
             std::chrono::milliseconds(100),
             [this]()
@@ -119,12 +103,6 @@ namespace arms_ros2_control::command
             config_.dual_arm ? "true" : "false");
     }
 
-    /**
-     * @brief 提交一个目标意图
-     *
-     * 顺序不可颠倒：先换算到控制系数值，再查合法性，再申请控制权，
-     * 最后才发布/预览。控制权申请失败时只累加拒绝计数并返回原因。
-     */
     Verdict TargetRouter::submit(const Intent& intent)
     {
         auto& st = state(intent.channel);
@@ -174,7 +152,6 @@ namespace arms_ros2_control::command
 
         if (previous_owner != intent.source && intent.source != SourceId::Rviz)
         {
-            // 自动控制重新接管：从最后一次实际发出的位置平滑过渡。
             st.sink.startHandover(kHandoverRamp);
         }
 
@@ -193,7 +170,7 @@ namespace arms_ros2_control::command
         }
 
         PoseTargetSink::Options options;
-        // 单次（stamped）发送只经由 publishNow()，submit() 恒走连续目标。
+        // 单次（stamped）发送经由 publishNow()，submit() 走连续目标。
         options.stamped = false;
         options.manual = intent.source == SourceId::Rviz;
         options.handover = kHandoverRamp;
@@ -221,7 +198,7 @@ namespace arms_ros2_control::command
         }
         if (was_owner)
         {
-            // 显式交还后不再保留这条来源的旧目标，避免菜单发到过期值。
+            // 显式交还后清缓存，确保后续操作以最新状态为准。
             state(channel).sink.invalidate();
         }
     }
@@ -234,7 +211,6 @@ namespace arms_ros2_control::command
         if (blocked)
         {
             a.blocked_mask |= mask;
-            // 屏蔽掉当前持有者时同时收回控制权，否则它还能继续写。
             if (a.owner == source)
             {
                 a.owner = SourceId::None;
@@ -263,12 +239,6 @@ const auto now = std::chrono::steady_clock::now();
         return a.owner == source;
     }
 
-    /**
-     * @brief 申请（或续期）某通道的控制权
-     *
-     * 同级已被别人占着时返回 Busy；对方优先级更高时返回 LowerPriority
-     * （对方是手动拖动时额外区分为 ManualOverride，便于上层提示）。
-     */
     Verdict TargetRouter::claim(Channel channel, SourceId source, Priority priority,
                                 std::chrono::milliseconds lease,
                                 std::chrono::steady_clock::time_point now)
@@ -285,7 +255,6 @@ const auto now = std::chrono::steady_clock::now();
         auto& a = arbiter(channel);
         if (a.owner != SourceId::None && now >= a.until)
         {
-            // 只清持有信息，不动屏蔽掩码。
             a.owner = SourceId::None;
             a.until = std::chrono::steady_clock::time_point{};
         }
@@ -340,9 +309,6 @@ const auto now = std::chrono::steady_clock::now();
         return changed;
     }
 
-    /**
-     * @brief 把最近缓存的目标立即发一次（菜单“发送目标”走这里）
-     */
     bool TargetRouter::publishNow(Channel channel, bool stamped)
     {
         auto& st = state(channel);
@@ -360,12 +326,6 @@ const auto now = std::chrono::steady_clock::now();
         return true;
     }
 
-    /**
-     * @brief 用实测位姿重置某通道的命令与发布缓存
-     *
-     * 先把实测位姿换算到控制系（与 submit 使用同一套换算），再交给 sink 重置。
-     * 失败时保持原状：宁可继续用旧目标，也不要把不可信位姿写进缓存。
-     */
     bool TargetRouter::resetChannelToMeasured(
         Channel channel, const geometry_msgs::msg::PoseStamped& measured)
     {
@@ -384,11 +344,6 @@ const auto now = std::chrono::steady_clock::now();
         return true;
     }
 
-    /**
-     * @brief 双臂合成一条 Path 下发
-     *
-     * 左右臂任一目标缺失时直接失败；include_body 为真时把胸部目标一并写进去。
-     */
     bool TargetRouter::publishDual(bool include_body)
     {
         if (!dual_publisher_)
@@ -462,10 +417,6 @@ const auto now = std::chrono::steady_clock::now();
         return state(channel).sink.hasPublisher();
     }
 
-    /**
-     * @brief 两个坐标系之间的位姿换算
-     * @return TF 不可用时返回 false 并打一条限频 WARN，输出保持原值
-     */
     bool TargetRouter::transformBetween(
         const geometry_msgs::msg::Pose& pose,
         const std::string& from,
@@ -499,9 +450,6 @@ const auto now = std::chrono::steady_clock::now();
         }
     }
 
-    /**
-     * @brief 收到控制器回传的实际目标（控制坐标系）
-     */
     void TargetRouter::onReportedTarget(
         Channel channel, const geometry_msgs::msg::PoseStamped& msg)
     {

@@ -1,11 +1,3 @@
-//
-// VrTeleopHandler.cpp - 装配与转发。
-//
-// 构造顺序不能随意调整：
-//   台账 → TF/换算 → 光学协议 → 握把 → 会话 → 拓扑/HUD → 提交出口 →
-//   底盘 → 三个映射 → 目标门面 → 设备输入 → 夹爪 → 动作路由 → 最后 bind。
-// 任何在构造期就要用到其它模块的依赖都通过回调注入，回调只会在 bind 之后被调用。
-//
 #include "arms_target_manager/VrTeleopHandler.h"
 
 #include <algorithm>
@@ -53,7 +45,7 @@ namespace arms_ros2_control::command
     {
         (void)kHandshakeOcs2Only;
 
-        // ---- TF：相对 tf/tf_static，多机器人命名空间下不能用绝对 /tf ----
+        // 相对 tf/tf_static 话题以兼容多机器人命名空间。
         tf_buffer_ = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
         std::string tf_topic = "tf";
         std::string tf_static_topic = "tf_static";
@@ -100,7 +92,7 @@ namespace arms_ros2_control::command
         rebase_context.ledger = ledger_.get();
         rebaser_ = std::make_unique<vr::Rebaser>(std::move(rebase_context));
 
-        // ---- 光学协议：只报告事件，状态迁移交给会话 ----
+        // 光学协议只报告事件，状态迁移由会话层执行。
         vr::OpticalHandshake::Client optical_client;
         optical_client.on_update_contract = [this](vr::ContractResult result)
         {
@@ -285,7 +277,7 @@ namespace arms_ros2_control::command
         router_deps.grips = grips_.get();
         action_router_ = std::make_unique<vr::ActionRouter>(std::move(router_deps));
 
-        // ---- 会话依赖：所有模块都已就绪，这里一次性绑定 ----
+        // 会话依赖绑定（全部模块已就绪）。
         vr::VrSession::Deps session_deps;
         session_deps.handles = &handles_;
         session_deps.arms = &arms_;
@@ -310,12 +302,7 @@ namespace arms_ros2_control::command
         session_deps.missing_skeleton = [this]() { return missingSkeleton(); };
         session_->bind(std::move(session_deps));
 
-        // ---- FSM / WBC 状态 ----
-        //
-        // 两条订阅都由本类持有，状态推给会话与动作路由：
-        //   fsm_state       —— 会话判定 OCS2，动作路由据此把"前进/后退"翻成命令号；
-        //   current_state   —— 会话判定 WBC 模式（身体/头部/底盘/耦合）。
-        // fsm_command 的出口也在本类，VR 是这条话题的唯一写者。
+        // 订阅 fsm_state / current_state / wbc_capabilities，并创建 fsm_command 出口。
         const std::string fsm_state_topic =
             stringParam(node_.get(), "fsm_state_topic", "fsm_state");
         const std::string fsm_command_topic =
@@ -352,7 +339,7 @@ namespace arms_ros2_control::command
                     onWbcCapability(msg);
                 });
 
-        // 动作路由构造时 fsm_state 还没有订阅，这里把状态读取与命令出口回填进去。
+        // 订阅建好后再将状态读取与命令出口注入 ActionRouter。
         if (action_router_)
         {
             action_router_->bindFsm(
@@ -393,11 +380,6 @@ namespace arms_ros2_control::command
     // 装配
     // =========================================================================
 
-    /**
-     * @brief 收到控制器报的 FSM 状态
-     *
-     * 非法值丢弃；只有真的变化才通知会话，避免每帧重复触发状态迁移。
-     */
     void VrTeleopHandler::onFsmState(int32_t code)
     {
         if (code < 0 || code > static_cast<int32_t>(FsmState::MoveJ))
@@ -514,8 +496,7 @@ namespace arms_ros2_control::command
 
     void VrTeleopHandler::onTriggers(double left_pull, double right_pull)
     {
-        // 与主分支 #145 对齐：只有使能且处于更新态（TELEOP ON）才允许 VR 扳机写夹爪。
-        // 存储态让出 hand_command，摇杆/键盘/RViz 面板可以自由接管夹爪。
+        // 使能且处于更新态时允许 VR 扳机写夹爪，存储态让出 hand_command。
         if (!session_->enabled() || !session_->updateMode())
         {
             return;
@@ -562,9 +543,7 @@ namespace arms_ros2_control::command
         // 兜底：FSM 可能由外部来源切走，低频入口再确认一次。
         session_->onFsmChanged();
 
-        // 头显侧独占的编号，本节点不消费。
-        // 27 是「右握把 + 右摇杆向左」的预留组合：功能未实现，但必须标记已消费，
-        // 否则松手会被当成握把短按。
+        // 27（右握把 + 右摇杆左）为预留组合，标记已消费以防止松手触发握把短按。
         if (code == 27)
         {
             grips_->markConsumed(false, true);
@@ -597,8 +576,7 @@ namespace arms_ros2_control::command
             return;
         }
 
-        // 夹爪“开关”事件与模拟扳机一样只在更新态生效（主分支 #145 语义）：
-        // 存储态不覆盖摇杆/键盘/面板下发的 hand_command；模式切换（13/14）不门控。
+        // 夹爪开关与模拟扳机同样在更新态生效；模式切换（13/14）可在任意模式触发。
         if ((action == Action::HandSwitchLeft || action == Action::HandSwitchRight) &&
             !session_->updateMode())
         {

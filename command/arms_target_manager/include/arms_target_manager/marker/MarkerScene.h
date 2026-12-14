@@ -1,19 +1,4 @@
-//
-// MarkerScene.h - RViz 交互 marker 的显示与交互场景。
-//
-// 角色：
-//   托管交互服务器、五个 marker 的可见性与位姿、菜单、刷新节流、实测位姿显示
-//   与双臂耦合跟随。五个 marker 的差异全部来自 marker/MarkerSpec.h，本类不按
-//   marker 写分支——新增目标只加一行 spec。
-//
-// 输入：Snapshot（模式、是否可交互、五个 marker 各自是否显示）+ 实测位姿。
-// 输出：只改显示；目标提交与控制权仲裁仍由 ArmsTargetManager 与 TargetRouter 负责。
-//
-// 注意：
-//   * 本类不认识 FSM/WBC 语义，也不 include TargetRouter。
-//     需要新显示策略时扩 Snapshot 的字段，不要在这里读外部状态。
-//   * 空 controls 的 marker 绝不能插入服务器（会让 RViz 崩溃），见 MarkerBuilder。
-//
+// RViz 交互 marker 的显示与交互场景管理。
 #pragma once
 
 #include <array>
@@ -62,15 +47,6 @@ namespace arms_ros2_control::command
             std::function<void()> on_send_dual;             ///< 菜单「发送双臂」
         };
 
-        /**
-         * @brief 构造场景
-         * @param node ROS 节点
-         * @param tf_buffer TF 缓存（头部/底盘的首次定位）
-         * @param fixed_frame marker 固定坐标系（通常是 world）
-         * @param dual_arm 双臂模式：false 时右臂 marker 完全不创建
-         * @param update_interval 提交节流间隔 [s]
-         * @param ports 注入的回调
-         */
         MarkerScene(rclcpp::Node::SharedPtr node,
                     std::shared_ptr<tf2_ros::Buffer> tf_buffer,
                     std::string fixed_frame,
@@ -81,10 +57,8 @@ namespace arms_ros2_control::command
         MarkerScene(const MarkerScene&) = delete;
         MarkerScene& operator=(const MarkerScene&) = delete;
 
-        /** 读参数、建服务器与定时器、按当前快照插入 marker。只调用一次。 */
         void start();
 
-        /** 按当前快照重建形态、菜单与可见性。 */
         void rebuild();
 
         [[nodiscard]] MarkerState mode() const { return mode_; }
@@ -98,22 +72,14 @@ namespace arms_ros2_control::command
 
         // ---- 拖动反馈 ----
 
-        /**
-         * @brief 把 RViz 拖动位姿换算到 marker 固定系
-         *
-         * TF 不可用时返回未换算的原值（并打限频 WARN），不抛异常。
-         */
         [[nodiscard]] geometry_msgs::msg::Pose handleFeedback(
             MarkerId id,
             const FeedbackPtr& feedback,
             const std::string& source_frame);
 
-        /** 把任意坐标系下的位姿换算到 marker 固定系。 */
         [[nodiscard]] geometry_msgs::msg::Pose transformToFrame(
             const geometry_msgs::msg::Pose& pose,
             const std::string& source_frame) const;
-
-        // ---- 实测位姿 ----
 
         void updateArmFromMeasured(
             bool is_left,
@@ -121,42 +87,21 @@ namespace arms_ros2_control::command
         void updateBodyFromMeasured(
             const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg);
 
-        /** 用最近一帧实测位姿刷新双臂显示（不等新帧）。 */
         void refreshArmsFromMeasured();
 
-        // ---- 耦合跟随 ----
-
-        /**
-         * @brief 拖动 moved 时让 follower 保持相对位姿
-         * @param moved 被拖动的一侧
-         * @param old_moved 拖动前的被拖动侧位姿
-         * @param old_follower 拖动前的跟随侧位姿
-         * @param new_moved 拖动后的被拖动侧位姿
-         */
+        /** 拖动 moved 时保持 follower 相对位姿同步跟随。 */
         void followCoupled(MarkerId moved,
                            const geometry_msgs::msg::Pose& old_moved,
                            const geometry_msgs::msg::Pose& old_follower,
                            const geometry_msgs::msg::Pose& new_moved);
 
-        // ---- 查询 ----
-
-        /** 该 marker 是否可能显示（右臂看双臂模式，头部看开关参数）。 */
         [[nodiscard]] bool exists(MarkerId id) const;
 
-        /** 该 marker 当前是否已插入服务器（诊断与测试用）。 */
         [[nodiscard]] bool visible(MarkerId id) const { return entry(id).visible; }
 
-        /** 头部 marker 的开关参数；关闭时整个头部目标不显示。 */
         [[nodiscard]] bool headEnabled() const { return entries_[markerIndex(MarkerId::Head)].enabled; }
 
-        // ---- 附加订阅 ----
-
-        /**
-         * @brief 订阅胸部关节目标，变化时刷新双臂显示
-         *
-         * 胸部控制器在 MOVEJ 类状态下直接驱动关节，双臂 marker 需要跟着走，
-         * 否则用户看到的是上一次的末端目标。是否处理由 enabled 谓词决定。
-         */
+        /** 订阅胸部关节目标，在 enabled 为真且目标变化时刷新双臂显示。 */
         void watchBodyJointTarget(const std::string& body_controller,
                                   std::function<bool()> enabled);
 
@@ -217,8 +162,7 @@ namespace arms_ros2_control::command
 
         MarkerBuilder builder_;
         std::shared_ptr<interactive_markers::InteractiveMarkerServer> server_;
-        // 不加 {}：Entry 含 ROS 消息成员，值初始化会走 explicit 构造函数并产生警告；
-        // 标量字段都有默认成员初始化器，位姿在构造函数里赋值。
+        // 省略 {} 以避免 Entry 内含 ROS 消息成员的 explicit 值初始化告警。
         std::array<Entry, kMarkerCount> entries_;
 
         MarkerState mode_{MarkerState::SingleShot};

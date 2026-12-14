@@ -1,9 +1,3 @@
-//
-// VrRuntime.cpp - 台账、基准重建与光学握手的实现。
-//
-// 注意：本文件里的三段代码互不调用，任何一段都不应该为了另一段而改变语义。
-//       Session 是它们唯一的编排者。
-//
 #include "arms_target_manager/vr/VrRuntime.h"
 
 #include <cmath>
@@ -168,8 +162,7 @@ namespace arms_ros2_control::command::vr
 
     void TargetLedger::rearm(Side side, const Pose& anchor)
     {
-        // StaleCatchUpFilter 没有“从任意锚点重排”的接口，reset 后下一帧会以
-        // 首个输入重新起基准；这里只需保证不会把历史残差摊到新目标上。
+        // 重置滤波状态，下一帧以首个输入重新建立基准。
         (void)anchor;
         entry(side).catch_up.reset();
     }
@@ -278,7 +271,7 @@ namespace arms_ros2_control::command::vr
             return false;
         }
 
-        // 换算到跟随系后锁存：底盘移动时锚点跟着走，目标不会留在世界系旧位置。
+        // 锚点锁存在跟随系 vr_follow_frame 下，随底盘移动保持相对位置。
         Pose anchor_follow;
         if (!transform("anchor", anchor_pose, *context_.ee_frame,
                        *context_.follow_frame, anchor_follow))
@@ -426,8 +419,7 @@ namespace arms_ros2_control::command::vr
             warned_ = false;
             return;
         }
-        // 存活窗只用于判断“现在能不能消费合同帧”，不能用于判死：
-        // 头显静止时 ready 本来就不流动。
+        // 存活窗仅判断当前可否消费合同帧；超时统一按 kContractTimeout 判定。
         if (supported() && alive())
         {
             refresh();
@@ -473,7 +465,7 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        // 旧版发布者不发 caps，只能从 ready 流量反推能力。
+        // 未收到 caps 话题时，根据 ready 流量推断对端支持握手。
         if (!peer_supports_)
         {
             peer_supports_ = true;
@@ -584,7 +576,6 @@ namespace arms_ros2_control::command::vr
         }
         if (!peer_alive && !any_due)
         {
-            // 头显静止与掉线无法区分，只能等合同超时。
             return;
         }
         if (peer_alive)

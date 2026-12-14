@@ -1,16 +1,4 @@
-//
-// NodeParams - 节点入口专用参数装载。
-//
-// 作用：
-//   把 arms_target_manager_node 的参数声明、默认值、单位换算与合法性检查
-//   集中到一处；入口只负责调用装载函数并打印结果。
-//
-// 输入：已创建的 ROS 节点。
-// 输出：管理器参数、VR 参数与节点级开关。
-//
-// 注意：
-//   本文件只给可执行入口使用，不对外安装；业务模块仍只接收装配好的值。
-//
+// 节点入口专用参数装载（不对外安装）。
 #pragma once
 
 #include <cstdint>
@@ -23,7 +11,6 @@
 
 namespace arms_ros2_control::command
 {
-    /** 目标管理器、控制输入与 FSM/WBC 入口相关参数。 */
     struct ManagerParams
     {
         bool dual_arm_mode{false};
@@ -38,7 +25,6 @@ namespace arms_ros2_control::command
         std::vector<std::string> hand_controllers;
     };
 
-    /** VR 与全身遥操作相关参数。 */
     struct VrParams
     {
         bool enable_vr{true};
@@ -50,7 +36,6 @@ namespace arms_ros2_control::command
         vr::AbsoluteTeleopOptions absolute_options;
     };
 
-    /** 入口一次性装载的全部参数。 */
     struct NodeParams
     {
         ManagerParams manager;
@@ -59,7 +44,7 @@ namespace arms_ros2_control::command
         std::vector<int32_t> disable_auto_update_states{3};
     };
 
-    /** 本编译配置是否包含 lina_planning（MOVEJ 笛卡尔 marker 依赖它）。 */
+    /** 编译时是否启用了 lina_planning（用于 MOVEJ 笛卡尔 marker）。 */
     constexpr bool kHasLinaPlanning =
 #ifdef HAS_LINA_PLANNING
         true;
@@ -67,17 +52,7 @@ namespace arms_ros2_control::command
         false;
 #endif
 
-    /**
-     * @brief 声明并读取入口全部参数，集中做单位换算与非法值回退
-     * @param node 已创建的节点
-     * @return 装配好的参数集合
-     */
     NodeParams loadNodeParams(const rclcpp::Node::SharedPtr& node);
 
-    /**
-     * @brief 打印参数摘要与一致性校验结果
-     * @param node 已创建的节点（用于日志）
-     * @param params 装载结果
-     */
     void logNodeParams(const rclcpp::Node::SharedPtr& node, const NodeParams& params);
 } // namespace arms_ros2_control::command

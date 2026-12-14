@@ -1,15 +1,3 @@
-//
-// MarkerScene 实现。
-//
-// 结构：所有 marker 走同一条路径（applyVisibility → showEntry / hideEntry），
-// 差异全部来自 marker/MarkerSpec.h。本文件不出现"按 marker 名字"的分支，
-// 只出现"按 MarkerKind"的分支（三种交互形态）。
-//
-// 关键点：
-//   * 每次 rebuild 都会重新 insert（覆盖式），这样切换单次/连续时外形才会更新；
-//     visible 标志只用于"首次显示要做点什么"的判定，不是"有没有插进去"。
-//   * 提交（applyChanges）是节流的：一半间隔内立即提交，否则挂起到下一次 tick。
-//
 #include "arms_target_manager/marker/MarkerScene.h"
 
 #include <chrono>
@@ -66,11 +54,7 @@ namespace arms_ros2_control::command
             return pose;
         }
 
-        /**
-         * @brief 关节目标是否真的变了
-         *
-         * 第一帧只用于建立基准，不算变化：否则启动时会被当成一次用户操作。
-         */
+        /** 首次调用仅建立基准，后续超过阈值才判定为变化。 */
         bool jointTargetChanged(const std::vector<double>& previous,
                                 const std::vector<double>& current)
         {
@@ -108,8 +92,7 @@ namespace arms_ros2_control::command
           , dual_arm_(dual_arm)
           , last_commit_time_(node_->now())
     {
-        // 初始位姿与参数在构造期一次性就位：调用方在 start() 之前就会用
-        // headEnabled() / exists() 做显示决策，这里不能留空。
+        // 在构造期预设默认位姿并读取参数，确保 start() 前 exists()/headEnabled() 可用。
         for (std::size_t i = 0; i < kMarkerCount; ++i)
         {
             const MarkerSpec& spec = kMarkerSpecs[i];
@@ -207,7 +190,6 @@ namespace arms_ros2_control::command
 
     bool MarkerScene::interactive(MarkerId id, const Snapshot& snapshot) const
     {
-        // 胸部/底盘始终可拖：它们是遥操作的主目标，缩到不可见就没法调试了。
         return exists(id) && (markerSpec(id).always_live || snapshot.enable_interaction);
     }
 
@@ -242,8 +224,6 @@ namespace arms_ros2_control::command
 
         if (!e.visible)
         {
-            // 首次显示（或重新显示）：先对齐到"机器人现在在哪"，
-            // 避免 marker 从上一轮的旧位姿跳过来。
             if (!e.tf_link.empty())
             {
                 if (!syncFromTf(id))
@@ -261,7 +241,7 @@ namespace arms_ros2_control::command
         auto marker = builder_.build(id, e.pose, snapshot.mode, interactive(id, snapshot));
         if (marker.controls.empty())
         {
-            // 空 controls 会让 RViz 段错误：宁可不显示，也不能发出去。
+            // 防御空 controls 触发 RViz 段错误。
             hideEntry(id);
             return;
         }
@@ -315,8 +295,7 @@ namespace arms_ros2_control::command
                     }
                 });
 
-            // 两个方向各一条，靠可见性切换——MenuHandler 不支持改标题，
-            // 只放一条就得每次重建整个菜单。
+            // MenuHandler 不支持动态改标题，预先注册两项并通过可见性切换。
             e.to_continuous = e.menu->insert(
                 "切换到连续发布",
                 [this](const FeedbackPtr& /*feedback*/)
@@ -370,7 +349,6 @@ namespace arms_ros2_control::command
                 continue;
             }
 
-            // 连续模式下没有"发送"的必要；单次模式下才需要手动发一次。
             e.menu->setVisible(e.send, !continuous);
             e.menu->setVisible(e.to_single, !snapshot.movej && continuous);
             e.menu->setVisible(e.to_continuous, !snapshot.movej && !continuous);
@@ -416,7 +394,7 @@ namespace arms_ros2_control::command
         }
         std_msgs::msg::Header header;
         header.frame_id = fixed_frame_;
-        // stamp=0：让 RViz 每帧重新换算到 Fixed Frame，避免拖动一个带动另一个。
+        // stamp=0 使 RViz 每帧按当前 Fixed Frame 重新换算。
         header.stamp.sec = 0;
         header.stamp.nanosec = 0;
         server_->setPose(markerName(id), pose, header);
@@ -447,7 +425,7 @@ namespace arms_ros2_control::command
 
         const Snapshot snapshot = currentSnapshot();
 
-        // 头部/底盘的首次显示依赖 TF：TF 晚到时也要能补上，否则会一直不出现。
+        // 重试依赖 TF 的头部与底盘首次定位。
         bool retried = false;
         for (const MarkerId id : {MarkerId::Head, MarkerId::Base})
         {
@@ -549,20 +527,15 @@ namespace arms_ros2_control::command
 
         Entry& e = entry(id);
 
-        // 手臂要留一份实测位姿：即使当前不允许自动更新，
-        // 重新显示时也要能立刻对齐到机器人当前位置。
+        // 缓存手臂实测位姿，便于重新显示时对齐当前位置。
         if (id == MarkerId::ArmLeft || id == MarkerId::ArmRight)
         {
             e.measured = *msg;
             e.has_measured = true;
         }
 
-        // 已经显示出来、并且正在被命令（或可被用户拖动）时，实测位姿不能覆盖它。
-        //
-        // 胸部与底盘是 always_live（任何状态都可拖），只按 always_live 判断会让实测
-        // 位姿每帧把命令值抹掉：腰部摇杆的增量累积在 marker 位姿上，被覆盖后每帧只剩
-        // 一帧的增量，`/body_target` 永远停在实测位姿附近（现象＝摇杆控不动腰）。
-        // 隐藏时仍然跟随实测位姿，这样重新显示时 marker 已经在机器人当前位置。
+        // 可交互且正在显示时跳过实测覆盖，防止实测位姿抹掉正在累积的拖动或摇杆增量；
+        // 隐藏期间继续同步实测位姿。
         const Snapshot snapshot = currentSnapshot();
         if (interactive(id, snapshot) && shouldShow(id, snapshot))
         {
@@ -580,8 +553,6 @@ namespace arms_ros2_control::command
 
         e.pose = transformToFrame(msg->pose, msg->header.frame_id);
 
-        // 只有"始终可见"的目标才需要每帧推显示；手臂在允许自动更新的状态下
-        // 本来就是不可见的，推了也看不到。
         if (markerSpec(id).always_live && e.visible)
         {
             pushPose(id, e.pose);
@@ -676,8 +647,7 @@ namespace arms_ros2_control::command
 
             if (markerSpec(id).kind == MarkerKind::BaseLike)
             {
-                // 底盘只有平面位姿：只保留偏航，否则 x/y 手柄会随本体倾斜，
-                // 看起来像在拖 z 轴或绕 y 轴旋转。
+                // 底盘为平面位姿，仅保留 yaw 角。
                 const double yaw = tf2::getYaw(transform.transform.rotation);
                 e.pose.orientation.x = 0.0;
                 e.pose.orientation.y = 0.0;
@@ -720,7 +690,6 @@ namespace arms_ros2_control::command
                     }
                     if (!jointTargetChanged(last_body_joint_targets_, msg->data))
                     {
-                        // 第一帧只建基准，不当成一次变化。
                         if (last_body_joint_targets_.empty() && !msg->data.empty())
                         {
                             last_body_joint_targets_ = msg->data;

@@ -1,14 +1,3 @@
-//
-// ArmsTargetManager 实现。
-//
-// 作用：维护 RViz 交互 marker，把拖动/菜单翻译成目标提交，并按状态决定显示。
-//
-// 记忆点：
-//   * marker 只显示，目标一律走 router_；
-//   * 拖动 → Intent（SourceId::Rviz, 高优先级），松手后由租约自动交还；
-//   * 单次发送模式下拖动只更新预览，菜单“发送目标”才真正下发；
-//   * FSM 与 WBC 状态都由统一入口推送，本文件不再自己订阅 fsm_command。
-//
 #include "arms_target_manager/ArmsTargetManager.h"
 #include <rclcpp/rclcpp.hpp>
 #include <Eigen/Core>
@@ -84,8 +73,7 @@ namespace arms_ros2_control::command
 
     bool ArmsTargetManager::shouldShowBaseMarker() const
     {
-        // 底盘目标必须画在与控制坐标系一致的世界系里；若 marker 被配置到
-        // 机器人本体坐标系，marker 会随底盘一起漂移，无法表达世界目标。
+        // 底盘目标须画在与控制系一致的世界系中，否则 marker 会随本体漂移。
         return isBaseTracking() &&
             (marker_fixed_frame_ == control_base_frame_);
     }
@@ -117,12 +105,6 @@ namespace arms_ros2_control::command
         return snapshot;
     }
 
-    /**
-     * @brief 记录头部是否正被 VR 驱动
-     *
-     * 只用于回显抑制与显示刷新：VR 接管**不会**禁用 RViz 拖拽，
-     * 手动拖动始终能以高优先级抢占 VR（见 handleMarkerFeedback）。
-     */
     void ArmsTargetManager::setHeadVrActive(bool active)
     {
         if (head_vr_active_ == active)
@@ -132,7 +114,7 @@ namespace arms_ros2_control::command
         head_vr_active_ = active;
         if (router_)
         {
-            // VR 接管后不再受上一次手动拖动留下的回显抑制影响。
+            // VR 接管时立即清除手动拖动留下的回显抑制。
             router_->clearEchoHold(Channel::Head);
         }
         if (scene_)
@@ -151,18 +133,13 @@ namespace arms_ros2_control::command
         flag = active;
         if (router_)
         {
-            // 只挡摇杆/键盘的速度流；RViz 拖动仍然可用（它是人工覆盖）。
+            // 仅阻塞摇杆/键盘速度流，保留 RViz 调试拖动的高优先级抢占。
             router_->setBlocked(
                 is_left ? Channel::ArmLeft : Channel::ArmRight,
                 SourceId::ControlInput, active);
         }
     }
-    /**
-     * @brief 收到或切换控制器模式状态
-     *
-     * 根据实际存在的发布者自动选择全身或分体状态，并在状态变化时刷新 marker 显示：
-     * 耦合状态变化要用实测位姿重锚，其余变化只需重建形态。
-     */
+
     void ArmsTargetManager::updateControllerState()
     {
         if (!rclcpp::ok(node_->get_node_base_interface()->get_context()))
@@ -226,13 +203,6 @@ namespace arms_ros2_control::command
         }
     }
 
-    /**
-     * @brief 构造并初始化所有 marker、菜单、TF 订阅与目标路由
-     * @param pub_left_target 左臂连续目标发布器
-     * @param pub_left_target_stamped 左臂单次目标发布器
-     * @param pub_right_target 右臂连续目标发布器（单臂模式可为空）
-     * @param pub_right_target_stamped 右臂单次目标发布器（单臂模式可为空）
-     */
     void ArmsTargetManager::initialize(
         rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr pub_left_target,
         rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_left_target_stamped,
@@ -273,7 +243,6 @@ namespace arms_ros2_control::command
                      tf_topic.c_str(), tf_static_topic.c_str(),
                      node_->get_namespace());
 
-        // 目标汇聚器：只有它会发布 left_target / right_target / head_target / body_target。
         TargetRouter::Config router_config;
         router_config.control_frame = control_base_frame_;
         router_config.marker_frame = marker_fixed_frame_;
@@ -283,7 +252,6 @@ namespace arms_ros2_control::command
         router_->start(pub_left_target, pub_left_target_stamped,
                        pub_right_target, pub_right_target_stamped);
 
-        // 显示场景：只做 marker/菜单/节流；显示策略由本类的快照提供。
         MarkerScene::Ports scene_ports;
         scene_ports.snapshot = [this]() { return markerSnapshot(); };
         scene_ports.on_feedback =
@@ -299,18 +267,14 @@ namespace arms_ros2_control::command
             node_, tf_buffer_, marker_fixed_frame_, dual_arm_mode_,
             marker_update_interval_, std::move(scene_ports));
 
-        // 实测位姿每条话题只订阅一次：显示刷新、模式边界缓存与 VR 转发共用同一帧。
         subscribeMeasured(MeasuredSlot::ArmLeft, "left_current_pose");
         if (dual_arm_mode_)
         {
             subscribeMeasured(MeasuredSlot::ArmRight, "right_current_pose");
         }
         subscribeMeasured(MeasuredSlot::Body, "body_current_pose");
-        // 头部实测位姿只用于模式边界的期望位姿对齐（进入 OCS2 时把“期望”拉回实测）。
-        // VR 侧另有一条订阅喂 InputHub（vr::DeviceInput），两条互不影响。
         subscribeMeasured(MeasuredSlot::Head, "head_current_pose");
 
-        // 显示层只负责“把目标画出来”，发布与回显规则都在 router_ 里。
         router_->setView(Channel::ArmLeft,
                          [this](const geometry_msgs::msg::Pose& pose)
                          {
@@ -360,12 +324,6 @@ namespace arms_ros2_control::command
         createPublishersAndSubscribers();
     }
 
-    /**
-     * @brief 把 RViz 的交互事件翻成一次目标提交
-     *
-     * 拖动全部走 SourceId::Rviz（高优先级，租约 500 ms）：连续模式下直接下发，
-     * 单次模式只写预览，等菜单“发送目标”。
-     */
     void ArmsTargetManager::handleMarkerFeedback(
         const visualization_msgs::msg::InteractiveMarkerFeedback::ConstSharedPtr& feedback)
     {
@@ -379,7 +337,7 @@ namespace arms_ros2_control::command
         const std::string source_frame_id = feedback->header.frame_id;
         const std::string marker_name = feedback->marker_name;
 
-        // 拖动一次提交一次目标；控制权在 500ms 内保持，松手后自动交还给原来的控制来源。
+        // 拖动提交高优先级 Intent，租约 500ms，松手后自动释放控制权。
         auto submit_drag = [this](Channel channel, const geometry_msgs::msg::Pose& pose,
                                   bool publish)
         {
@@ -410,7 +368,7 @@ namespace arms_ros2_control::command
 
             if (!shouldStreamPoseCommands())
             {
-                // 非连续模式：只更新预览目标，菜单“发送目标”时再真正下发。
+                // 单次模式只记录预览，通过菜单确认下发。
                 submit_drag(Channel::ArmLeft, new_pose, false);
                 return;
             }
@@ -484,7 +442,6 @@ namespace arms_ros2_control::command
                 return;
             }
 
-            // 头部与手臂一致：六自由度，位置与姿态都可以拖动。
             const geometry_msgs::msg::Pose new_pose =
                 scene_ ? scene_->transformToFrame(feedback->pose, source_frame_id)
                        : feedback->pose;
@@ -592,8 +549,7 @@ namespace arms_ros2_control::command
     void ArmsTargetManager::sendTargetPose(MarkerId id)
     {
         const bool is_arm = (id == MarkerId::ArmLeft || id == MarkerId::ArmRight);
-        // 双臂耦合下，任一侧“发送目标”都统一发送双臂，避免只更新单臂
-        // 导致后续模式切换时另一侧 marker 回跳。
+        // 双臂耦合时同步发送双臂，保持两侧目标一致。
         const bool coupled =
             dual_arm_mode_ && is_arm &&
             (bimanual_state_ == arms_ros2_control_msgs::msg::WbcCurrentState::BIMANUAL_COUPLED) &&
@@ -657,7 +613,6 @@ namespace arms_ros2_control::command
             return;
         }
 
-        // 左/右臂目标已由 router_ 缓存并换算到控制坐标系，这里只负责合成一条 Path。
         const bool include_body =
             (scene_ && scene_->exists(MarkerId::Body) && shouldShowBodyMarker());
         if (!router_->publishDual(include_body))
@@ -696,9 +651,6 @@ namespace arms_ros2_control::command
 
     void ArmsTargetManager::createPublishersAndSubscribers()
     {
-        // FSM 与控制器模式各自订阅，本类直接持有状态。
-        // 早先这两条由 FsmClient / HumanoidModeClient 两个包装类持有，但它们都只有
-        // 少数几个消费者，却要引入 attach + observer token 的整套生命周期仪式。
         fsm_state_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
             stringParam(node_.get(), "fsm_state_topic", "fsm_state"),
             stateTopicQos(),
@@ -732,8 +684,7 @@ namespace arms_ros2_control::command
                     stringParam(node_.get(), "fsm_state_topic", "fsm_state").c_str(),
                     fsmStateName(fsm_state_), wbcStateTopic(wbc_controller).c_str());
 
-        // 胸部关节目标只在“禁止自动更新”的状态下才需要驱动双臂显示：
-        // 那些状态下控制器直接驱动关节，末端 marker 必须跟着走。
+        // MOVEJ 等由关节直接驱动的状态下，订阅胸部关节目标以刷新双臂显示。
         if (scene_)
         {
             scene_->watchBodyJointTarget(
@@ -742,11 +693,6 @@ namespace arms_ros2_control::command
         }
     }
 
-    /**
-     * @brief 摇杆/键盘能不能给这条手臂发速度
-     * @param is_left true=左臂
-     * @return false 表示被 VR 或手动拖动占着
-     */
     bool ArmsTargetManager::canAcceptSpeedCommand(bool is_left) const
     {
         if (!router_)
@@ -758,13 +704,6 @@ namespace arms_ros2_control::command
             SourceId::ControlInput);
     }
 
-    /**
-     * @brief 收到控制器报的 FSM 状态
-     *
-     * 非法值直接丢弃；与当前值相同时不做任何事，避免重复重建 marker。
-     * 状态只认 fsm_state：控制器的 checkChange() 才是唯一真相，它还可能因为
-     * 碰撞检测主动把机器拉回 HOLD。
-     */
     void ArmsTargetManager::onFsmState(int32_t code)
     {
         if (code < 0 || code > static_cast<int32_t>(FsmState::MoveJ))
@@ -790,18 +729,12 @@ namespace arms_ros2_control::command
         applyFsmState(next);
     }
 
-    /**
-     * @brief 把 FSM 状态应用到 marker 形态、菜单与可见性
-     */
     void ArmsTargetManager::applyFsmState(FsmState state)
     {
         const FsmState previous = fsm_state_;
         fsm_state_ = state;
 
-        // 进入 OCS2 是「期望位姿重新成为真值」的时刻：上一轮遗留的拖动预览、
-        // 最后一次发布值都作废，统一对齐到机器人当前实测位姿。
-        // 这样单次发送与切换到连续发布都不会再把 marker 甩回旧位置，RViz 手工
-        // 操作与 VR 看到的是同一个期望位姿。
+        // 进入 OCS2 时将各通道期望位姿对齐到当前实测位姿。
         if (state == FsmState::Ocs2 && previous != state)
         {
             const int synced = resetTargetsToMeasured();
@@ -809,7 +742,7 @@ namespace arms_ros2_control::command
                         "🎯 进入 OCS2：%d 条通道的期望位姿已对齐到实测位姿", synced);
         }
 
-        // MOVEJ 下强制回到单次发布：连续发布会让关节目标被末端目标覆盖。
+        // MOVEJ 保持单次发布模式，避免末端连续目标覆盖关节运动。
         if (scene_ && state == FsmState::MoveJ &&
             scene_->mode() == MarkerState::Continuous)
         {
@@ -852,8 +785,6 @@ namespace arms_ros2_control::command
 
         if (synced == 0 && scene_)
         {
-            // 没有可用实测位姿（例如话题还没起来）：退回显示层的实测缓存，
-            // 至少保证 marker 不会停在上一轮的拖定位姿上。
             scene_->refreshArmsFromMeasured();
         }
         return synced;
@@ -884,7 +815,7 @@ namespace arms_ros2_control::command
         const std::size_t index = static_cast<std::size_t>(*slot);
         measured_forward_[index] = std::move(callback);
 
-        // 晚注册：已经有缓存帧时立刻回放一次，否则消费者要等下一帧才有数据。
+        // 若已有缓存帧，注册后立即回放一帧给外部订阅者。
         if (measured_[index])
         {
             measured_forward_[index](
@@ -892,12 +823,6 @@ namespace arms_ros2_control::command
         }
     }
 
-    /**
-     * @brief 为某个槽位建立实测位姿订阅
-     *
-     * 一帧到达时做三件事，顺序固定：先缓存（模式边界要用），再刷新显示
-     * （显示有自己的 30 Hz 节流），最后转发给外部（VR 需要每一帧）。
-     */
     void ArmsTargetManager::subscribeMeasured(MeasuredSlot slot,
                                               const std::string& topic)
     {
@@ -934,7 +859,6 @@ namespace arms_ros2_control::command
                                 break;
                             case MeasuredSlot::Head:
                             case MeasuredSlot::Count:
-                                // 头部只缓存：marker 位姿由 sink 的回显/预览决定。
                                 break;
                         }
                     }
@@ -954,17 +878,12 @@ namespace arms_ros2_control::command
             disable_auto_update_states_.end();
     }
 
-    /**
-     * @brief 按增量移动胸部 marker
-     * @return false 表示肢体 marker 不可用或当前状态不允许
-     */
     bool ArmsTargetManager::updateBodyMarkerPoseIncremental(
         const std::array<double, 3>& positionDelta,
         const std::array<double, 3>& rpyDelta)
     {
         if (!scene_ || !scene_->exists(MarkerId::Body) || !shouldShowBodyMarker())
         {
-            // 摇杆命令被静默丢弃最难排查，这里把缺失的那个前提打出来。
             RCLCPP_WARN_THROTTLE(
                 node_->get_logger(), *node_->get_clock(), 5000,
                 "🕹️ 腰部摇杆被忽略：FSM=%s、身体状态=%d（需要 %d=跟随）、头部状态=%d"
@@ -1028,9 +947,7 @@ namespace arms_ros2_control::command
             return false;
         }
 
-        // pose 由调用方给出，表达在 marker 固定系（marker_fixed_frame_，通常是 world）。
-        // 发布 /body_target 时由 router_ 统一换算到 control_base_frame_
-        // （下游 OCS2 模型的 base_frame_），两者不能混用。
+        // pose 表达在 marker_fixed_frame_ 下，发布由 router_ 统一换算到 control_base_frame_。
         Intent intent;
         intent.channel = Channel::Body;
         intent.source = SourceId::Vr;
@@ -1048,16 +965,12 @@ namespace arms_ros2_control::command
 
     bool ArmsTargetManager::setBaseMarkerPose(const geometry_msgs::msg::Pose& pose)
     {
-        // 底盘只有平面三自由度：这里只消费 x / y / yaw，z 与 roll/pitch 由调用方置零。
-        // 锁定与随动没有显式位姿目标；锚定必须建在世界系上，因此复用 marker 的可见性条件
-        // （FSM=OCS2、BASE_TRACKING、marker 系与控制系一致）。
         if (!shouldShowBaseMarker())
         {
             return false;
         }
 
-        // pose 表达在 marker 固定系（marker_fixed_frame_，通常是 world）；
-        // 发布 /base_target 时由 router_ 统一换算到 control_base_frame_。
+        // pose 表达在 marker_fixed_frame_ 下，发布由 router_ 统一换算到 control_base_frame_。
         Intent intent;
         intent.channel = Channel::Base;
         intent.source = SourceId::Vr;

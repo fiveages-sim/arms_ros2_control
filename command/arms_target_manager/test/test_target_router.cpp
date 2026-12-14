@@ -1,26 +1,3 @@
-//
-// test_target_router.cpp - TargetRouter 行为特征测试。
-//
-// 目的：
-//   把「哪个来源能写、租约多久、被拒时返回什么、预览与发布怎么分」这些
-//   现有行为拍成快照。这份测试在 core/ 层裁剪之前写就，裁剪之后必须**零修改**
-//   通过——否则说明行为漂移了，而不是"测试需要跟着改"。
-//
-// 覆盖范围：
-//   * 拒绝路径：NoPublisher / NoSource / InvalidPose / NoTransform / Blocked；
-//   * 仲裁：Rviz(High) 抢占 VR(Normal)；同级 Busy；被高优先级挡住时 ManualOverride；
-//     租约到期后通道自动可写；
-//   * 预览：publish=false 只刷新显示、不发话题，但 publishNow 能补发；
-//   * 交还：release 后命令缓存失效（refreshViewFromLastCommand / publishNow 失败）；
-//   * 交接渐入：租约到期被另一来源接管时，首帧从"上一次实际发出值"渐入；
-//   * 双臂合成：任一侧未发布时拒绝，两侧就绪后 Path 含 2 个位姿；
-//   * 模式边界复位：resetChannelToMeasured 把期望位姿对齐到实测。
-//
-// 约定：
-//   控制系与 marker 系都设为 "world"，因此全部用例不需要任何 TF
-//   （唯一例外是 NoTransform 用例，故意留空 TF 缓冲）。
-//   ROS 2 节点收不到自己发布的消息，所以发布（sut）与订阅（io）必须分节点。
-//
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -88,12 +65,7 @@ namespace
         return intent;
     }
 
-    /**
-     * @brief 测试台：sut 节点持有目标汇聚器，io 节点订阅全部目标话题
-     *
-     * 两个节点挂在同一个单线程执行器上，因此 spin() 一次即可让发布与订阅
-     * 在同一批回调内完成，断言不需要额外等待。
-     */
+    /** sut 与 io 分属两个节点，挂载同一执行器以便同步接收回调。 */
     class RouterHarness
     {
     public:
@@ -228,7 +200,7 @@ TEST(TargetRouter, RejectsWhenChannelHasNoPublisher)
     EXPECT_EQ(verdict.code, VerdictCode::NoPublisher);
 }
 
-/** 没有声明来源的提交不允许占用任何通道。 */
+/** 没有声明来源的提交将被拒绝。 */
 TEST(TargetRouter, RejectsIntentWithoutSource)
 {
     RouterHarness harness;
@@ -255,7 +227,7 @@ TEST(TargetRouter, RejectsNonFinitePose)
     EXPECT_TRUE(harness.left().empty());
 }
 
-/** 坐标系换算不可用时拒绝，而不是按原值发出去。 */
+/** 坐标系换算不可用时返回 NoTransform 并拒绝发布。 */
 TEST(TargetRouter, RejectsWhenTransformUnavailable)
 {
     RouterHarness harness;
@@ -300,7 +272,7 @@ TEST(TargetRouter, RvizPreemptsVr)
     EXPECT_TRUE(arc::isContentionVerdict(vr_again.code));
 }
 
-/** 同优先级的两个来源不能互相抢占：后到者拿到 Busy。 */
+/** 同优先级之间先占先得，后到者返回 Busy。 */
 TEST(TargetRouter, SamePriorityCannotPreempt)
 {
     RouterHarness harness;
@@ -458,12 +430,7 @@ TEST(TargetRouter, ReleaseDropsCachedCommand)
 // 交接渐入
 // ===========================================================================
 
-/**
- * 租约到期后由另一来源接管时，首帧从"上一次实际发出值"渐入，而不是直接跳到新目标。
- *
- * 到达条件说明：同优先级之间 claim 会被判 Busy，因此这条路径只在"原持有者租约
- * 已过期"时触发——previous_owner 仍读得到旧来源，于是走了交接渐入分支。
- */
+/** 租约到期后由另一来源接管时，首帧从上一次实际发出值渐入。 */
 TEST(TargetRouter, HandoverRampsFromLastPublished)
 {
     RouterHarness harness;
@@ -585,7 +552,7 @@ TEST(TargetRouter, ResetChannelToMeasuredAlignsCommand)
     EXPECT_NEAR(harness.left().front().position.z, 0.5, 1e-9);
 }
 
-/** 实测消息没有坐标系时拒绝复位：宁可保留旧目标，也不写入不可信位姿。 */
+/** 实测消息缺少坐标系时拒绝复位，保留原有目标。 */
 TEST(TargetRouter, ResetRejectsMeasuredWithoutFrame)
 {
     RouterHarness harness;

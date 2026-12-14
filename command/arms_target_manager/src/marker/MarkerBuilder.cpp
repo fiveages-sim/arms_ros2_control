@@ -1,12 +1,3 @@
-//
-// MarkerBuilder 实现：只生成 marker 消息，不含状态与发布逻辑。
-//
-// 关键点：
-//   * header.stamp 故意留 0（见头文件约束①）；
-//   * 无论是否可交互，主体 control 一定存在，controls 不会为空（约束②）；
-//   * 三种交互形态（ArmLike / HeadLike / BaseLike）的差异只在这里出现，
-//     MarkerScene 不按 marker 写分支。
-//
 #include "arms_target_manager/marker/MarkerBuilder.h"
 
 #include <array>
@@ -48,14 +39,14 @@ namespace arms_ros2_control::command
 
         visualization_msgs::msg::InteractiveMarker marker;
         marker.header.frame_id = frame_id_;
-        // stamp=0：让 RViz 每帧重新换算到 Fixed Frame（见头文件约束①）。
+        // stamp 保持 0，使 RViz 每帧按最新 TF 换算到 Fixed Frame。
         marker.header.stamp = builtin_interfaces::msg::Time();
         marker.name = spec.name;
         marker.description = spec.description;
         marker.pose = pose;
         marker.scale = interactive ? spec.interactive_scale : kHiddenScale;
 
-        // 主体 control：一定会 push_back，保证 controls 非空（见头文件约束②）。
+        // 始终追加主体 control，保证 controls 非空（RViz 客户端要求）。
         Control body;
         body.always_visible = true;
 
@@ -129,12 +120,7 @@ namespace arms_ros2_control::command
         return marker;
     }
 
-    /**
-     * @brief 追加六个拖拽手柄
-     *
-     * MOVE_AXIS / ROTATE_AXIS 沿 control 的局部 x 轴，因此：
-     *   绕 z 旋转 90° 把 x 轴映射到 y；绕 y 旋转 90° 把 x 轴映射到 z。
-     */
+    // MOVE_AXIS / ROTATE_AXIS 沿 control 局部 x 轴；通过绕 z/y 旋转 90° 映射到 y/z 轴。
     void MarkerBuilder::appendFull6Dof(
         visualization_msgs::msg::InteractiveMarker& marker)
     {
@@ -167,12 +153,7 @@ namespace arms_ros2_control::command
         }
     }
 
-    /**
-     * @brief 追加平面手柄
-     *
-     * 底盘只有平面位姿，z 平移与横滚/俯仰没有对应的求解目标，
-     * 因此不提供这些手柄，避免用户拖出一个不会生效的方向。
-     */
+    // 底盘平面手柄（x/y 平移 + 偏航旋转）。
     void MarkerBuilder::appendPlanar(
         visualization_msgs::msg::InteractiveMarker& marker)
     {
@@ -237,7 +218,7 @@ namespace arms_ros2_control::command
         }
         else
         {
-            // 未知颜色退化为灰色，避免默认黑（在深色背景上看不见）。
+            // 未知颜色默认使用灰色，在深色背景中仍可见。
             marker.color.r = 0.5f;
             marker.color.g = 0.5f;
             marker.color.b = 0.5f;

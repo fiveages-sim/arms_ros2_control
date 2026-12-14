@@ -1,16 +1,3 @@
-//
-// VrSession.cpp - 会话层实现：模式锁存、WBC 请求、单臂相位、全身会话。
-//
-// 组织方式：
-//   1. WbcView / WbcRequester   控制器回读 + 请求确认
-//   2. GripCombo                握把短按与方向抑制
-//   3. TopologyWatcher          主控制器拓扑
-//   4. ModeReporter             HUD 上报
-//   5. VrSession                模式真值与全部状态迁移
-//
-// 注意：VrSession 是唯一写锁存的地方。任何“顺便改一下锁存”的代码都应该改成
-//       调用这里的公开方法，否则光学握手/暂停语义/摇杆清理会漏掉。
-//
 #include "arms_target_manager/vr/VrSession.h"
 
 #include <algorithm>
@@ -77,12 +64,12 @@ namespace arms_ros2_control::command::vr
         const bool whole_body = ports_.whole_body_active && ports_.whole_body_active();
         if (whole_body)
         {
-            // 全身模式只允许「锁定 / 追踪」：普通模式遗留的随动一律切到追踪。
+            // 全身模式在锁定与追踪间切换。
             return view.base == WbcStateMsg::BASE_TRACKING
                 ? static_cast<uint8_t>(WbcStateMsg::BASE_LOCKED)
                 : static_cast<uint8_t>(WbcStateMsg::BASE_TRACKING);
         }
-        // 普通模式只允许「锁定 / 随动」：追踪不在循环里，先收回锁定。
+        // 普通模式在锁定与随动间切换。
         return view.base == WbcStateMsg::BASE_LOCKED
             ? static_cast<uint8_t>(WbcStateMsg::BASE_UNLOCKED)
             : static_cast<uint8_t>(WbcStateMsg::BASE_LOCKED);
@@ -242,9 +229,7 @@ namespace arms_ros2_control::command::vr
             return false;
         }
 
-        // 离开 OCS2 后控制器不会再消费这条命令，确认永远等不到。
-        // 必须立即丢弃：否则（摇杆一直没回中时）后续所有 WBC 组合键与
-        // Y/B 语义切换都会被“上一条请求仍在等待确认”挡住。
+        // 离开 OCS2 后控制器不会确认模式命令，直接清除待确认请求。
         if (!ports_.ocs2_active || !ports_.ocs2_active())
         {
             toggle_pending_ = false;
@@ -264,7 +249,7 @@ namespace arms_ros2_control::command::vr
         bool matches = false;
         if (toggle_target_ == WbcTarget::Base)
         {
-            // 底盘三态：必须与期望状态完全一致，不能用“非锁定”二态判据。
+            // 底盘为三态枚举，按期望目标值精确比对。
             matches = toggle_expected_base_ >= 0 &&
                       static_cast<int>(view.base) == toggle_expected_base_;
         }
@@ -299,7 +284,7 @@ namespace arms_ros2_control::command::vr
             return false;
         }
 
-        // 与开关请求同理：非 OCS2 时身体模式命令不会被确认，必须丢弃。
+        // 离开 OCS2 后清除待确认的身体模式请求。
         if (!ports_.ocs2_active || !ports_.ocs2_active())
         {
             body_pending_ = false;
@@ -575,9 +560,7 @@ namespace arms_ros2_control::command::vr
             return;
         }
 
-        // 只在距上次提问满一个周期时才重新提问：
-        // 定时器本身跑得比周期快，好让“结果已到”能尽快被应用，
-        // 但不要因此把 controller_manager 变成高频轮询源。
+        // 按检查间隔定时推送最新已就绪的查询结果，同时限制新请求的发送周期为 period_。
         if (now < next_request_at_)
         {
             return;
@@ -710,8 +693,7 @@ namespace arms_ros2_control::command::vr
         mirror_latch_ = node_->create_publisher<std_msgs::msg::Bool>(
             "teleop/mirror_mode", rclcpp::QoS(1).transient_local());
 
-        // mode_command：VR 是这条话题的唯一写者。话题名可由参数覆盖，
-        // 便于多机器人命名空间或测试时换名。
+        // mode_command 由 VR 模块发布，支持通过参数重映射话题名。
         const std::string mode_topic =
             stringParam(node_, "mode_command_topic", "mode_command");
         mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>(mode_topic, 10);
@@ -918,8 +900,7 @@ namespace arms_ros2_control::command::vr
             return;
         }
 
-        // 按“对端能力”而不是“当前是否存活”判断：头显静止时不产生新帧，
-        // ready 看起来像掉线，会静默退回带偏置的话题 R0。
+        // 按对端能力位进入握手（头显静止时不产生新帧）。
         if (deps_.optical && deps_.optical->supported())
         {
             deps_.optical->beginUpdateEnter();
@@ -1149,7 +1130,7 @@ namespace arms_ros2_control::command::vr
                                       ContractResult result,
                                       AnchorSource anchor)
     {
-        // 先建锚点：失败就保持抑制（origin_valid 为假时继续下发只会下发错误目标）。
+        // 锚点未建成时保持抑制，待下一帧重试。
         if (!deps_.rebaser->anchor(arm_side, anchor))
         {
             RCLCPP_WARN_THROTTLE(
@@ -1333,9 +1314,7 @@ namespace arms_ros2_control::command::vr
 
     void VrSession::toggleYbSemantics()
     {
-        // 语义锁存本身与 OCS2 无关：用户经常在进入 OCS2 之前就先把语义配好。
-        // 这里只要求「VR 已使能 + FULL_BODY」，命令下发与现役手臂的语义转换
-        // 推迟到 OCS2（控制器只在 OCS2 内消费 mode_command）。
+        // 仅在启用且处于 FULL_BODY 时允许切换锁存；OCS2 外的手臂命令会在后续进入时同步。
         if (!enabled_ || !fullBody())
         {
             RCLCPP_WARN(node_->get_logger(),
@@ -1596,12 +1575,6 @@ namespace arms_ros2_control::command::vr
         checkExpectation(msg);
     }
 
-    /**
-     * @brief 检查待确认的模式请求
-     *
-     * 只在收到控制器状态时检查，不额外开定时器：控制器不发状态时本来也没有
-     * 任何可确认的东西，超时的意义仅限于"发了命令却一直等不到"。
-     */
     void VrSession::checkExpectation(const WbcStateMsg& msg)
     {
         if (!expectation_)

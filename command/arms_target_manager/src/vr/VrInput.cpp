@@ -1,8 +1,3 @@
-//
-// VrInput.cpp - 设备订阅、夹爪控制与动作分派。
-//
-// 注意：本文件只做“翻译与转发”。任何“这个模式该不该响应”的判断都在 VrSession。
-//
 #include "arms_target_manager/vr/VrInput.h"
 
 #include <algorithm>
@@ -108,7 +103,7 @@ namespace arms_ros2_control::command::vr
                 }
             }));
 
-        // 骨架：骨盆/双肩只落库，不转发（映射只按需读 InputHub）。
+        // 骨盆与双肩仅写入 InputHub 供映射按需读取，不主动触发计算。
         subscriptions_.push_back(node_->create_subscription<PoseMsg>(
             "teleop/body_pelvis_pose", 10,
             [this](const PoseMsg::SharedPtr msg) { handleJoint(Joint::Pelvis, msg); }));
@@ -175,7 +170,6 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        // 手柄位姿是"来一帧用一帧"，不落库：回调直接分发。
         if (callbacks_.on_hand)
         {
             callbacks_.on_hand(side, toPose(*msg));
@@ -188,7 +182,6 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        // 头显位姿同上，不留缓存。
         if (callbacks_.on_head)
         {
             callbacks_.on_head(toPose(*msg));
@@ -211,7 +204,6 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        // 摇杆/握把每帧直接交给 ActionRouter 与映射层，不留缓存。
         if (callbacks_.on_sticks)
         {
             callbacks_.on_sticks(*msg);
@@ -357,7 +349,6 @@ namespace arms_ros2_control::command::vr
             return;
         }
         bus_->publishSwitch(controller, open);
-        // 开合命令也要写进位置缓存：它是“最后一次下发的夹爪位置”的唯一真相。
         last_percent_[controller] = open ? 1.0 : 0.0;
     }
 
@@ -425,10 +416,10 @@ namespace arms_ros2_control::command::vr
             return;
         }
 
+        // 接管阶段：① 等待扳机松开 -> ② 等待扳机扣回到保持位置 -> ③ 1:1 接管。
         const size_t i = index(target);
         if (!armed_[i])
         {
-            // ① 组合键的收尾释放期：13/14 必须扣着扳机才能触发，松开只是收尾。
             if (!saw_release_[i])
             {
                 if (hand_percent >= 0.9)
@@ -440,7 +431,6 @@ namespace arms_ros2_control::command::vr
                                      sideName(target));
                 return;
             }
-            // ② 已松开过，但还没扣回到夹爪所在位置：保持原位。
             if (hand_percent > hold_[i])
             {
                 RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
@@ -448,7 +438,6 @@ namespace arms_ros2_control::command::vr
                                      sideName(target), hold_[i], hand_percent);
                 return;
             }
-            // ③ 扳机走到夹爪当前位置：从这里 1:1 接管，无跳变。
             armed_[i] = true;
             RCLCPP_INFO(node_->get_logger(), "🕹️ [%s夹爪] 比例控制已接管（接管点 %.2f）",
                         sideName(target), hand_percent);
@@ -547,7 +536,7 @@ namespace arms_ros2_control::command::vr
         const bool open = value == 1;
         open_[index(side)] = open;
 
-        // 同步位置缓存，覆盖外部节点（RViz 面板 / teleop）下发的开关命令。
+        // 同步位置缓存以匹配外部下发的开关命令。
         const std::string& controller =
             side == Side::Left ? left_controller_ : right_controller_;
         if (!controller.empty())

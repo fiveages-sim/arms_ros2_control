@@ -1,14 +1,3 @@
-//
-// NodeParams 实现：集中声明、换算与校验节点入口参数。
-//
-// 关键点：
-//   * 单位换算只在这里做（例如 capture_settle_ms → 秒）；
-//   * 非法值一律回退到安全默认并 WARN，不抛异常；
-//   * 条件编译只在这里出现一次（kHasLinaPlanning）。
-//
-// 注意：
-//   modules 仍只接收值；新增参数请同时更新 NodeParams.h 与 doc。
-//
 #include "NodeParams.h"
 
 #include <cmath>
@@ -18,12 +7,6 @@ namespace arms_ros2_control::command
 {
     namespace
     {
-        /**
-         * @brief 校验 RPY 偏置是否为 3 个元素
-         * @param node 节点（日志）
-         * @param name 参数名
-         * @param rpy 读到的向量
-         */
         void warnBadRpy(const rclcpp::Node::SharedPtr& node,
                         const char* name,
                         const std::vector<double>& rpy)
@@ -36,10 +19,6 @@ namespace arms_ros2_control::command
             }
         }
 
-        /**
-         * @brief 读取人体到机器人平移偏置并做长度/量纲检查
-         * @return 合法向量；长度错误时返回零偏置
-         */
         std::vector<double> loadHumanOffset(const rclcpp::Node::SharedPtr& node)
         {
             auto offset = node->declare_parameter(
@@ -86,9 +65,7 @@ namespace arms_ros2_control::command
         params.manager.publish_rate = node->declare_parameter("publish_rate", 20.0);
         params.manager.marker_update_interval =
             node->declare_parameter("marker_update_interval", 0.05);
-        // 状态话题名与控制器名不在本文件消费（门面与 VR 装配根各自订阅，
-        // 用 core/StateTopics.h 的 stringParam() 读同一个参数），但必须在这里声明：
-        // 只有声明过的参数才会接受命令行 / YAML 覆盖。
+        // 声明供下游通过 stringParam() 读取的话题与控制器参数，确保命令行和 YAML 覆盖生效。
         node->declare_parameter("fsm_state_topic", std::string("fsm_state"));
         node->declare_parameter("fsm_command_topic", std::string("fsm_command"));
         node->declare_parameter("wbc_controller_name", std::string("ocs2_wbc_controller"));
@@ -141,8 +118,7 @@ namespace arms_ros2_control::command
         warnBadRpy(node, "body_src_to_ee_rpy_deg", options.body_src_to_ee_rpy_deg);
         warnBadRpy(node, "head_src_to_ee_rpy_deg", options.head_src_to_ee_rpy_deg);
 
-        // 人体系 → 机体系的固定平移偏置（米，H 系：x 前 / y 左 / z 上），
-        // 用于补偿人体 footprint 与机器人 footprint 原点定义不同带来的整体位移。
+        // H 系（x 前 / y 左 / z 上，单位 m）下的固定平移偏置。
         options.human_to_robot_offset_xyz = loadHumanOffset(node);
 
         options.filter_alpha = node->declare_parameter("absolute_filter_alpha", 0.3);
@@ -154,7 +130,6 @@ namespace arms_ros2_control::command
             node->declare_parameter("body_anchor_lambda", 1.0);
         options.geometry_tolerance =
             node->declare_parameter("skeleton_geometry_tolerance", 0.2);
-        // 接管渐入：只在「开启全部跟踪」与「数据恢复」的过渡段限速，收敛后直通。
         options.pose_ramp_enable =
             node->declare_parameter("absolute_ramp_enable", true);
         options.pose_ramp_max_linear_velocity =
@@ -188,7 +163,6 @@ namespace arms_ros2_control::command
 
     void logNodeParams(const rclcpp::Node::SharedPtr& node, const NodeParams& params)
     {
-        // 合并自 main 的启动日志收敛：只在配置不一致时告警，其余摘要由入口的 Ready 行输出。
         const bool auto_detected_dual_arm = params.manager.hand_controllers.size() > 1;
         if (!params.manager.hand_controllers.empty() &&
             params.manager.dual_arm_mode != auto_detected_dual_arm)

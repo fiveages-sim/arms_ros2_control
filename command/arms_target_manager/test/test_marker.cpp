@@ -1,14 +1,3 @@
-//
-// marker 层测试：spec 表、消息构建、显示场景可见性、耦合跟随几何。
-//
-// 覆盖重点：
-//   ① MarkerSpec 表本身自洽（名字唯一、数量与枚举一致、手柄形态无矛盾组合）；
-//   ② MarkerBuilder 的硬约束——controls 永不为空（空 controls 会让 RViz 段错误）、
-//      stamp 恒为 0、不可交互时缩到不可见且全透明；
-//   ③ MarkerScene 的可见性跟随快照，且"不存在"的目标（单臂模式右臂、
-//      未开启的头部）不会被插入；
-//   ④ 耦合跟随保持相对位姿。
-//
 #include <array>
 #include <cmath>
 #include <set>
@@ -192,7 +181,7 @@ TEST(MarkerBuilder, NonInteractiveShrinksAndTurnsTransparent)
             EXPECT_FLOAT_EQ(body.color.a, 0.0f);
         }
     }
-    // 不可交互时不应再有拖拽手柄。
+    // 不可交互时去掉拖拽手柄。
     EXPECT_EQ(countMode(hidden, visualization_msgs::msg::InteractiveMarkerControl::MOVE_AXIS), 0u);
     EXPECT_EQ(countMode(hidden, visualization_msgs::msg::InteractiveMarkerControl::ROTATE_AXIS), 0u);
 }
@@ -215,7 +204,7 @@ TEST(MarkerBuilder, BaseLikeGetsPlanarHandlesOnly)
     const auto marker = builder.build(
         arc::MarkerId::Base, makePose(0, 0, 0), arc::MarkerState::Continuous, true);
 
-    // 平面：x/y 平移 + 偏航旋转，不能出现 z 平移或横滚/俯仰。
+    // 平面手柄：仅含 x/y 平移与偏航旋转。
     EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::MOVE_AXIS), 2u);
     EXPECT_EQ(countMode(marker, visualization_msgs::msg::InteractiveMarkerControl::ROTATE_AXIS), 1u);
     // 主体只弹菜单，不参与拖动。

@@ -1,18 +1,4 @@
-//
-// HandCommandBus - 手部（夹爪/灵巧手）命令的唯一出口。
-//
-// 作用：
-//   把“控制器名 → 发布器”的映射收拢到一处，对外只给四个入口：
-//     controllerFor / controllerForSide  名字解析；
-//     publishSwitch / publishPercent     真正发命令。
-//
-// 输入：控制器名列表（来自 hand_controllers 参数，第 0 个为左）。
-// 输出：<controller>/target_command（开关）与 <controller>/target_percent（百分比）。
-//
-// 注意：
-//   以前 VR 和摇杆/键盘各维护一套映射，同一条手可能被两套逻辑并发写入；
-//   新增手部输入请调用这里的方法，不要再自己 create_publisher。
-//
+// 手部（夹爪/灵巧手）命令的统一发布出口。
 #pragma once
 
 #include <map>
@@ -31,11 +17,6 @@ namespace arms_ros2_control::command
     class HandCommandBus
     {
     public:
-        /**
-         * @brief 构造手部命令出口
-         * @param node ROS 节点，用于按需创建发布器
-         * @param controllers 手部/夹爪控制器名列表；第 0 个为左，第 1 个为右
-         */
         HandCommandBus(rclcpp::Node::SharedPtr node,
                        std::vector<std::string> controllers);
 
@@ -45,16 +26,16 @@ namespace arms_ros2_control::command
             return controllers_;
         }
 
-        /** control_input 里的 target 编号 → 控制器名（多于一个时按 1 开始编号）。 */
+        /** target 编号（从 1 开始）映射为控制器名。 */
         [[nodiscard]] std::string controllerFor(int32_t target) const;
 
-        /** 左右侧 → 控制器名（按列表顺序，第 0 个为左）。 */
+        /** 左右侧映射为控制器名（第 0 个为左）。 */
         [[nodiscard]] std::string controllerForSide(Side side) const;
 
         /** 开关命令：open=true 张开，false 闭合。 */
         void publishSwitch(const std::string& controller, bool open);
 
-        /** 百分比命令：0=完全闭合，1=完全张开。 */
+        /** 百分比命令：0=闭合，1=张开。 */
         void publishPercent(const std::string& controller, double percent);
 
     private:

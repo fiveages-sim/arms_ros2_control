@@ -1,9 +1,3 @@
-//
-// VrMapping.cpp - 目标层实现：提交出口、三类映射、底盘遥控与摇杆分流。
-//
-// 注意：这里的数学（相对增量、骨架变形、锚定）是从行为基线原样保留下来的，
-//       重写只改变组织方式，不改变公式。要改公式请先改测试的期望值。
-//
 #include "arms_target_manager/vr/VrMapping.h"
 
 #include <algorithm>
@@ -219,12 +213,11 @@ namespace arms_ros2_control::command::vr
             return;
         }
 
+        // 控制器禁用该臂期间，提交实测末端位姿保持与底盘跟随同步。
         const Side arm_side = deps_.session->handleOf(handle_side);
         if (deps_.session->enabled() && deps_.session->fullBody() &&
             !deps_.session->prepareArmInput(arm_side))
         {
-            // 控制器把该臂禁用了：VR 不再驱动它，但目标要贴着实测末端走，
-            // 否则底盘一移动，marker 和恢复点都会留在世界系旧位置。
             holdAtMeasured(arm_side);
             return;
         }
@@ -260,8 +253,7 @@ namespace arms_ros2_control::command::vr
             return;
         }
 
-        // 增量与锚点都在跟随系中相加，最后一次性换算到控制器系：
-        // 底盘移动时目标跟着一起走，而不是冻结在世界系的旧位置。
+        // 增量与锚点均在跟随系内合成后再统一换算到控制器系，使目标随底盘保持。
         const Pose local = math::relativeTarget(
             vr_current, vr_origin, Pose{}, deps_.session->mirror(),
             deps_.session->mirrorProfile());
@@ -295,8 +287,6 @@ namespace arms_ros2_control::command::vr
             suppressed_[index(arm_side)] = true;
             if (deps_.submitter)
             {
-                // 交还控制权并清掉交接缓存：下一帧直接出现在实测位置，不再从
-                // 旧目标平滑“飞”过来。
                 deps_.submitter->release(arm_side);
             }
             arm_state.origin_valid = false;
@@ -954,13 +944,12 @@ namespace arms_ros2_control::command::vr
 
         const bool unlocked = deps_.session->wbc().baseUnlocked();
         const bool fresh = !anchor_valid_;
+        // 锚点随底盘同步刷新，保持目标相对底座位置稳定。
         if (!unlocked || fresh)
         {
-            // 底盘锁定（或首次锚定）：锚点随底座实时刷新，目标围绕机器人。
             anchor_M_ = T_M_base * T_H_world.inverse();
             anchor_valid_ = true;
         }
-        // 解锁期间 anchor_M_ 冻结：marker 锚定世界系，人体走动时远离机器人。
 
         const bool changed = !fresh && (anchor_unlocked_ != unlocked);
         anchor_unlocked_ = unlocked;
@@ -991,8 +980,7 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        // 锁定 ↔ 解锁切换时目标语义变化：从最后下发目标重新按速度约束过渡。
-        // 刻意不用实测位姿——切换瞬间目标本身连续，用实测会把跟踪误差回抽成倒退。
+        // 锁定与解锁切换时从最后下发目标按速度约束平滑过渡。
         armRamps(/*anchor_at_measured=*/false);
     }
 
@@ -1161,7 +1149,7 @@ namespace arms_ros2_control::command::vr
         if (!deps_.robot_current_pose || !deps_.robot_current_pose(side, measured) ||
             !measured.finite())
         {
-            // 没有实测位姿时不要凭空选一个起点：退化为直通，由 sink 决定如何过渡。
+            // 缺少实测位姿时重置为直通。
             ramp.reset();
             return;
         }
@@ -1418,21 +1406,19 @@ namespace arms_ros2_control::command::vr
         {
             return;
         }
-        // 与胸/头/双臂一致：没有开启「全部跟踪」时不下发任何骨架目标。
-        // 全身模式进入时底盘会被切到 BASE_TRACKING，如果这里不看跟踪锁存，
-        // 底盘会仅仅因为 footprint 在发布就一直追着人走。
+        // 未开启「全部跟踪」时退出，防止底盘跟踪状态触发追踪目标下发。
         if (!deps_.session->absoluteTracking())
         {
             base_tracking_latched_ = false;
             return;
         }
-        // 只有追踪（BASE_TRACKING）才写 base_target；锁定/随动没有显式位姿目标。
+        // 仅在 BASE_TRACKING 状态发布 base_target。
         if (!deps_.target_manager->isBaseTracking())
         {
             base_tracking_latched_ = false;
             return;
         }
-        // 锚点建在世界系：marker 固定系必须与控制系一致，否则锚点随底盘漂移会自激。
+        // 世界系锚点要求 marker 固定系与控制系一致。
         if (!deps_.target_manager->shouldShowBaseMarker())
         {
             RCLCPP_WARN_THROTTLE(
@@ -1524,15 +1510,13 @@ namespace arms_ros2_control::command::vr
             // 免得禁用期间 marker 还被上一轮的目标顶住。
             deps_.submitter->release(side);
         }
+        // 单臂刚恢复时以实测末端为起点做接管渐入。
         if (suppressed)
         {
             if (!deps_.session->prepareWholeBodyArm(side))
             {
-                return; // 仍在禁用：本帧不下发
+                return;
             }
-            // prepare 成功 = 本帧刚恢复。骨架绝对映射没有相对增量，
-            // 不重布渐入就会从「禁用时的旧目标」一步跳到当前骨架手位姿；
-            // 这里以实测末端为起点，按限速移动到当前手柄/骨架位姿。
             suppressed_[index(side)] = false;
             armRampFromMeasured(side);
             RCLCPP_INFO(node()->get_logger(),
@@ -1540,7 +1524,6 @@ namespace arms_ros2_control::command::vr
         }
         else if (was_suppressed)
         {
-            // 抑制被别的路径解除（没有走 prepare）：同样要以实测为起点渐入。
             armRampFromMeasured(side);
         }
 
@@ -1646,8 +1629,7 @@ namespace arms_ros2_control::command::vr
 
         deps_.ledger->resetSmoothing();
 
-        // 目标汇聚层仍缓存着上一轮实际发出的位姿，会在控制权换手时从它过渡。
-        // 那个位姿已不代表机器人当前状态，必须清掉，起点统一交给渐入锚点。
+        // 清空上一轮路由发送缓存，使渐入锚点作为统一起点。
         if (deps_.target_manager && deps_.target_manager->router())
         {
             deps_.target_manager->router()->invalidate();
@@ -1674,7 +1656,7 @@ namespace arms_ros2_control::command::vr
         deps_.ledger->resetSmoothing();
         resetRamps();
 
-        // 交还臂目标独占标志（消费者是手柄/键盘的 control_input 速度流）。
+        // 释放控制输入速度流阻塞。
         if (deps_.target_manager)
         {
             deps_.target_manager->setArmVrActive(true, false);
@@ -1854,26 +1836,21 @@ namespace arms_ros2_control::command::vr
             (*deps_.handles)[index(Side::Right)].stick.setZero();
         }
 
-        // ---- 身体模式请求 pending：必须与摇杆分流无关地推进 ----
-        // 解除条件是「控制器确认 + 左摇杆回中」。底盘遥控期间左摇杆被底盘占用，
-        // 如果把它放在底盘分支之后，请求永远等不到回中而卡死，后续身体模式
-        // 请求会被“上一条仍在等待确认”拒绝。
+        // 身体模式确认与左摇杆回中需在底盘分流前独立推进。
         const bool body_busy = deps_.session->advanceBodyRequest();
 
-        // ---- 底盘遥控：进入该模式后摇杆不再驱动末端 ----
+        // 底盘遥控期间：摇杆切换至底盘/腰部，存储态保持目标相对底盘随动。
         if (deps_.chassis->active())
         {
             chassisStick();
             if (!deps_.session->updateMode())
             {
-                // 存储态本来不发目标；底盘一动，最后目标就留在世界系旧位置。
-                // 这里按跟随系重发一次，让目标与 marker 跟着底盘走。
                 deps_.arms_mapper->holdAllAnchorTargets();
             }
             return;
         }
 
-        // ---- 身体模式请求 pending：左摇杆既不给腰部也不给左臂 ----
+        // 身体模式请求等待回中期间保留右臂摇杆，暂缓左臂与腰部。
         if (body_busy)
         {
             deps_.arms_mapper->onStick(Side::Right);
@@ -1897,12 +1874,10 @@ namespace arms_ros2_control::command::vr
 
     void VrMapping::bodyStick()
     {
-        // 腰部增量直接改 BodyMarker 绝对目标，不依赖双臂的更新/存储状态。
         if (!deps_.session->enabled() || !deps_.target_manager ||
             !deps_.session->bodyTrackingActive())
         {
-            // 已经要求了「跟随」却仍被挡下时，说明是 HEAD_FORWARD 把腰部抢走了：
-            // 那种模式下腰部由旧式头部耦合约束决定，显式位姿目标会被控制器忽略。
+            // 已开启 BODY_TRACKING 但被 HEAD_FORWARD 占用腰部时输出提示。
             if (deps_.session->enabled() && deps_.session->ocs2() &&
                 deps_.session->wbc().bodyTracking() &&
                 deps_.session->wbc().head ==

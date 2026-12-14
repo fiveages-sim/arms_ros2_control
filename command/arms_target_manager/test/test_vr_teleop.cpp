@@ -1,21 +1,3 @@
-//
-// test_vr_teleop.cpp - VR 遥操作端到端回归。
-//
-// 覆盖范围（真节点 + 真 ArmsTargetManager + 真 VrTeleopHandler，假设备与假控制器）：
-//   * 使能：右手柄不触发、左手柄到达即自动使能；
-//   * 普通模式：存储态不发目标、更新态按相对增量下发、退回存储即冻结；
-//   * 镜像：切换后左手柄驱动右臂，且镜像会把状态打回存储；
-//   * 单臂：暂停后目标冻结、恢复后从最后一次下发目标连续续接；
-//   * 全身：缺骨架拒绝、进入时下发 BODY/HEAD 跟踪、底盘锁定↔追踪、四类目标与底盘目标；
-//   * 底盘遥控：摇杆 → /cmd_vel 数值；
-//   * 夹爪：扳机模拟量 → 比例目标；
-//   * FSM 离开 OCS2：自动退回存储并停止下发。
-//
-// 约定：
-//   * 增量参考系、实测位姿与目标坐标系都取 "world"，因此本测试不需要任何 TF；
-//   * 假控制器只实现“收到命令就改状态并回读”的最小闭环，用来验证确认/回中逻辑；
-//   * 断言看的是话题上的数值，不是内部字段——这样才真的回答“机器人会不会动”。
-//
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -47,9 +29,7 @@
 
 #include "vr_test_env.h"
 
-// Zenoh 的 atexit 钩子会在进程退出时再次调用 rmw API，此时 Tokio 线程局部存储
-// 已销毁，钩子内部 panic 并 abort（退出码 134/134→-6）。必须在 main 返回前显式
-// shutdown，钩子才会变成空操作。
+// 显式 shutdown 以避免 Zenoh RMW atexit 钩子触发 abort。
 [[maybe_unused]] const int kRosShutdownGuard =
     vr_test::registerRosShutdownGuard();
 
@@ -80,10 +60,7 @@ namespace
     }
 
     /**
-     * @brief 先初始化 ROS 再建执行器
-     *
-     * executor 构造时就要在全局 context 上建 guard condition，
-     * 因此它不能出现在 ensureRosInitialized() 之前的成员初始化列表里。
+     * 先初始化 ROS context 再创建 executor（确保 guard condition 有有效 context）。
      */
     std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> makeExecutor()
     {
@@ -101,14 +78,7 @@ namespace
         return pose;
     }
 
-    /**
-     * @brief 端到端测试台
-     *
-     * 两个节点：
-     *   sut   —— 被测系统（ArmsTargetManager + VrTeleopHandler + 统一入口）；
-     *   io    —— 假设备与假控制器，并订阅全部目标话题。
-     * ROS 2 节点收不到自己发布的消息，所以发布与订阅必须分节点。
-     */
+    /** sut 与 io 分属两个节点，避免同节点回环忽略发布消息。 */
     class TeleopHarness
     {
     public:
@@ -205,14 +175,7 @@ namespace
             spin(60);
         }
 
-        /**
-         * @brief 一帧完整骨架：全身准入与映射都需要它保持新鲜。
-         *
-         * 连发两遍：全身准入要求躯干/双臂/footprint 同时新鲜，而 DDS 不保证跨话题
-         * 送达顺序——第一遍里 spine3 的回调可能早于肩部/手部/footprint 到达，于是
-         * 那一次触发会因「骨架超时」被拒绝。第二遍的触发一定能看到完整的一帧。
-         * 真实头显是连续流（30~90 Hz），等效于天然的多次重发。
-         */
+        /** 连发两遍确保所有跨话题骨架字段处于同一新鲜窗口内。 */
         void sendSkeleton(double hand_forward = 0.30,
                           double footprint_x = 0.0,
                           double footprint_yaw = 0.0)
@@ -882,14 +845,7 @@ TEST(VrTeleop, EnteringOcs2AlignsExpectationToMeasured)
     EXPECT_NEAR(sent.position.z, 0.50, 1e-6);
 }
 
-/**
- * @brief 11 / 12 必须真的发到 fsm_command 上
- *
- * 回归用例：动作路由构造时 fsm_state 订阅还不存在，装配根必须在构造末尾把
- * 状态读取与命令出口回填进去（`ActionRouter::bindFsm`）。漏掉回填时真实设备上
- * 按 11/12 只会打「FSM 请求被忽略：装配根没有注入状态/出口」，而状态机与门面都正常。
- * 光看日志无法区分"没接入"和"状态不允许"，所以必须断言话题上真的收到了命令。
- */
+/** 验证 11/12 FSM 按键通过 ActionRouter::bindFsm 正确发至 fsm_command。 */
 TEST(VrTeleop, FsmButtonsReachCommandTopic)
 {
     TeleopHarness harness;
@@ -1204,7 +1160,7 @@ TEST(VrTeleop, GripperIgnoredInStorageUntilUpdate)
     TeleopHarness harness;
     harness.sendHand(Side::Left, 0.0, 0.0, 0.0);
 
-    // 存储态：VR 扳机不得覆盖摇杆/键盘/面板的 hand_command。
+    // 存储态下让出 hand_command，确保不覆盖摇杆/键盘/面板控制。
     harness.sendTriggers(/*left_pull=*/0.0, /*right_pull=*/0.0);
     harness.sendTriggers(/*left_pull=*/0.5, /*right_pull=*/0.0);
     harness.spin(300);
