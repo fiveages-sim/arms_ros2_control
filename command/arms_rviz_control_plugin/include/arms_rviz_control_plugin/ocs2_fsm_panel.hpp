@@ -100,6 +100,11 @@ private:
   int getCurrentBaseModeIndex() const;
   QString getBaseModeCommand(int modeIndex) const;
 
+  // ROS2
+  rclcpp::Node::SharedPtr node_;
+  rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr fsm_command_publisher_;
+  rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_state_sub_;
+
   // WBC ROS2
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mode_command_pub_;
   rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr capability_sub_;
