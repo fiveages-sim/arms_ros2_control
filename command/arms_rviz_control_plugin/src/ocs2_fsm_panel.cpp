@@ -11,6 +11,7 @@
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QScreen>
+#include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QStyledItemDelegate>
 #include <QAbstractItemView>
@@ -187,6 +188,7 @@ namespace arms_rviz_control_plugin
         switch_pose_btn_->setStyleSheet(buttonStyle("#FF5722"));
         button_layout->addWidget(switch_pose_btn_.get());
 
+        // HOLD → OCS2, MOVEJ, COMPLIANCE 同一行
         auto* hold_to_row = new QHBoxLayout();
         hold_to_row->setSpacing(2);
         hold_to_ocs2_btn_ = std::make_unique<QPushButton>("OCS2", this);
@@ -195,6 +197,9 @@ namespace arms_rviz_control_plugin
         hold_to_movej_btn_ = std::make_unique<QPushButton>("MOVEJ", this);
         hold_to_movej_btn_->setStyleSheet(buttonStyle("#009688"));
         hold_to_row->addWidget(hold_to_movej_btn_.get());
+        hold_to_compliance_btn_ = std::make_unique<QPushButton>("COMPLIANCE", this);
+        hold_to_compliance_btn_->setStyleSheet(buttonStyle("#4CAF50"));
+        hold_to_row->addWidget(hold_to_compliance_btn_.get());
         button_layout->addLayout(hold_to_row);
 
         auto* to_hold_row = new QHBoxLayout();
@@ -207,6 +212,44 @@ namespace arms_rviz_control_plugin
         to_hold_row->addWidget(movej_to_hold_btn_.get());
         button_layout->addLayout(to_hold_row);
 
+        // COMPLIANCE → HOLD (command = 2)
+        compliance_to_hold_btn_ = std::make_unique<QPushButton>("HOLD", this);
+        compliance_to_hold_btn_->setStyleSheet(buttonStyle("#FF9800"));
+        button_layout->addWidget(compliance_to_hold_btn_.get());
+
+        // COMPLIANCE stiffness presets: 软 / 中 / 硬
+        compliance_preset_row_ = std::make_unique<QWidget>(this);
+        auto* preset_layout = new QHBoxLayout(compliance_preset_row_.get());
+        preset_layout->setContentsMargins(0, scaled(2), 0, 0);
+        preset_layout->setSpacing(2);
+        auto* preset_label = new QLabel("刚度:", compliance_preset_row_.get());
+        preset_label->setStyleSheet(QString("QLabel { font-size: %1px; }").arg(scaled(12)));
+        compliance_soft_btn_ = std::make_unique<QPushButton>("软", this);
+        compliance_medium_btn_ = std::make_unique<QPushButton>("中", this);
+        compliance_hard_btn_ = std::make_unique<QPushButton>("硬", this);
+        compliance_custom_btn_ = std::make_unique<QPushButton>("自定义", this);
+        compliance_soft_btn_->setCheckable(true);
+        compliance_medium_btn_->setCheckable(true);
+        compliance_hard_btn_->setCheckable(true);
+        compliance_custom_btn_->setCheckable(true);
+        compliance_soft_btn_->setToolTip(
+            "软：位姿跟踪更柔、力轴更顺从（低 K / 低 D）");
+        compliance_medium_btn_->setToolTip(
+            "中：默认刚度（控制器默认参数）");
+        compliance_hard_btn_->setToolTip(
+            "硬：位姿跟踪更刚、力轴更硬（高 K / 高 D）");
+        compliance_custom_btn_->setToolTip(
+            "自定义：不覆盖任何参数，直接用 compliance.yaml（或 ros2 param set 在线调过）的值");
+        preset_layout->addWidget(preset_label);
+        preset_layout->addWidget(compliance_soft_btn_.get());
+        preset_layout->addWidget(compliance_medium_btn_.get());
+        preset_layout->addWidget(compliance_hard_btn_.get());
+        preset_layout->addWidget(compliance_custom_btn_.get());
+        button_layout->addWidget(compliance_preset_row_.get());
+        compliance_preset_row_->setVisible(false);
+        updateCompliancePresetButtonStyles();
+
+        // HOLD → HOME (command = 1)
         hold_to_home_btn_ = std::make_unique<QPushButton>("HOME", this);
         hold_to_home_btn_->setStyleSheet(buttonStyle("#9C27B0"));
         button_layout->addWidget(hold_to_home_btn_.get());
@@ -421,16 +464,96 @@ namespace arms_rviz_control_plugin
 
         main_layout->addWidget(wbc_container_.get(), 0, Qt::AlignHCenter);
 
+        // ── 全身联合 QP（腰部模式 / 联合 QP 参与的手臂）──
+        // 从 ComplianceForcePanel 移到这里：和「身体模式」「头部模式」同属
+        // 全身层面的一次性设置，排在一起比塞在力控面板里更好找。
+        // 排版与配色直接复用上面 body_combo_box_ 的样式，尺寸也按同一套比例。
+        waist_qp_container_ = std::make_unique<QWidget>(this);
+        waist_qp_container_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        auto* qp_outer = new QVBoxLayout(waist_qp_container_.get());
+        qp_outer->setContentsMargins(0, scaled(4), 0, 0);
+        qp_outer->setSpacing(scaled(3));
+
+        auto* qp_grid = new QGridLayout();
+        qp_grid->setContentsMargins(0, 0, 0, 0);
+        qp_grid->setHorizontalSpacing(scaled(8));
+        qp_grid->setVerticalSpacing(scaled(3));
+        qp_grid->setColumnMinimumWidth(0, pair_label_width);
+
+        const auto make_qp_combo = [&](QComboBox* combo) {
+            combo->setFixedSize(switch_width, combo_height);
+            combo->setStyleSheet(body_combo_box_->styleSheet());
+            // itemData 就是参数原文；读取失败时保持 -1 + placeholder，不造假选项。
+            combo->setCurrentIndex(-1);
+        };
+
+        waist_mode_combo_ = std::make_unique<QComboBox>(this);
+        make_qp_combo(waist_mode_combo_.get());
+        waist_mode_combo_->addItem("自由", QString::fromUtf8("qp_always"));
+        waist_mode_combo_->addItem("被动", QString::fromUtf8("qp_gated"));
+        waist_mode_combo_->setPlaceholderText("读取中…");
+        waist_mode_combo_->setToolTip(
+            "compliance_waist_mode\n"
+            "自由：qp_always —— 腰部关节常驻联合 QP，主动分担手臂负载。\n"
+            "被动：qp_gated —— 平时保持当前指令，只在手臂条件数超阈、接近限位\n"
+            "或伸展比超阈时才把腰放进 QP。");
+
+        joint_solve_arms_combo_ = std::make_unique<QComboBox>(this);
+        make_qp_combo(joint_solve_arms_combo_.get());
+        joint_solve_arms_combo_->addItem("双臂", QString::fromUtf8("both"));
+        joint_solve_arms_combo_->addItem("左臂", QString::fromUtf8("left"));
+        joint_solve_arms_combo_->addItem("右臂", QString::fromUtf8("right"));
+        joint_solve_arms_combo_->setPlaceholderText("读取中…");
+        joint_solve_arms_combo_->setToolTip(
+            "compliance_joint_solve_arms —— 联合 QP 追踪哪只手的 target\n"
+            "双臂：两侧任务行一起求解（默认，腰同时服务两只手）。\n"
+            "左臂/右臂：只把该侧手臂放进 QP，另一侧关节指令冻结。\n"
+            "注意：冻结的是关节，腰部运动仍会带着那条手臂整体平移。");
+
+        auto* waist_label = new QLabel("腰部模式", this);
+        waist_label->setFixedWidth(pair_label_width);
+        waist_label->setStyleSheet(label_style);
+        auto* arms_label = new QLabel("联合 QP", this);
+        arms_label->setFixedWidth(pair_label_width);
+        arms_label->setStyleSheet(label_style);
+        qp_grid->addWidget(waist_label, 0, 0, Qt::AlignVCenter | Qt::AlignLeft);
+        qp_grid->addWidget(waist_mode_combo_.get(), 0, 1, Qt::AlignVCenter | Qt::AlignLeft);
+        qp_grid->addWidget(arms_label, 1, 0, Qt::AlignVCenter | Qt::AlignLeft);
+        qp_grid->addWidget(joint_solve_arms_combo_.get(), 1, 1,
+                           Qt::AlignVCenter | Qt::AlignLeft);
+        qp_outer->addLayout(qp_grid);
+
+        waist_qp_hint_label_ = std::make_unique<QLabel>(
+            "选中即写参数，不需要「应用」。仅全身控制器有效。", this);
+        waist_qp_hint_label_->setWordWrap(true);
+        waist_qp_hint_label_->setStyleSheet(
+            QString("QLabel { color: #666; font-size: %1px; }").arg(scaled(11)));
+        qp_outer->addWidget(waist_qp_hint_label_.get());
+
+        waist_qp_container_->setFixedSize(panel_width,
+                                          waist_qp_container_->sizeHint().height());
+        main_layout->addWidget(waist_qp_container_.get(), 0, Qt::AlignHCenter);
+        waist_qp_container_->setVisible(false);   // 只在 COMPLIANCE 下显示
+
+        // Reserve the full WBC height before its initially hidden controls are shown.
         const auto margins = main_layout->contentsMargins();
         setMinimumSize(panel_width + margins.left() + margins.right(),
             margins.top() + title_layout->sizeHint().height()
-            + main_layout->spacing() + wbc_container_->height() + margins.bottom());
+            + main_layout->spacing() + wbc_container_->height()
+            + main_layout->spacing() + waist_qp_container_->height()
+            + margins.bottom());
 
         connect(home_to_hold_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onHomeToHold);
         connect(hold_to_ocs2_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onHoldToOCS2);
         connect(ocs2_to_hold_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onOCS2ToHold);
         connect(hold_to_movej_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onHoldToMoveJ);
         connect(movej_to_hold_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onMoveJToHold);
+        connect(hold_to_compliance_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onHoldToCompliance);
+        connect(compliance_to_hold_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onComplianceToHold);
+        connect(compliance_soft_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onComplianceSoft);
+        connect(compliance_medium_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onComplianceMedium);
+        connect(compliance_hard_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onComplianceHard);
+        connect(compliance_custom_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onComplianceCustom);
         connect(hold_to_home_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onHoldToHome);
         connect(switch_pose_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onSwitchPose);
 
@@ -442,6 +565,10 @@ namespace arms_rviz_control_plugin
         connect(head_combo_box_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged), this, &OCS2FSMPanel::onHeadModeChanged);
         connect(body_combo_box_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged), this, &OCS2FSMPanel::onBodyModeChanged);
         connect(ocs2_to_hold_wbc_btn, &QPushButton::clicked, this, &OCS2FSMPanel::onOCS2ToHold);
+        connect(waist_mode_combo_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, &OCS2FSMPanel::onWaistModeChanged);
+        connect(joint_solve_arms_combo_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, &OCS2FSMPanel::onJointSolveArmsChanged);
 
         updateButtonVisibility();
 
@@ -467,6 +594,9 @@ namespace arms_rviz_control_plugin
             std::bind(&OCS2FSMPanel::onFsmStateReceived, this, std::placeholders::_1));
 
         subscribeModeTopics(false);
+
+        // 配置 COMPLIANCE 参数客户端与腰部联合 QP 控件（随 WBC 可用性刷新）。
+        refreshComplianceControllerBinding();
 
         wbc_poll_timer_ = std::make_unique<QTimer>(this);
         connect(wbc_poll_timer_.get(), &QTimer::timeout, this, [this]() { pollWbcController(); });
@@ -582,6 +712,7 @@ namespace arms_rviz_control_plugin
         current_wbc_state_ = arms_ros2_control_msgs::msg::WbcCurrentState{};
         clearSplitModeControls();
         subscribeModeTopics(true);
+        refreshComplianceControllerBinding();
         updateButtonVisibility();
     }
 
@@ -600,6 +731,7 @@ namespace arms_rviz_control_plugin
             wbc_container_->hide();
         }
         subscribeModeTopics(false);
+        refreshComplianceControllerBinding();
         updateButtonVisibility();
     }
 
@@ -633,6 +765,174 @@ namespace arms_rviz_control_plugin
         publishCommand(2);
     }
 
+    void OCS2FSMPanel::onHoldToCompliance()
+    {
+        publishCommand(5);
+    }
+
+    void OCS2FSMPanel::onComplianceToHold()
+    {
+        publishCommand(2);
+    }
+
+    void OCS2FSMPanel::onComplianceSoft()
+    {
+        applyComplianceStiffnessPreset(ComplianceStiffnessPreset::Soft);
+    }
+
+    void OCS2FSMPanel::onComplianceMedium()
+    {
+        applyComplianceStiffnessPreset(ComplianceStiffnessPreset::Medium);
+    }
+
+    void OCS2FSMPanel::onComplianceHard()
+    {
+        applyComplianceStiffnessPreset(ComplianceStiffnessPreset::Hard);
+    }
+
+    void OCS2FSMPanel::onComplianceCustom()
+    {
+        applyComplianceStiffnessPreset(ComplianceStiffnessPreset::Custom);
+    }
+
+    void OCS2FSMPanel::updateCompliancePresetButtonStyles()
+    {
+        auto style_for = [](bool selected, const QString& color) {
+            if (selected)
+            {
+                return QString(
+                    "QPushButton { background-color: %1; color: white; font-weight: bold; "
+                    "font-size: %2px; border: 2px solid #212121; }")
+                    .arg(color)
+                    .arg(scaled(13));
+            }
+            return QString(
+                "QPushButton { background-color: %1; color: white; font-weight: bold; "
+                "font-size: %2px; opacity: 0.85; }")
+                .arg(color)
+                .arg(scaled(13));
+        };
+
+        const bool soft = compliance_preset_ == ComplianceStiffnessPreset::Soft;
+        const bool medium = compliance_preset_ == ComplianceStiffnessPreset::Medium;
+        const bool hard = compliance_preset_ == ComplianceStiffnessPreset::Hard;
+        const bool custom = compliance_preset_ == ComplianceStiffnessPreset::Custom;
+
+        if (compliance_soft_btn_)
+        {
+            compliance_soft_btn_->setChecked(soft);
+            compliance_soft_btn_->setStyleSheet(style_for(soft, "#8BC34A"));
+        }
+        if (compliance_medium_btn_)
+        {
+            compliance_medium_btn_->setChecked(medium);
+            compliance_medium_btn_->setStyleSheet(style_for(medium, "#4CAF50"));
+        }
+        if (compliance_hard_btn_)
+        {
+            compliance_hard_btn_->setChecked(hard);
+            compliance_hard_btn_->setStyleSheet(style_for(hard, "#2E7D32"));
+        }
+        if (compliance_custom_btn_)
+        {
+            compliance_custom_btn_->setChecked(custom);
+            compliance_custom_btn_->setStyleSheet(style_for(custom, "#546E7A"));
+        }
+    }
+
+    void OCS2FSMPanel::applyComplianceStiffnessPreset(ComplianceStiffnessPreset preset)
+    {
+        compliance_preset_ = preset;
+        updateCompliancePresetButtonStyles();
+
+        // 依据关节位置环实测频响（sine sweep）：
+        //   等效纯延迟 τ≈34ms（相位随频率线性增长），>3Hz 起增益>1 谐振峰。
+        // 位置轴 v=K·Δx 经 J⁺ 积分闭环于真实关节，环路带宽 ωc=K：
+        //   K=30(4.8Hz) 落入谐振区 → 目标周围来回振荡（实测复现）。
+        //   K=15(2.4Hz) 相位滞后≈-32°，PM≈50°，远离谐振峰 → 各档固定以保证位置精度。
+        const std::vector<double> k_pos = {15.0, 15.0, 15.0, 10.0, 10.0, 10.0};
+        std::vector<double> d_force;
+        std::vector<double> cart_vmax;
+        double joint_vmax = 0.8;
+        double vel_lpf_alpha = 0.3;
+        double ki_leak = 0.5;
+        const char* name = "中";
+
+        // 自定义：一个参数都不写 —— 控制器保持 compliance.yaml 里加载的值
+        // （以及运行时 `ros2 param set` 在线调过的值）。这也是默认档，避免每次
+        // 进 COMPLIANCE 都把手工调好的参数覆盖掉。
+        if (preset == ComplianceStiffnessPreset::Custom)
+        {
+            RCLCPP_INFO(node_->get_logger(),
+                        "COMPLIANCE stiffness preset → 自定义：不覆盖参数，"
+                        "使用 compliance.yaml / 在线 param 当前值");
+            return;
+        }
+
+        switch (preset)
+        {
+            case ComplianceStiffnessPreset::Soft:
+                name = "软";
+                // 低 D（易让位）环路增益高，只适用于软接触面；刚性接触会振荡
+                d_force = {3000.0, 3000.0, 3000.0, 150.0, 150.0, 150.0};
+                cart_vmax = {0.10, 0.10, 0.10, 0.45, 0.45, 0.45};
+                joint_vmax = 0.5;
+                vel_lpf_alpha = 0.12;   // 更强虚拟惯性，补偿低 D 的高环路增益
+                ki_leak = 1.5;
+                break;
+            case ComplianceStiffnessPreset::Hard:
+                name = "硬";
+                // 高 D（对力最硬）→ 环路增益最低，刚性接触下最稳
+                d_force = {15000.0, 15000.0, 15000.0, 750.0, 750.0, 750.0};
+                cart_vmax = {0.15, 0.15, 0.15, 0.60, 0.60, 0.60};
+                joint_vmax = 0.6;
+                vel_lpf_alpha = 0.40;   // D 已足够大，无需过强低通
+                ki_leak = 0.5;
+                break;
+            case ComplianceStiffnessPreset::Medium:
+            default:
+                name = "中";
+                // = compliance.yaml 抗拖拽振荡调优值（D=8000, vel_lpf=0.15, ki_leak=1.0）
+                d_force = {8000.0, 8000.0, 8000.0, 400.0, 400.0, 400.0};
+                cart_vmax = {0.15, 0.15, 0.15, 0.60, 0.60, 0.60};
+                joint_vmax = 0.8;
+                vel_lpf_alpha = 0.15;
+                ki_leak = 1.0;
+                break;
+        }
+
+        if (!ocs2_param_client_)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "COMPLIANCE preset '%s' skipped: param client not ready", name);
+            return;
+        }
+
+        if (!ocs2_param_client_->service_is_ready())
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "COMPLIANCE preset '%s': controller params not ready", name);
+            return;
+        }
+
+        std::vector<rclcpp::Parameter> params = {
+            rclcpp::Parameter("compliance_hybrid_pos_stiffness", k_pos),
+            rclcpp::Parameter("compliance_hybrid_force_damping", d_force),
+            rclcpp::Parameter("compliance_hybrid_cart_vmax", cart_vmax),
+            rclcpp::Parameter("compliance_hybrid_joint_vmax", joint_vmax),
+            rclcpp::Parameter("compliance_force_vel_lpf_alpha", vel_lpf_alpha),
+            rclcpp::Parameter("compliance_hybrid_force_ki_leak", ki_leak),
+        };
+
+        auto future = ocs2_param_client_->set_parameters(params);
+        RCLCPP_INFO(node_->get_logger(),
+                    "COMPLIANCE stiffness preset → %s "
+                    "(K_lin=%.0f D_lin=%.0f vmax=%.2f j_vmax=%.2f vel_lpf=%.2f ki_leak=%.2f)",
+                    name, k_pos[0], d_force[0], cart_vmax[0], joint_vmax,
+                    vel_lpf_alpha, ki_leak);
+        (void)future;
+    }
+
     void OCS2FSMPanel::onSwitchPose()
     {
         if (!switch_pose_pressed_)
@@ -659,6 +959,14 @@ namespace arms_rviz_control_plugin
 
     void OCS2FSMPanel::updateButtonVisibility()
     {
+        // 全身联合 QP 只在 COMPLIANCE 下有用（腰与手臂一起工作时才调）；
+        // 其余分支自己不用管，这里统一先关掉，COMPLIANCE 分支再打开。
+        if (waist_qp_container_)
+        {
+            waist_qp_container_->setVisible(false);
+        }
+
+        // Update FSM buttons visibility based on current state
         if (current_state_ == "HOME")
         {
             button_group_->setVisible(true);
@@ -668,6 +976,12 @@ namespace arms_rviz_control_plugin
             ocs2_to_hold_btn_->setVisible(false);
             movej_to_hold_btn_->setVisible(false);
             hold_to_home_btn_->setVisible(false);
+            hold_to_compliance_btn_->setVisible(false);
+            compliance_to_hold_btn_->setVisible(false);
+            if (compliance_preset_row_)
+            {
+                compliance_preset_row_->setVisible(false);
+            }
             home_to_hold_btn_->setVisible(true);
             home_to_hold_btn_->setEnabled(true);
             switch_pose_btn_->setVisible(true);
@@ -686,12 +1000,19 @@ namespace arms_rviz_control_plugin
             switch_pose_btn_->setVisible(false);
             ocs2_to_hold_btn_->setVisible(false);
             movej_to_hold_btn_->setVisible(false);
+            compliance_to_hold_btn_->setVisible(false);
+            if (compliance_preset_row_)
+            {
+                compliance_preset_row_->setVisible(false);
+            }
             hold_to_home_btn_->setVisible(true);
             hold_to_home_btn_->setEnabled(true);
             hold_to_ocs2_btn_->setVisible(true);
             hold_to_ocs2_btn_->setEnabled(true);
             hold_to_movej_btn_->setVisible(true);
             hold_to_movej_btn_->setEnabled(true);
+            hold_to_compliance_btn_->setVisible(true);
+            hold_to_compliance_btn_->setEnabled(true);
 
             if (wbc_container_)
             {
@@ -720,6 +1041,12 @@ namespace arms_rviz_control_plugin
                 hold_to_movej_btn_->setVisible(false);
                 movej_to_hold_btn_->setVisible(false);
                 hold_to_home_btn_->setVisible(false);
+                hold_to_compliance_btn_->setVisible(false);
+                compliance_to_hold_btn_->setVisible(false);
+                if (compliance_preset_row_)
+                {
+                    compliance_preset_row_->setVisible(false);
+                }
 
                 ocs2_to_hold_btn_->setVisible(true);
                 ocs2_to_hold_btn_->setEnabled(true);
@@ -740,8 +1067,45 @@ namespace arms_rviz_control_plugin
             hold_to_home_btn_->setVisible(false);
             ocs2_to_hold_btn_->setVisible(false);
             hold_to_movej_btn_->setVisible(false);
+            hold_to_compliance_btn_->setVisible(false);
+            compliance_to_hold_btn_->setVisible(false);
+            if (compliance_preset_row_)
+            {
+                compliance_preset_row_->setVisible(false);
+            }
             movej_to_hold_btn_->setVisible(true);
             movej_to_hold_btn_->setEnabled(true);
+
+            if (wbc_container_)
+            {
+                wbc_container_->setVisible(false);
+            }
+        }
+        else if (current_state_ == "COMPLIANCE")
+        {
+            // Show button group: COMPLIANCE → HOLD + soft/medium/hard presets
+            button_group_->setVisible(true);
+
+            home_to_hold_btn_->setVisible(false);
+            switch_pose_btn_->setVisible(false);
+            hold_to_ocs2_btn_->setVisible(false);
+            hold_to_movej_btn_->setVisible(false);
+            ocs2_to_hold_btn_->setVisible(false);
+            movej_to_hold_btn_->setVisible(false);
+            hold_to_home_btn_->setVisible(false);
+            hold_to_compliance_btn_->setVisible(false);
+
+            compliance_to_hold_btn_->setVisible(true);
+            compliance_to_hold_btn_->setEnabled(true);
+            if (compliance_preset_row_)
+            {
+                compliance_preset_row_->setVisible(true);
+            }
+            if (waist_qp_container_ && wbc_available_)
+            {
+                waist_qp_container_->setVisible(true);
+            }
+            updateCompliancePresetButtonStyles();
 
             if (wbc_container_)
             {
@@ -759,6 +1123,12 @@ namespace arms_rviz_control_plugin
             ocs2_to_hold_btn_->setVisible(false);
             movej_to_hold_btn_->setVisible(false);
             hold_to_home_btn_->setVisible(false);
+            hold_to_compliance_btn_->setVisible(false);
+            compliance_to_hold_btn_->setVisible(false);
+            if (compliance_preset_row_)
+            {
+                compliance_preset_row_->setVisible(false);
+            }
 
             if (wbc_container_)
             {
@@ -776,9 +1146,15 @@ namespace arms_rviz_control_plugin
 
     void OCS2FSMPanel::setCurrentState(const std::string& state)
     {
+        const bool entering_compliance =
+            (state == "COMPLIANCE" && current_state_ != "COMPLIANCE");
         current_state_ = state;
         current_state_label_->setText(QString::fromStdString(state));
         updateButtonVisibility();
+        if (entering_compliance)
+        {
+            applyComplianceStiffnessPreset(compliance_preset_);
+        }
     }
 
     void OCS2FSMPanel::load(const rviz_common::Config& config)
@@ -798,9 +1174,9 @@ namespace arms_rviz_control_plugin
             return;
         }
 
-        static constexpr const char* kNames[] = {"RESET", "HOME", "HOLD", "OCS2", "MOVEJ"};
+        static constexpr const char* kNames[] = {"RESET", "HOME", "HOLD", "OCS2", "MOVEJ", "COMPLIANCE"};
         const int32_t code = msg->data;
-        const char* name = (code >= 0 && code <= 4) ? kNames[code] : "UNKNOWN";
+        const char* name = (code >= 0 && code <= 5) ? kNames[code] : "UNKNOWN";
 
         const std::string state_name(name);
         QMetaObject::invokeMethod(
@@ -1249,6 +1625,203 @@ namespace arms_rviz_control_plugin
                                : "HOME_JOINT_ON");
     }
 
+    // ───────────────── 全身联合 QP（腰部模式 / 联合 QP 手臂） ─────────────────
+
+    void OCS2FSMPanel::setStringParamAsync(
+        const std::string& name, const std::string& value,
+        std::function<void(bool, const std::string&)> done)
+    {
+        if (!ocs2_param_client_ || !ocs2_param_client_->service_is_ready())
+        {
+            if (done) done(false, "控制器参数服务不可用");
+            return;
+        }
+        (void)ocs2_param_client_->set_parameters(
+            {rclcpp::Parameter(name, value)},
+            [this, done](std::shared_future<
+                std::vector<rcl_interfaces::msg::SetParametersResult>> future) {
+                bool ok = true;
+                std::string reason;
+                try
+                {
+                    for (const auto& result : future.get())
+                    {
+                        if (result.successful) continue;
+                        ok = false;
+                        if (!reason.empty()) reason += "; ";
+                        reason += result.reason;
+                    }
+                }
+                catch (const std::exception& exception)
+                {
+                    ok = false;
+                    reason = exception.what();
+                }
+                QMetaObject::invokeMethod(
+                    this, [done, ok, reason]() { if (done) done(ok, reason); },
+                    Qt::QueuedConnection);
+            });
+    }
+
+    void OCS2FSMPanel::readStringParamAsync(
+        const std::string& name, std::function<void(const std::string&)> done)
+    {
+        if (!ocs2_param_client_ || !ocs2_param_client_->service_is_ready()) return;
+        (void)ocs2_param_client_->get_parameters(
+            {name},
+            [this, done](std::shared_future<std::vector<rclcpp::Parameter>> future) {
+                std::string value;
+                try
+                {
+                    const auto params = future.get();
+                    if (!params.empty() &&
+                        params.front().get_type() ==
+                            rclcpp::ParameterType::PARAMETER_STRING)
+                    {
+                        value = params.front().as_string();
+                    }
+                }
+                catch (const std::exception&)
+                {
+                    return;
+                }
+                if (value.empty()) return;
+                QMetaObject::invokeMethod(
+                    this, [done, value]() { if (done) done(value); },
+                    Qt::QueuedConnection);
+            });
+    }
+
+    void OCS2FSMPanel::refreshComplianceControllerBinding()
+    {
+        if (!node_)
+        {
+            return;
+        }
+        // 参数服务跟控制器模式走：分体是 /ocs2_arm_controller，全身是 /ocs2_wbc_controller。
+        ocs2_param_client_ = std::make_shared<rclcpp::AsyncParametersClient>(
+            node_, wbc_available_ ? "/ocs2_wbc_controller" : "/ocs2_arm_controller");
+
+        if (waist_mode_combo_ && joint_solve_arms_combo_)
+        {
+            const bool wbc = wbc_available_;
+            waist_mode_combo_->setEnabled(wbc);
+            joint_solve_arms_combo_->setEnabled(wbc);
+            if (waist_qp_container_) waist_qp_container_->setEnabled(wbc);
+            if (!wbc)
+            {
+                waist_mode_combo_->setCurrentIndex(-1);
+                joint_solve_arms_combo_->setCurrentIndex(-1);
+                waist_mode_combo_->setPlaceholderText("仅全身控制器");
+                joint_solve_arms_combo_->setPlaceholderText("仅全身控制器");
+                if (waist_qp_hint_label_)
+                {
+                    waist_qp_hint_label_->setText(
+                        "分体 /ocs2_arm_controller 没有腰部关节，"
+                        "联合 QP 只在 /ocs2_wbc_controller 下有效。");
+                }
+            }
+            else
+            {
+                waist_mode_combo_->setPlaceholderText("读取中…");
+                joint_solve_arms_combo_->setPlaceholderText("读取中…");
+                if (waist_qp_hint_label_)
+                {
+                    waist_qp_hint_label_->setText(
+                        "选中即写参数，不需要「应用」。仅全身控制器有效。");
+                }
+                // 参数服务发现要一点时间：先立即试一次，再延时补一次。
+                syncWaistQpFromController();
+                QTimer::singleShot(800, this, [this]() { syncWaistQpFromController(); });
+            }
+        }
+    }
+
+    void OCS2FSMPanel::syncWaistQpFromController()
+    {
+        if (!wbc_available_) return;
+        readStringParamAsync("compliance_waist_mode",
+            [this](const std::string& mode)
+            {
+                if (!waist_mode_combo_) return;
+                // 旧参数名 qp 视作 qp_always
+                const QString data = QString::fromStdString(
+                    mode == "qp" ? "qp_always" : mode);
+                QSignalBlocker blocker(waist_mode_combo_.get());
+                const int index = waist_mode_combo_->findData(data);
+                if (index >= 0)
+                {
+                    waist_mode_combo_->setCurrentIndex(index);
+                    return;
+                }
+                // launch/命令行可能设成 follow_target / manual / off：不造假选项，
+                // 清空选择显示“其他：xxx”，既不冒充自由/被动也仍然可改。
+                waist_mode_combo_->setCurrentIndex(-1);
+                waist_mode_combo_->setPlaceholderText(
+                    QString("其他：%1").arg(QString::fromStdString(mode)));
+            });
+        readStringParamAsync("compliance_joint_solve_arms",
+            [this](const std::string& mode)
+            {
+                if (!joint_solve_arms_combo_) return;
+                const QString data = QString::fromStdString(mode);
+                QSignalBlocker blocker(joint_solve_arms_combo_.get());
+                const int index = joint_solve_arms_combo_->findData(data);
+                if (index >= 0)
+                {
+                    joint_solve_arms_combo_->setCurrentIndex(index);
+                    return;
+                }
+                joint_solve_arms_combo_->setCurrentIndex(-1);
+                joint_solve_arms_combo_->setPlaceholderText(
+                    QString("其他：%1").arg(QString::fromStdString(mode)));
+            });
+    }
+
+    void OCS2FSMPanel::onWaistModeChanged(int index)
+    {
+        if (!waist_mode_combo_ || index < 0) return;
+        const std::string mode =
+            waist_mode_combo_->itemData(index).toString().toStdString();
+        if (mode != "qp_always" && mode != "qp_gated") return;   // 下拉里只有这两项
+        setStringParamAsync("compliance_waist_mode", mode,
+            [this, mode](bool ok, const std::string& reason)
+            {
+                if (!ok)
+                {
+                    syncWaistQpFromController();   // 回读真值，别在界面上骗人
+                    RCLCPP_WARN(node_->get_logger(),
+                                "compliance_waist_mode=%s 写入失败: %s",
+                                mode.c_str(), reason.c_str());
+                    return;
+                }
+                RCLCPP_INFO(node_->get_logger(),
+                            "OCS2FSMPanel: compliance_waist_mode=%s", mode.c_str());
+            });
+    }
+
+    void OCS2FSMPanel::onJointSolveArmsChanged(int index)
+    {
+        if (!joint_solve_arms_combo_ || index < 0) return;
+        const std::string mode =
+            joint_solve_arms_combo_->itemData(index).toString().toStdString();
+        if (mode != "both" && mode != "left" && mode != "right") return;
+        setStringParamAsync("compliance_joint_solve_arms", mode,
+            [this, mode](bool ok, const std::string& reason)
+            {
+                if (!ok)
+                {
+                    syncWaistQpFromController();
+                    RCLCPP_WARN(node_->get_logger(),
+                                "compliance_joint_solve_arms=%s 写入失败: %s",
+                                mode.c_str(), reason.c_str());
+                    return;
+                }
+                RCLCPP_INFO(node_->get_logger(),
+                            "OCS2FSMPanel: compliance_joint_solve_arms=%s",
+                            mode.c_str());
+            });
+    }
 
 
 } // namespace arms_rviz_control_plugin

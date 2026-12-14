@@ -442,12 +442,20 @@ def build_rviz_node(
     if not ctx.use_rviz:
         return None
 
+    cm_params = (ctx.config or {}).get("controller_manager", {}).get("ros__parameters", {})
+    wbc_available = (
+        cm_params.get("ocs2_wbc_controller", {}).get("type", "")
+        == "ocs2_wbc_controller/Ocs2WbcController"
+    )
     return Node(
         package="rviz2",
         executable="rviz2",
         output="log",
         arguments=["-d", rviz_config_path],
-        parameters=[{"use_sim_time": ctx.use_sim_time}],
+        parameters=[
+            {"use_sim_time": ctx.use_sim_time},
+            {"wbc_available": wbc_available},
+        ],
     )
 
 

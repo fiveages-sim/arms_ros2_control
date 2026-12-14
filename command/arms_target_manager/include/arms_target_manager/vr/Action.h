@@ -98,7 +98,7 @@ namespace arms_ros2_control::command
     enum class FsmIntent : uint8_t
     {
         Next, ///< HOME -> HOLD -> OCS2
-        Back, ///< OCS2/MOVEJ -> HOLD -> HOME（HOME 下切换预设姿态）
+        Back, ///< OCS2/MOVEJ/COMPLIANCE -> HOLD -> HOME（HOME 下切换预设姿态）
     };
 
     /** 按当前 FSM 状态与意图映射出 fsm_command 命令号（100 表示切换预设姿态）。 */
@@ -118,7 +118,8 @@ namespace arms_ros2_control::command
                 return std::nullopt;
 
             case FsmIntent::Back:
-                if (current == FsmState::Ocs2 || current == FsmState::MoveJ)
+                if (current == FsmState::Ocs2 || current == FsmState::MoveJ ||
+                    current == FsmState::Compliance)
                 {
                     return 2;
                 }

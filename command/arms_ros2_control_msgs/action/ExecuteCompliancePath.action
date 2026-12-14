@@ -1,0 +1,28 @@
+# ── 轨迹下发（Action）──
+#
+# 为什么是 Action 而不是 Service：一条轨迹从接受到结束可能跑几十秒到几分钟，
+# 中间需要进度反馈、需要能被取消，结束还有三种结局（走完 / 被安全逻辑中止 /
+# 被新目标抢占）。Service 只能阻塞等一个 bool，什么都表达不了。
+#
+# 分工：
+#   /compliance_path_settings        Service —— 写一次配置，本来就是原子的
+#   /compliance_send_path            Action  —— 有始有终的轨迹执行（本文件）
+#   /<arm>_compliance_path            Topic   —— 纯流式、不要回执的调用方继续用
+#
+# 三者规划/校验走同一条代码路径（StateCompliance::onPathMessage），行为一致。
+
+# ── Goal ──
+string arm                              # "left" / "right"
+arms_ros2_control_msgs/CompliancePath path
+---
+# ── Result ──
+bool success                            # true = 完整走完；false 见 state
+string state                            # "done" / "rejected" / "aborted" / "cancelled"
+string message                          # 规划摘要 / 拒绝原因 / 中止原因
+float64 elapsed                         # [s] 从接受到结束的墙钟时间
+---
+# ── Feedback ──
+string state                            # "queued"（已排队，尚未开始回放）/"playing"
+float64 elapsed                         # [s] 已用时（含入段）
+float64 total                           # [s] 预计总时长（含入段）；未知时 0
+float64 progress                        # 0..1；total=0 时也是 0

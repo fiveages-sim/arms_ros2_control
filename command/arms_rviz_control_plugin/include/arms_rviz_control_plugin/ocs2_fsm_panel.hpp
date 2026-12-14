@@ -2,6 +2,7 @@
 #define ARMS_RVIZ_CONTROL_PLUGIN_OCS2_FSM_PANEL_HPP
 
 #include <memory>
+#include <functional>
 #include <string>
 #include <QWidget>
 #include <QPushButton>
@@ -48,8 +49,14 @@ private Q_SLOTS:
   void onHoldToHome();
   void onHoldToMoveJ();
   void onMoveJToHold();
+  void onHoldToCompliance();
+  void onComplianceToHold();
   void onSwitchPose();
   void onSwitchPoseReleased();
+  void onComplianceSoft();
+  void onComplianceMedium();
+  void onComplianceHard();
+  void onComplianceCustom();
 
   void onBaseModeChanged(int index);
   void onBimanualToggled();
@@ -59,11 +66,27 @@ private Q_SLOTS:
   void onHeadModeChanged(int index);
   void onHomeJointReferenceToggled();
 
+  // 全身联合 QP（与「身体模式」同一套排版）
+  void onWaistModeChanged(int index);
+  void onJointSolveArmsChanged(int index);
+
 private:
+  enum class ComplianceStiffnessPreset
+  {
+    Soft = 0,
+    Medium = 1,
+    Hard = 2,
+    // 自定义：不向控制器写任何参数，完全用 compliance.yaml（或 ros2 param set 在线调过的）
+    // 的值。进入 COMPLIANCE 时也不会覆盖。
+    Custom = 3
+  };
+
   void publishCommand(int32_t command);
   void updateButtonVisibility();
   void setCurrentState(const std::string& state);
   void onFsmStateReceived(const std_msgs::msg::Int32::SharedPtr msg);
+  void applyComplianceStiffnessPreset(ComplianceStiffnessPreset preset);
+  void updateCompliancePresetButtonStyles();
 
   bool wbc_available_ = false;
   bool observed_wbc_available_ = false;
@@ -111,8 +134,18 @@ private:
   std::unique_ptr<QPushButton> hold_to_home_btn_;
   std::unique_ptr<QPushButton> hold_to_movej_btn_;
   std::unique_ptr<QPushButton> movej_to_hold_btn_;
+  std::unique_ptr<QPushButton> hold_to_compliance_btn_;
+  std::unique_ptr<QPushButton> compliance_to_hold_btn_;
+  std::unique_ptr<QWidget> compliance_preset_row_;
+  std::unique_ptr<QPushButton> compliance_soft_btn_;
+  std::unique_ptr<QPushButton> compliance_medium_btn_;
+  std::unique_ptr<QPushButton> compliance_hard_btn_;
+  std::unique_ptr<QPushButton> compliance_custom_btn_;
   std::unique_ptr<QPushButton> switch_pose_btn_;
   std::unique_ptr<QLabel> current_state_label_;
+
+  ComplianceStiffnessPreset compliance_preset_ = ComplianceStiffnessPreset::Custom;
+  rclcpp::AsyncParametersClient::SharedPtr ocs2_param_client_;
 
   std::unique_ptr<QWidget> wbc_container_;
   std::unique_ptr<QWidget> split_mode_container_;
@@ -141,6 +174,20 @@ private:
   std::unique_ptr<QLabel> head_label_;
   std::unique_ptr<QComboBox> head_combo_box_;
   std::unique_ptr<QComboBox> base_combo_box_;
+
+  // 全身联合 QP：腰部模式 + 联合 QP 参与的手臂（字符串参数，选中即写）
+  std::unique_ptr<QWidget> waist_qp_container_;
+  std::unique_ptr<QComboBox> waist_mode_combo_;
+  std::unique_ptr<QComboBox> joint_solve_arms_combo_;
+  std::unique_ptr<QLabel> waist_qp_hint_label_;
+
+  void refreshComplianceControllerBinding();
+  /// 从控制器回读两个字符串参数，并把结果写回下拉框（失败时保留 placeholder）。
+  void syncWaistQpFromController();
+  void setStringParamAsync(const std::string& name, const std::string& value,
+                           std::function<void(bool, const std::string&)> done);
+  void readStringParamAsync(const std::string& name,
+                            std::function<void(const std::string&)> done);
 
   std::string current_state_ = "HOLD";
 

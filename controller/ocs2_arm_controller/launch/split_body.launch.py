@@ -56,8 +56,7 @@ def launch_setup(context, *args, **kwargs):
         context.launch_configurations.get("enable_gripper", "true").lower() == "true"
     )
     hand_controllers, hand_spawners = ocs2_common.setup_hand_controllers(ctx, enable_gripper)
-
-    ft_controllers, ft_spawners = ocs2_common.setup_ft_broadcasters(ctx)
+    _ft_controllers, ft_spawners = ocs2_common.setup_ft_broadcasters(ctx)
 
     enable_body = context.launch_configurations.get("enable_body", "true").lower() == "true"
     body_controllers = []

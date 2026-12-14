@@ -8,7 +8,7 @@ namespace basic_joint_controller
     arms_controller_common::FSMStateName StateHold::checkChange()
     {
         // Check FSM command for state transition
-        // Supports: HOLD -> HOME (command 1), HOLD -> MOVEJ (command 3)
+        // Supports: HOLD -> HOME (command 1), HOLD -> MOVEJ (command 3,4)
         switch (ctrl_interfaces_.fsm_command_)
         {
         case 1:

@@ -460,3 +460,177 @@ Python 接口及其示例需要另行迁移后才能使用本版消息。
 只有 DOUBLES 使用转接比例，linear/tanh 不使用；停留边界不转接。
 旧客户端若需保留显式比例（包括零），必须在 Goal 上设置新布尔字段为 `true`。
 消息定义发生变化，需重建消息包、公共库及相关控制器/客户端，并重启并重新 source 工作空间。
+
+## COMPLIANCE 力位混合控制与调参
+
+[控制器实现](src/FSM/StateCompliance.cpp) · [伺服限制计算](include/arms_controller_common/FSM/PositionServoGuard.h) · [路径规划](src/FSM/CompliancePath.cpp) · [操作、接口与日志](../../controller/ocs2_arm_controller/COMPLIANCE.md)
+
+### 设置和确认参数
+
+分体模式修改 `ocs2_arm_controller.ros__parameters`，全身模式修改
+`ocs2_wbc_controller.ros__parameters`。配置位于机器人描述包的
+`config/ros2_control/compliance.yaml`。W2 文件包含两段，M6 CCS 文件只有分体段。
+未配置的值见 [StateCompliance.h](include/arms_controller_common/FSM/StateCompliance.h)。
+启动文件、面板和在线设置都可能影响节点当前值。下面以分体控制器为例，先在仿真中逐项验证。
+
+```bash
+node=/ocs2_arm_controller
+ros2 param get "$node" compliance_task_selection
+ros2 param get "$node" compliance_force_setpoint
+ros2 param get "$node" compliance_hybrid_force_damping
+ros2 param set "$node" compliance_hybrid_force_ki 0.0
+ros2 param get "$node" compliance_hybrid_force_ki
+```
+
+最后两行关闭新增积分并回读，已有积分可能仍在衰减。记录修改前的值，试验后恢复。
+在线修改只影响当前节点，持久化需更新对应 YAML 并重新加载控制器。
+下文参数均省略 `compliance_` 前缀。六维顺序为 `[Fx,Fy,Fz,Mx,My,Mz]`，
+平移和旋转分别使用 m、rad，力和力矩使用 N、N·m。
+
+### 从测量到关节指令
+
+1. 进入状态先清理旧状态，再以上次关节指令的正运动学结果初始化目标。
+   FT 先扣除工具重力，再用静止采样估计残余零偏。去偏后将力旋转到基座系，
+   将力矩参考点从传感器原点移到末端原点。核对负载、`gravity_frame`、
+   `gravity_accel` 和 `force_feedback_sign`，避免把重力残差当接触力。
+2. `task_selection` 取 0 跟踪位姿，取 1 跟踪 `force_setpoint`。
+   例如仅 Z 力控用 `[0.0,0.0,1.0,0.0,0.0,0.0]`。力控轴不跟踪该方向路径位置。
+   目标为零仍是力控。每轴设定值校验上限为 20 N、5 N·m，实际接触峰值可能更高。
+   切回位控时就地重设目标，避免追赶旧目标。
+3. 位控使用实测位姿闭环，旋转误差用 AngleAxis 表示。位置反馈、积分和路径前馈
+   合成速度，平移与旋转各组同步加减速。力控按接触状态生成速度，经过阻尼、
+   限速、滤波和行程限制后，逐轴限制指令领先量，再进行逆解。
+4. 逆解得到关节速度，积分为位置指令。守卫按最终指令的 FK 增量更新虚拟行程。
+   关节空间兜底缩放由腰和双臂共用，无有效反馈的轴跳过该项检查，以免冻结另一臂。
+   已建立力反馈后，在选有力控轴时反馈丢失会按实测位置转 HOLD，撤销剩余推进指令。
+
+### 先判断哪个参数在起作用
+
+默认启用 `servo_guard_enable`。令 T 为 `servo_delay` 加两路低通延迟。
+每路按 500 Hz 基准计算 `-0.002 / ln(1-alpha)` 秒，alpha 为 1 时延迟为零。
+实际低通系数随控制周期换算。令 B 为 `servo_bandwidth_hz`，r 为
+`servo_bandwidth_ratio`（最大 0.25）。每轴的关键限制如下。
+
+```text
+rate = min(2π B r, 0.5 / T)
+K_eff = min(hybrid_pos_stiffness / (1 + hybrid_pos_damping), rate)
+D_eff = max(hybrid_force_damping, servo_stiffness_bound / rate)
+horizon = T + 1 / (2π B)
+接近速度上限 = min(hybrid_force_vmax, servo_max_lead / horizon)
+```
+
+以下为仓库 YAML 加头文件默认值的平移轴算例，假设无其他覆盖。两路 alpha 均为
+0.15，延迟配置 0.04 s，T 约 0.0646 s。数值为限幅计算结果，未计入逆解和硬件跟踪误差。
+
+| 配置 | B / r | K 配置 → 生效 (1/s) | 刚度上界 (N/m) | D 配置 → 生效 (N·s/m) | 接近设置 (m/s) |
+|---|---|---|---|---|---|
+| W2 分体 | 3 / 0.25 | 15 → 4.71 | 1000 | 300 → 300 | 0.03 |
+| W2 全身 | 5 / 0.25 | 15 → 7.74 | 1000 | 300 → 300 | 0.03 |
+| M6 CCS 分体 | 3 / 0.20 | 15 → 3.77 | 50000 | 8000 → 13263 | 0.002 |
+
+所以 W2 分体把 K 从 15 调到 10 仍会得到 4.71。M6 CCS 单独减小 D 也可能没有变化。
+W2 分体的 horizon 约 0.118 s，0.0045 m 领先量允许约 0.038 m/s，随后受
+0.03 m/s 力控限速约束。带宽和刚度上界应来自实际执行器和接触对象的辨识。
+W2 的软接触配置不能直接套到硬表面。关闭守卫会同时影响领先量和积分保护。
+
+### 按现象调整
+
+先检查双侧 FT 时间戳、空载零偏和坐标方向，再固定路径、姿态和接触材料。
+一次只改一项，记录首触峰值、稳定时间、稳态误差、路径横向偏差及限幅状态。
+
+| 现象 | 参数与实际效果 |
+|---|---|
+| 校准不稳定 | 增大 `zero_cal_duration` 延长窗口，`zero_cal_settle` 占用窗口开头，降低 `zero_cal_still_vel` 使采样更严格。增大 `ft_timeout_sec` 会延后丢帧判定。 |
+| 首触峰值高 | 先降低 `hybrid_force_approach_vel`。`hybrid_force_vmax` 同时限制退让，过低会拖慢卸力。 |
+| 小目标反复接触 | 对照 `hybrid_force_contact_eps` 和死区。W2 在幅值超过 1.5 时进入接触，回到 0.9 或以下就退出。0.5 N 目标可能再次触发匀速推进。阈值是六轴共享标量，力矩轴也使用相同数值。 |
+| 接触后响应慢 | 检查 D_eff。近似线性接触、忽略积分和延迟时，时间常数约 D_eff/k。k=285 N/m 时，D=300 约 1.05 s，D=10611 约 37 s。 |
+| 持续拖拽或过冲 | 减小 `hybrid_force_ki` 或 `hybrid_force_ki_max`，增大 `hybrid_force_ki_leak` 加快遗忘。积分等效位移约 I/k，在 285 N/m 下 5 N 对应 17.5 mm，0.5 N 对应 1.75 mm。泄漏过大会留下残差。 |
+| 静止漂移或噪声 | 先排查零偏。增大 `hybrid_force_deadband` 会忽略更多小误差。减小 `wrench_lpf_alpha` 更平滑但滞后增大，可能加剧接触振荡。`force_vel_lpf_alpha` 主要平滑加速，减速、停止和反向旁路旧速度。 |
+| 位控跟不上 | 核对 K_eff、`hybrid_cart_vmax`、`hybrid_joint_vmax` 和逆解残差。增大 `hybrid_pos_ki` 可消除持续偏差，`hybrid_pos_ki_max` 限制积分贡献。 |
+| 手腕过零抖动 | 增大 `hybrid_pos_vel_damping` 或 `hybrid_force_vel_damping`，代价是更大滞后。阻尼用上一拍关节指令速度经 J 映射，低速渐弱。力控阻尼只减速，不反推。 |
+| 行程到顶 | 查看 fdisp 指令与实测、stalled、servo_limited。增大 `hybrid_force_xmax_margin_ratio` 提前减速。`hybrid_force_xmax_lin/ang` 限制虚拟行程，实测越界另行转 HOLD。检查不可达方向和约束后再评估行程。 |
+
+### 接触门控和积分
+
+令 e 为目标减去带反馈符号的滤波测量，死区处理为
+`f_eff = sign(e) max(|e| - deadband, 0)`。门控比较滤波测量的绝对值。
+未接触时清积分，接近速度为正且目标幅值超过死区时沿目标方向匀速接近，
+其他情况用 `f_eff / D_eff`。进入阈值为 eps，退出阈值为 0.6 eps。eps 为零时直接走导纳。
+
+接触后先按 `max(0, 1 - leak·dt)` 衰减积分，再视响应和限幅状态累加
+`ki·dt·f_eff`，限幅后输出 `(f_eff + I) / D_eff`。死区内旧积分仍可能产生速度。
+启用守卫时，死区外若积分抵消纠偏方向则清零。可选 `hybrid_force_pos_stiffness`
+按实测行程加入回弹，增大能减少不可达时的漂移，也会引入力偏差。
+
+接触会压低瞬时速度。控制器同时比较累计实测与指令行程，避免把正常接触误判为停滞。
+指令行程超过上限的 0.5% 后，若实测比例持续不足，触发停滞保护并衰减积分。
+先看 D、积分、接触、realized 和限幅状态，再对比 vach（J 乘关节速度）与实测速度，
+区分逆解受限和执行器跟踪滞后。
+
+### 曲面贴合、逆解与碰撞
+
+- 贴合只修改目标姿态，旋转三轴应设为位控。左右臂分别解析 `control_frame_left/right`，
+  缺省回退到 `control_frame` 和各臂 ee。贴合指令、力矩投影和偏置遥测使用该系，
+  力位轴仍在 `teleop_base_frame`。面板角度用度，参数用 rad。控制器不估算接触点。
+  增大 `align_torque_deadband` 忽略小力矩，增大 `align_rotational_damping` 减慢偏转。
+  `align_max` 限幅，法向力低于 1 N 或反馈无效时按 `align_release` 回中。
+- QP 在求解中处理关节速度和下一拍位置，DLS 事后截断可能改变末端方向。
+  `hybrid_joint_limit_margin` 收紧关节范围，M6 CCS 腕部还需核对
+  `|q6| + |q7| ≤ wrist_coupling_max`。冗余方向可用于回避限位。
+  无约束、单位任务权重下，奇异方向增益约为 σ²/(σ²+λ²)。
+  σ=0.1 时 λ 从 0.1 降到 0.02，增益从 0.50 升到 0.96，但关节速度可能增大。
+  `hybrid_qp_lambda` 与 `hybrid_dls_lambda` 分别用于对应求解器。
+- 避碰在指令构型计算距离和梯度，缓存原始距离并在刷新间隔内预测。
+  进入 `collision_activate_distance` 后逐步限制接近速度，到 `collision_safe_distance`
+  附近趋于停止。DLS 也可通过 KKT 重解处理碰撞约束。独立停机阈值来自
+  `selfCollision.minimumDistance`。提高 `collision_check_hz`、`collision_max_pairs`
+  或 `collision_budget_us` 会增加计算开销，预算为零表示不限时。需测量单对耗时，
+  旧 M6 CCS 记录中网格单对约 70 ms，简化几何整次约 5 µs，不能由预算推断最坏周期。
+
+### W2 全身模式
+
+`waist_mode` 取 `qp_always` 时腰持续参与，`qp_gated` 按需参与。
+条件数超过 `waist_cond_max`、限位余量小于 `waist_gate_joint_margin`、
+肩腕距离除以 `arm_max_reach` 超过 `waist_gate_reach_ratio`，任一满足即可触发。
+释放要求启用的判据均恢复，阈值分别乘 0.8、1.5、0.95。门控关闭时偏航仍可跟随。
+`follow_target` 跟随方位，`manual` 接收绝对偏航角，`off` 保持指令。
+偏航跟随时增大 `waist_comfort`、`waist_deadband` 或 `waist_filter_tau` 可减少小幅动作，
+增大 `waist_gain` 加快响应，仍受 `waist_rate` 和 `waist_soft_limit` 约束。
+
+腰部参与时固定联合 QP，变量依次为腰、左臂、右臂。`joint_solve_arms` 默认 both。
+单侧求解会冻结另一侧关节并停止该侧力调节，腰运动仍会改变其末端位置。
+偏航和升降的正则系数分别为 λ 乘 `qp_waist_weight` 和 `qp_waist_lift_weight`。
+减小 λ 会同时降低腰部代价。升降速度由 `waist_lift_rate` 限制，
+`waist_lift_limit_margin` 收紧位置范围。降低速度上限不一定减少总行程。
+
+`waist_alloc_tau` 平滑分配的腰速。`waist_ff_enable` 开启时用实测腰速补偿末端速度，
+先核对 velocity 接口单位。W2 配置 `waist_ff_vel_scale=0.0062112` 约为 1/161，
+只适用于对应电机侧读数。关节侧读数不能重复折算。`waist_ff_tau` 增大可减少量化跳变，
+`waist_ff_max` 限制补偿幅度。关闭前馈时直接采用联合解，避免重复计算腰的贡献。
+
+### 路径输入与回放
+
+RViz 将每个嵌套矩阵解析为一条路径，裸行和单层数组归入同一组。逐行解析，
+普通点为 x y z qx qy qz qw。C 行用 10 个数（via 三维加终点七维），
+或 13 个数（前置起点三维，须与上一点重合）。三种格式的位姿起始偏移为 0、3、6。
+三点确定圆弧，轴方向保证经过 via，共线退化为直线，整圆至少拆成两段。
+面板优先使用可取消的 Action，不可用时回退到话题，接口随 COMPLIANCE 进入和退出创建与销毁。
+
+零圆角时逐段停车，`path_corner_dwell` 增加顶点停留，`path_jerk` 为零用梯形，
+正值启用双 S 规划。非零圆角允许连续过渡，切向不连续的圆弧接缝可能退回停车。
+开链多圈往返。梯形按时长缩放时速度除以 k，加速度除以 k²，保持三角或梯形区间，
+再校验速度上限。回放从当前目标衔接起点，入段跳过跟踪滞后检查。
+正式回放只统计位控轴，持续落后且实测速度不足才报警，避免正常伺服延迟导致误停。
+
+### 历史调参数据
+
+以下摘自原 W2 配置注释，工况不同，供复测对照。本次文档整理未复现实验。
+
+| 工况 | 原记录 |
+|---|---|
+| 连续过弯，位置速度阻尼 0.15 → 0.25 | Fz 峰峰值 2.4 → 1.3 N，10 Hz 分量 1.4 → 0.11 N，滞后 2.7 → 3.3 mm |
+| 四段直线，QP λ 0.1 → 0.02 | 最大横向偏差 6.8 → 0.95 mm，滞后 6.9 → 3.1 mm，逆解残差 0.041 → 0.004 m/s |
+| 930 mm 闭合四边形，偏航权重 10 / 20 / 50 | 腰摆 4.14° / 0.79° / 0.15°，偏差 2.74 / 1.35 / 1.08 mm |
+| W2 mock，Z− 100 mm，升降权重 5 / 10 / 15 / 20 / 50 | 到达 99.6 / 98.1 / 95.9 / 93.3 / 80.9 mm，后两组未通过原测试 |
+| 升降权重 5，50 mm/s，升降限速 0.03 / 0.04 / 0.05 rad/s | 到达 98.4 / 99.3 / 99.6 mm，峰值 1.88 / 2.38 / 3.16 °/s |
+| 六方向 50 mm，腰速前馈开启 | X− 横向峰值从 1.42 降至 0.38 mm。带宽从 3 调到 5 Hz 时 Y− 偏差从 0.67 降至 0.45 mm，6.5 Hz 时回升至 1.04 mm |

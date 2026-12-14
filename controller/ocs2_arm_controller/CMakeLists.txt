@@ -84,6 +84,10 @@ install(
 )
 
 ament_export_dependencies(${CONTROLLER_INCLUDE_DEPENDS})
+
+install(PROGRAMS scripts/identify_payload.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/payload_motion.py DESTINATION lib/${PROJECT_NAME})
+install(FILES COMPLIANCE.md DESTINATION share/${PROJECT_NAME})
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
 ament_package()

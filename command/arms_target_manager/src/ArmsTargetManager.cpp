@@ -795,7 +795,7 @@ namespace arms_ros2_control::command
 
     void ArmsTargetManager::onFsmState(int32_t code)
     {
-        if (code < 0 || code > static_cast<int32_t>(FsmState::MoveJ))
+        if (code < 0 || code > static_cast<int32_t>(FsmState::Compliance))
         {
             RCLCPP_WARN_THROTTLE(
                 node_->get_logger(), *node_->get_clock(), 5000,
@@ -823,10 +823,10 @@ namespace arms_ros2_control::command
         const FsmState previous = fsm_state_;
         fsm_state_ = state;
 
-        // 进入 OCS2（或开放交互的 MOVEJ）时将各通道期望位姿对齐到当前实测位姿。
+        // 进入 OCS2 / COMPLIANCE（或开放交互的 MOVEJ）时将各通道期望位姿对齐到当前实测位姿。
         const bool should_reset =
             previous != state &&
-            (state == FsmState::Ocs2 ||
+            (state == FsmState::Ocs2 || state == FsmState::Compliance ||
              (state == FsmState::MoveJ && isStateDisabled(static_cast<int32_t>(state))));
         if (should_reset)
         {
