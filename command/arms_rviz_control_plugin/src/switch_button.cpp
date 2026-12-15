@@ -134,12 +134,10 @@ void SwitchButton::paintEvent(QPaintEvent* /*event*/)
             break;
     }
 
-    // 背景
     p.setPen(Qt::NoPen);
     p.setBrush(bgColor);
     p.drawRoundedRect(r, radius, radius);
 
-    // 滑块
     const qreal margin = std::max<qreal>(2.0, r.height() * 0.0625);
     const qreal knobSize = r.height() - 2 * margin;
     QRectF knobRect;
@@ -155,7 +153,6 @@ void SwitchButton::paintEvent(QPaintEvent* /*event*/)
     p.setBrush(Qt::white);
     p.drawEllipse(knobRect);
 
-    // 文字
     QFont f = font();
     f.setBold(true);
     f.setPixelSize(std::max(10, static_cast<int>(r.height() * 0.42)));

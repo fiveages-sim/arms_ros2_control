@@ -1,6 +1,3 @@
-# WbcCapability.msg
-# ocs2_wbc_controller约束功能启用信息
-
 bool has_mobile_base
 bool has_body_relative_constraint
 bool has_waist_lock
@@ -10,6 +7,6 @@ bool has_bimanual_coupling
 bool body_tracking_ee_enabled
 bool head_tracking_ee_enabled
 bool has_home_joint_reference
-
-# Configured ability to gaze at the midpoint of both end effectors.
 bool head_midpoint_gaze_enabled
+bool base_tracking_enabled
+bool has_holonomic_base
