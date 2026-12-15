@@ -15,7 +15,6 @@
 #include <algorithm>
 
 namespace arms_rviz_control_plugin {
-// Small transparent texture on a native Ogre overlay, sampled at most 5 Hz.
 class ErrorSparkline {
 public:
     ErrorSparkline(const std::string& name, Ogre::OverlayContainer* parent, float x)
@@ -77,7 +76,7 @@ public:
         painter.setPen(QPen(QColor(110, 125, 145, 65), 1));
         painter.drawLine(1, 44, width-1, 44);
         painter.setPen(QPen(QColor(200, 80, 90, 65), 1, Qt::DashLine));
-        painter.drawLine(1, 23, width-1, 23); // Red threshold; fixed upper bound is twice red.
+        painter.drawLine(1, 23, width-1, 23);
         QPointF previous;
         bool connected = false;
         double previous_time = 0;

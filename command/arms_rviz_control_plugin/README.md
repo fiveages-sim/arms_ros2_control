@@ -33,6 +33,7 @@
 - [5. WbcCapabilityPanel](#5-wbccapabilitypanel)
 - [6. 使用步骤](#6-使用步骤)
 - [7. 说明](#7-说明)
+- [8. 实现约定](#8-实现约定)
 
 ---
 
@@ -52,7 +53,7 @@ source install/setup.bash
 
 智能 FSM 切换面板。启动默认 **HOLD**，仅显示当前状态允许的转换按钮。
 
-### 2.1 FSM 命令（`/fsm_command`，`std_msgs/Int32`）
+### 2.1 FSM 命令（`fsm_command`，`std_msgs/Int32`）
 
 | command | 含义 | 典型按钮 |
 |---:|---|---|
@@ -68,9 +69,11 @@ source install/setup.bash
 2. **HOLD**：可到 OCS2、MOVEJ 或 HOME
 3. **OCS2 / MOVEJ**：只能回到 HOLD
 
+按钮按控制器回报的 `fsm_state` 显示，不在面板本地推断状态转换。
+
 ### 2.3 WBC（可选）
 
-当运行中的节点里出现 `ocs2_wbc_controller` 时（自动发现，不需要 launch 传入 `wbc_available`），在 OCS2 状态下显示 WBC 控件，布局为：
+面板启动后 30 s 内每 500 ms 检查 ROS 图中是否出现 `ocs2_wbc_controller`（无需 launch 传参）；超过 30 s 才出现的 WBC 控制器不会被识别，需要重启 RViz。在 OCS2 状态下显示 WBC 控件，布局为：
 
 | 行 | 左列 | 中列 | 右列 |
 |---|---|---|---|
@@ -86,6 +89,9 @@ source install/setup.bash
 底盘下拉框有“锁定 / 随动 / 跟随”三项，经 `mode_command` 下发 `BASE_LOCK` / `BASE_UNLOCK` / `BASE_TRACK`。
 “跟随”只在控制器报告 `base_tracking_enabled` 时可选；无移动底盘时整个下拉框禁用。
 身体模式的 `BODY_TRACKING` 显示为“追踪”，与头部用词一致。
+
+- 任一手臂禁用时，“双臂耦合”显示灰色 OFF 且不可点；耦合开启时左右臂开关锁定为 ON 且不可点。
+- 底盘/身体/头部下拉框发出 `mode_command` 后，仍显示控制器已确认的模式，等 `current_state` 回报后才切换。
 
 ### 2.4 分体模式（可选）
 
@@ -108,19 +114,31 @@ FSM 面板在分体/双臂模式下按控制器能力显示“双臂耦合”和
 
 | 方向 | 话题 | 类型 |
 |---|---|---|
-| 发布 / 订阅 | `/fsm_command` | `std_msgs/Int32` |
+| 发布 / 订阅 | `fsm_command` | `std_msgs/Int32` |
 | 发布 | `mode_command` | `std_msgs/String`（全身及分体） |
 | 订阅 | `ocs2_wbc_controller/wbc_capabilities` | `WbcCapability`（全身） |
 | 订阅 | `ocs2_wbc_controller/current_state` | `WbcCurrentState`（全身） |
 | 订阅 | `ocs2_arm_controller/wbc_capabilities` | `WbcCapability`（分体） |
 | 订阅 | `ocs2_arm_controller/current_state` | `WbcCurrentState`（分体） |
-| 订阅 | `fsm_state` | `std_msgs/Int32`（分体） |
+| 订阅 | `fsm_state` | `std_msgs/Int32`（transient_local，按控制器实际状态显示按钮） |
+
+所有话题均为相对名，随 RViz 节点 namespace 解析；多机器人时把 RViz 放在对应 namespace。
 
 ---
 
 ## 3. JointControlPanel
 
-在 **OCS2（command=3）** 或 **MOVEJ（command=4）** 下发送目标；订阅 `/fsm_command` 与 `/joint_states`，按当前状态与分类显示控件。
+在 **OCS2（command=3）** 或 **MOVEJ（command=4）** 下发送目标；订阅 `fsm_state`（transient_local，按控制器上报的真实状态）与 `/joint_states`，按当前状态与分类显示控件。
+
+### 3.0 启动与刷新
+
+- **控制器发现**：从 ROS 图发现 `*_controller`。集合需稳定 1 s；图中仍有 `spawner_*` 节点时继续等待，最长 8 s。随后读取各控制器的 `joints` 及分类参数，并等这些关节都出现在 `/joint_states` 里，才建立控件。
+- **热重建**：每 1 s 检查控制器集合，变化（且非空）时自动重建面板；集合为空时保留现有面板。
+- **状态门控**：控件只在 OCS2(3) / MOVEJ(4) 下显示；状态切换时重建对应的发布器。
+- **回填**：非控制状态下用 `/joint_states` 回填输入框，最高 10 Hz；控制状态下不覆盖用户输入。
+- **关节类型**：普通关节目标依赖 `robot_description` 解析关节类型；平移关节必须有限位，否则状态栏显示对应关节名，并隐藏发送按钮。OCS2 位姿目标不受此限制。
+- **右臂目标**：只有存在右臂关节时才订阅 `right_current_target`。
+- **线程模型**：RViz 在 Qt 主线程 spin，ROS 回调中的控件更新通过事件队列排队执行。
 
 ### 3.1 分类
 
@@ -171,9 +189,13 @@ FSM 面板在分体/双臂模式下按控制器能力显示“双臂耦合”和
 
 滑条和发送顺序沿用控制器 `joints` 里该类别的相对顺序。不在该控制器 `joints` 中的关节不进入面板。数值按 URDF 限位裁剪。
 
+- **头部耦合限位**：`Head` / `全部` 分类下，若控制器 `head_coupling.enabled=true` 且 `movej_interpolation_type` 不是 `SERVO`/`NONE`，则按 `head_coupling.yaw_joint` / `pitch_joint` 动态收紧头部 yaw/pitch 输入范围（pitch 范围随 yaw 变化并自动裁剪）。
+- 每次点击发送前重新读取这些参数；参数不可用时退回 URDF 静态限位。
+
 ### 3.5 腰部（Body）
 
-**MOVEJ / 非追踪**：Body 分类下可点动升降/旋转（长按连发），发布 `waist_lifting/turning_command`；也可发送关节目标。
+**MOVEJ / 非追踪**：Body 分类下仅在 `/<controller>/waist_lifting_enabled=true` 时显示腰部点动（升降/旋转/俯仰，长按连发），发布 `waist_lifting/turning/phi_command` 并订阅 `/<controller>/current_target_joint` 回填；也可发送关节目标。  
+**Body 发送按钮**：独立 body 控制器在 OCS2 与 MOVEJ 下都显示；WBC 只在 MOVEJ 下显示。
 
 **OCS2 + BODY_TRACKING（全身跟随）**：与手臂同构的笛卡尔位姿 UI（共用「位姿」下拉）：
 
@@ -191,7 +213,7 @@ FSM 面板在分体/双臂模式下按控制器能力显示“双臂耦合”和
 
 | 方向 | 话题 | 类型 | 场景 |
 |---|---|---|---|
-| 订阅 | `/fsm_command` | `Int32` | 显隐与模式 |
+| 订阅 | `fsm_state` | `Int32` | 显隐与模式 |
 | 订阅 | `/ocs2_wbc_controller/current_state` | `WbcCurrentState` | Body TRACKING 门控 |
 | 订阅 | `/joint_states` | `JointState` | 关节初值 |
 | 订阅 | `robot_description` | `String` | 关节类型 / 限位 |
@@ -214,6 +236,10 @@ FSM 面板在分体/双臂模式下按控制器能力显示“双臂耦合”和
 |---|---|---|
 | 发布 / 订阅 | `/<controller>/target_command` | `Int32`（开合同步） |
 | 发布 | `/<controller>/target_percent` | `Float64`（0~1） |
+
+- **左右映射**：名字含 `left` 的映射到左按钮，含 `right` 的映射到右按钮；都不含时，第一个映射到左按钮，其余忽略并打 WARN。
+- **按钮名称**：由控制器名去掉 `_controller` / `_gripper` / `_hand` 等后缀、下划线转空格、首字母大写得到。
+- **状态同步与持久化**：通过订阅同一 `target_command` 话题同步；本面板发布后立即更新显示，不等回调。配置保存 `left_gripper_open` / `right_gripper_open`。
 
 ---
 
@@ -241,26 +267,26 @@ FSM 面板在分体/双臂模式下按控制器能力显示“双臂耦合”和
 - Joint 面板的绝对目标在 **厘米/角度** 下使用 ZYX 欧拉角（ABB `OrientZYX` / `EulerZYX`）；**米/弧度** 下保持原生四元数输入。
 - 相对增量的角速度分量约定为 RPY（与控制器 `PoseBasedReferenceManager` 一致：`dq = Rz·Ry·Rx`）。
 - Body TRACKING 笛卡尔目标与腰部 Float64 点动分离：追踪时用 `body_target/*`，点动仅用于 MOVEJ / 非追踪场景。
-- FSM 切换走 `/fsm_command`；手柄/键盘速度与夹爪仍走 `control_input`（`Inputs`）。
+- FSM 切换走 `fsm_command`；手柄/键盘速度与夹爪仍走 `control_input`（`Inputs`）。
 
 ### 三维视窗中的目标跟踪误差 HUD
 
 `arms_rviz_control_plugin/TargetErrorDisplay` 显示在 RViz 网格视图右上角。
-Displays → Add → TargetErrorDisplay；`Scale`（0.5–2.0，默认 1.0）调节大小并随配置保存。
+Displays → Add → TargetErrorDisplay；`Scale`（0.5–2.0，默认 1.0）调节大小并随配置保存，`Base Link`（默认 `base_footprint`）指定底盘 TF 实测坐标系。
 
 独立订阅相对话题（跟随 RViz 节点 namespace，与控制器发布一致）：
-`fsm_state`、left/right/body/head_current_pose 与对应 current_target、
+`fsm_state`、left/right/body/head_current_pose 与对应 current_target、`base_current_target`（底盘实测取 RViz TF `Base Link`）、
 `ocs2_wbc_controller/current_state`、以及 `mpc_timing`
 （`arms_ros2_control_msgs/MpcTiming`：`solve_us` / `period_us`）。
 带 namespace 时把 RViz 放在同一 namespace 即可（例如 `ros2 run rviz2 rviz2 --ros-args -r __ns:=/robot`）。没有命令发布器，不影响机器人控制。
 以最高 10 Hz 更新显示内容，仅在文字或颜色变化时更新 Ogre 文字元素、实测 1 秒超时，目标保留最后一帧；不同 frame 或无效位姿不计算误差。
-全身 WBC 收到 `ocs2_wbc_controller/current_state` 后，只显示已启用的手臂（ARM_ENABLED）、位姿跟踪中的 BODY（BODY_TRACKING，且非 HEAD_FORWARD）和 HEAD（HEAD_TRACKING）。分体、双臂和单臂走 `ocs2_arm_controller`、没有这条状态时，OCS2 期间显示左臂；右臂、身体、头仅在收到对应 `current_target` 后显示。未启用部分隐藏并收拢空位，切换时清空对应曲线。模式订阅使用 transient-local，支持 RViz 晚于控制器启动。
+全身 WBC 收到 `ocs2_wbc_controller/current_state` 后，只显示已启用的手臂（ARM_ENABLED）、位姿跟踪中的 BODY（BODY_TRACKING，且非 HEAD_FORWARD）、HEAD（HEAD_TRACKING）和 BASE（BASE_TRACKING）。分体、双臂和单臂走 `ocs2_arm_controller`、没有这条状态时，OCS2 期间显示左臂；右臂、身体、头、底盘仅在收到对应 `current_target` 后显示。未启用部分隐藏并收拢空位，切换时清空对应曲线。模式订阅使用 transient-local，支持 RViz 晚于控制器启动。
 
 HUD 顶部固定一张 **MPC** 卡片：大字为最近一次求解耗时（ms），单位 `MPC (ms)`，状态为 `OK` / `OVER PERIOD` / `Waiting for timing`；≤ `period` 为绿色，超过为红色，并叠加最近 5 秒耗时曲线（纵轴上限为 period 的两倍）。超周期不再打终端 WARN，改由此卡片观察跟踪是否会滞后。
 
 位置 ≤5 mm 为绿色、≥20 mm 为红色；姿态 ≤1°为绿色、≥5°为红色，中间黄色。
 无效或超时数值灰色，数值显示破折号。颜色阈值调整入口隐藏，Display 配置中仍保存阈值。
-使用 RViz 底层 Ogre Overlay 的原生 BorderPanel 与 TextArea 元素，每个末端使用独立细边框、完全透明且无填充的背景、大数字和单位标签，无 QWidget 叠加；文字使用原生 Ogre 元素，趋势线使用小尺寸透明纹理。仅左臂时标题为 ARM，出现右臂后为 LEFT ARM / RIGHT ARM；BODY / HEAD 分别表示躯干和头部；POS (mm) / ANG (deg) 分别为位置和姿态误差。使用 RViz 自带 Liberation Sans Bold 字体并一次性生成高清字形纹理，不需要额外插件。有效误差仅通过数值颜色表示等级，不显示等级文案；无效数据保留具体原因，未启用跟踪时隐藏整个框。固定标签为黑色粗体。数值不截断。此显示为屏幕叠加，不随 Grid 的相机缩放或旋转。
+使用 RViz 底层 Ogre Overlay 的原生 BorderPanel 与 TextArea 元素，每个末端使用独立细边框、完全透明且无填充的背景、大数字和单位标签，无 QWidget 叠加；文字使用原生 Ogre 元素，趋势线使用小尺寸透明纹理。仅左臂时标题为 ARM，出现右臂后为 LEFT ARM / RIGHT ARM；BODY / HEAD / BASE 分别表示躯干、头部与底盘；POS (mm) / ANG (deg) 分别为位置和姿态误差，BASE 行第二列为平面偏航误差 `YAW (deg)`，位置只计 XY 平面欧氏距离。使用 RViz 自带 Liberation Sans Bold 字体并一次性生成高清字形纹理，不需要额外插件。有效误差仅通过数值颜色表示等级，不显示等级文案；无效数据保留具体原因，未启用跟踪时隐藏整个框。固定标签为黑色粗体。数值不截断。此显示为屏幕叠加，不随 Grid 的相机缩放或旋转。
 
 每个框的位置、姿态数字背后各叠加最近 5 秒的半透明误差曲线，最多 5 Hz 更新。横轴按实际时间滚动；纵轴固定为 0 到对应红色阈值的两倍，红色虚线表示红色阈值，超出上限时在顶部显示短标记。无效数据或采样间隔超过 0.6 秒时断线，RViz Reset 清空历史。不显示时间窗口标注，曲线不另占高度；数字保持不透明并在曲线上层显示，单位沿用下方标签。
 
@@ -291,3 +317,12 @@ HUD 以控制器实际反馈 `fsm_state`（transient-local）为总开关，仅�
 | `R RUN/PAUSE` | `6`（必要时先 `16`） | 与右 B 相同；同上 |
 
 **control_input 卡**另订：`teleop_mode`（`TeleopMode`，`Reliable` + `TransientLocal`）、`control_input`（`Inputs.target` → 当前臂）。只读，不发事件。单卡两行：`ARM`+`L`/`R` 或 `CHASSIS`；`MIRROR`+`ON`/`OFF` | `SPD`+`HIGH`/`LOW`。标签固定黑，L/R/CHASSIS/ON/OFF/HIGH/LOW 按状态变色。手柄与键盘共用此契约。
+
+---
+
+## 8. 实现约定
+
+- RViz 在 Qt 主线程 spin，ROS 回调里的控件更新通过 `QMetaObject::invokeMethod(..., Qt::QueuedConnection)` 排队执行。
+- Ogre `TextArea` 在首个渲染帧才确定宽度，HUD 创建后等一帧再刷新一次布局（`refreshLayout`），短标签才能使用最终裁剪区域。
+- RViz 自带字体只覆盖拉丁字符，HUD 文案用英文；无效原因会映射为英文（`State timed out` / `Frame mismatch` / `Invalid pose` / `Waiting for poses`）。
+- 分体/双臂/单臂（无 `ocs2_wbc_controller/current_state`）时，误差 HUD 只显示已发布 `current_target` 的末端。

@@ -39,12 +39,10 @@ public:
 
   void onInitialize() override;
 
-  // Load and save configuration data
   void load(const rviz_common::Config& config) override;
   void save(rviz_common::Config config) const override;
 
 private Q_SLOTS:
-  // FSM state transition slots
   void onHomeToHold();
   void onHoldToOCS2();
   void onOCS2ToHold();
@@ -54,7 +52,6 @@ private Q_SLOTS:
   void onSwitchPose();
   void onSwitchPoseReleased();
 
-  // WBC control slots
   void onBaseModeChanged(int index);
   void onBimanualToggled();
   void onLeftArmToggled();
@@ -64,15 +61,12 @@ private Q_SLOTS:
   void onHomeJointReferenceToggled();
 
 private:
-  // FSM related methods
   void publishCommand(int32_t command);
   void updateStatusDisplay();
   void updateButtonVisibility();
   void setCurrentState(const std::string& state);
-  /** 真实 FSM 状态回调（fsm_state，transient_local）：只认它，不再自己推断。 */
   void onFsmStateReceived(const std_msgs::msg::Int32::SharedPtr msg);
 
-  // WBC related methods
   bool wbc_available_ = false;
   void pollWbcController();
   void enableWbcControls();
@@ -100,17 +94,14 @@ private:
   int getCurrentBaseModeIndex() const;
   QString getBaseModeCommand(int modeIndex) const;
 
-  // ROS2
   rclcpp::Node::SharedPtr node_;
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr fsm_command_publisher_;
   rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_state_sub_;
 
-  // WBC ROS2
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mode_command_pub_;
   rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCapability>::SharedPtr capability_sub_;
   rclcpp::Subscription<arms_ros2_control_msgs::msg::WbcCurrentState>::SharedPtr state_sub_;
 
-  // FSM UI Elements
   std::unique_ptr<QGroupBox> button_group_;
   std::unique_ptr<QPushButton> home_to_hold_btn_;
   std::unique_ptr<QPushButton> hold_to_ocs2_btn_;
@@ -121,8 +112,7 @@ private:
   std::unique_ptr<QPushButton> switch_pose_btn_;
   std::unique_ptr<QLabel> current_state_label_;
 
-  // WBC UI Elements
-  std::unique_ptr<QWidget> wbc_container_;  // Container that shows/hides based on mode
+  std::unique_ptr<QWidget> wbc_container_;
   std::unique_ptr<QWidget> split_mode_container_;
   QWidget* split_home_row_ = nullptr;
   QWidget* split_coupling_row_ = nullptr;
@@ -150,15 +140,12 @@ private:
   std::unique_ptr<QComboBox> head_combo_box_;
   std::unique_ptr<QComboBox> base_combo_box_;
 
-  // Current state tracking
   int32_t current_command_ = 0;
   std::string current_state_ = "HOLD";
 
-  // WBC state tracking
   arms_ros2_control_msgs::msg::WbcCapability capability_state_{};
   arms_ros2_control_msgs::msg::WbcCurrentState current_wbc_state_{};
 
-  // Switch pose button state
   bool switch_pose_pressed_ = false;
   std::unique_ptr<QTimer> reset_timer_;
 };

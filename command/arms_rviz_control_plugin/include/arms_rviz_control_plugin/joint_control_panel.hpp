@@ -48,7 +48,6 @@ namespace arms_rviz_control_plugin
 
         void onInitialize() override;
 
-        // Load and save configuration data
         void load(const rviz_common::Config& config) override;
         void save(rviz_common::Config config) const override;
 
@@ -90,7 +89,6 @@ namespace arms_rviz_control_plugin
             double yaw = 0.0;    // rad
         };
 
-        /** 真实 FSM 状态回调（fsm_state，transient_local）：只认它，不再自己推断。 */
         void onFsmStateReceived(const std_msgs::msg::Int32::SharedPtr msg);
         void onJointStateReceived(const sensor_msgs::msg::JointState::SharedPtr msg);
         void onLeftCurrentTargetReceived(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
@@ -109,7 +107,10 @@ namespace arms_rviz_control_plugin
 
         std::string classifyJoint(const std::string& joint_name) const;
         std::vector<std::string> discoverJointControllers() const;
+        bool hasActiveSpawners() const;
         void refreshDiscoveredControllers();
+        void watchControllerSet();
+        void resetJointsForRediscovery();
         JointCategoryOverrides loadJointCategoryOverrides() const;
         void updateJointVisibility();
         std::string getControllerNameForCategory(const std::string& category);
@@ -122,6 +123,7 @@ namespace arms_rviz_control_plugin
         void refreshHeadCouplingParameters(bool send_after_refresh = false);
         void applyHeadCouplingRanges();
         std::unique_ptr<QTimer> head_coupling_timer_;
+        std::unique_ptr<QTimer> controller_watch_timer_;
         std::shared_ptr<rclcpp::AsyncParametersClient> head_parameter_client_;
         std::shared_future<std::vector<rclcpp::Parameter>> head_parameter_future_;
         std::chrono::steady_clock::time_point head_parameter_requested_at_;
@@ -135,8 +137,6 @@ namespace arms_rviz_control_plugin
         void publishWaistTurning(double value);
         void publishWaistPhi(double value);
 
-        // UI pairs: m+rad / cm+deg; internal+ROS stay m, rad
-        // EE XYZ/RPY use the converters below; joints use type-aware APIs
         double toDisplayAngle(double radians) const;
         double fromDisplayAngle(double display_value) const;
         double toDisplayLength(double meters) const;
@@ -149,12 +149,10 @@ namespace arms_rviz_control_plugin
         double getJointSpinboxSiValue(size_t index) const;
         void applyDisplayUnitToJointSpinboxes();
         bool isPoseTargetCommand() const;
-        /** Show body Cartesian pose UI for OCS2 Body + BODY_TRACKING */
         bool isBodyTrackingPoseMode() const;
         void applyDisplayUnitToPoseSpinboxes(
             std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes);
 
-        // Absolute m/rad -> xyz+quat; cm/deg -> xyz+RPY (OrientZYX); relative always xyz+RPY
         bool useAbsoluteRpyUi() const { return !use_relative_pose_ && use_cm_deg_; }
         void setArmPoseSpinboxesFromPose(
             std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes,
@@ -191,12 +189,10 @@ namespace arms_rviz_control_plugin
 
         void updateWaistControlsVisibility(bool visible);
 
-        /** MOVEJ / waist joint target fill-back (Float64MultiArray current_target_joint) */
         void onBodyCurrentTargetReceived(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
 
         void refreshWaistEnabledState();
 
-        // ROS2
         rclcpp::Node::SharedPtr node_;
         rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr fsm_state_sub_;
         rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_subscriber_;
@@ -217,7 +213,6 @@ namespace arms_rviz_control_plugin
         rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr waist_phi_publisher_;
         rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr body_current_target_subscriber_;
 
-        // Frame IDs: base from current_target (or controller base_frame); EE / body from controller params
         std::string left_target_frame_id_;
         std::string right_target_frame_id_;
         std::string body_target_frame_id_;
@@ -234,24 +229,20 @@ namespace arms_rviz_control_plugin
         bool right_current_pose_valid_ = false;
         bool body_current_pose_valid_ = false;
         uint8_t wbc_body_state_ = 0;  // WbcCurrentState::body_state
-        uint8_t wbc_head_state_ = 0;  // WbcCurrentState::head_state（1 = HEAD_TRACKING）
+        uint8_t wbc_head_state_ = 0;  // WbcCurrentState::head_state
 
-        // Joint limits manager
         std::shared_ptr<arms_controller_common::JointLimitsManager> joint_limits_manager_;
         std::string robot_description_cache_;
         bool robot_description_received_ = false;
         bool joint_types_ready_ = false;
-        // Non-empty when refresh failed for a specific joint; shown instead of generic wait text
         QString joint_metadata_status_;
 
-        // UI Elements
         std::unique_ptr<QGroupBox> joint_control_group_;
         std::unique_ptr<QVBoxLayout> joint_layout_;
         std::unique_ptr<QScrollArea> scroll_area_;
         std::unique_ptr<QHBoxLayout> category_layout_;
         std::unique_ptr<QComboBox> category_combo_;
         std::unique_ptr<QComboBox> display_unit_combo_;
-        // OCS2 pose mode / hold-after-send: above send button
         std::unique_ptr<QVBoxLayout> ocs2_pose_send_layout_;
         std::unique_ptr<QHBoxLayout> pose_mode_row_layout_;
         std::unique_ptr<QLabel> pose_mode_label_;
@@ -263,52 +254,44 @@ namespace arms_rviz_control_plugin
         std::vector<std::unique_ptr<QLabel>> joint_labels_;
         std::vector<std::unique_ptr<QDoubleSpinBox>> joint_spinboxes_;
 
-        // OCS2 EE: abs m/rad xyz+quat (7); abs cm/deg and relative reuse first 6 as xyz+rpy, hide qw
+        // Abs m/rad: xyz+quat; otherwise xyz+rpy (qw hidden)
         std::vector<std::unique_ptr<QVBoxLayout>> left_arm_row_layouts_;
         std::vector<std::unique_ptr<QLabel>> left_arm_labels_;
         std::vector<std::unique_ptr<QDoubleSpinBox>> left_arm_spinboxes_;
         std::vector<std::unique_ptr<QVBoxLayout>> right_arm_row_layouts_;
         std::vector<std::unique_ptr<QLabel>> right_arm_labels_;
         std::vector<std::unique_ptr<QDoubleSpinBox>> right_arm_spinboxes_;
-        // Body Cartesian pose under BODY_TRACKING (same layout)
         std::vector<std::unique_ptr<QVBoxLayout>> body_pose_row_layouts_;
         std::vector<std::unique_ptr<QLabel>> body_pose_labels_;
         std::vector<std::unique_ptr<QDoubleSpinBox>> body_pose_spinboxes_;
 
-        // Joint information
         std::vector<std::string> joint_names_;
         std::vector<double> joint_positions_;
         std::map<std::string, size_t> joint_name_to_index_;
         std::map<std::string, std::string> joint_to_category_; // joint_name -> category
         std::map<std::string, std::vector<size_t>> category_to_joints_; // category -> joint indices
         bool joints_initialized_ = false;
-        // Single-arm without left/right prefix -> left / left_target
         bool single_arm_mode_ = false;
         // true = cm+deg; false = m+rad
         bool use_cm_deg_ = false;
         // absolute | relative_base | relative_ee
         std::string pose_mode_ = "absolute";
-        bool use_relative_pose_ = false;  // true if pose_mode_ starts with relative_
-        bool relative_keep_input_ = false;  // false = clear after send (default)
-        // Avoid wait_for_service in high-rate /joint_states callbacks
+        bool use_relative_pose_ = false;
+        bool relative_keep_input_ = false;
         std::chrono::steady_clock::time_point last_joint_order_attempt_{};
-        // /joint_states 驱动 spinbox 刷新的节流时间戳（回调线程独占写入）
         std::chrono::steady_clock::time_point last_state_ui_refresh_{};
         std::chrono::steady_clock::time_point controller_set_stable_since_{};
         std::string last_pose_publisher_log_;
         std::string current_category_ = "all";
 
-        // Control state
         int32_t current_command_ = 2;
         bool is_joint_control_enabled_ = false;
-        std::string current_state_ = "HOLD"; // Track current FSM state for transition validation
+        std::string current_state_ = "HOLD";
 
-        // Available controllers
         std::vector<std::string> available_controllers_;
         std::set<std::string> available_categories_;
         std::map<std::string, std::string> category_to_controller_; // category -> controller name
         
-        // Waist control
         std::unique_ptr<QVBoxLayout> waist_control_layout_;
 
         std::unique_ptr<QVBoxLayout> waist_lifting_layout_;

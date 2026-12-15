@@ -61,7 +61,7 @@ namespace arms_rviz_control_plugin
                 .arg(scaled(13));
         }
 
-        /** 居中绘制下拉列表项，避免默认左对齐。 */
+        /** Centered-text item delegate. */
         class CenteredItemDelegate : public QStyledItemDelegate
         {
         public:
@@ -77,7 +77,7 @@ namespace arms_rviz_control_plugin
             }
         };
 
-        /** 当前文本居中绘制，其余行为与普通 QComboBox 一致（仍可整框点击弹出）。 */
+        /** Centered-text combo box. */
         class CenteredComboBox : public QComboBox
         {
         public:
@@ -90,7 +90,6 @@ namespace arms_rviz_control_plugin
                 QStyleOptionComboBox opt;
                 initStyleOption(&opt);
 
-                // 先让样式画边框和背景，文字清空以避免默认左对齐文字叠加。
                 const QString text = opt.currentText;
                 opt.currentText.clear();
                 painter.drawComplexControl(QStyle::CC_ComboBox, opt);
@@ -99,7 +98,6 @@ namespace arms_rviz_control_plugin
                 {
                     const QRect edit_rect = style()->subControlRect(
                         QStyle::CC_ComboBox, &opt, QStyle::SC_ComboBoxEditField, this);
-                    // 下拉框背景固定为白色，文字颜色显式取黑/灰，避免深色主题下不可见。
                     QPalette text_palette = opt.palette;
                     text_palette.setColor(QPalette::ButtonText,
                                           isEnabled() ? QColor(Qt::black) : QColor(150, 150, 150));
@@ -109,7 +107,6 @@ namespace arms_rviz_control_plugin
             }
         };
 
-        /** 弹出列表项居中显示。 */
         void centerComboPopupItems(QComboBox* combo)
         {
             if (combo && combo->view())
@@ -145,7 +142,6 @@ namespace arms_rviz_control_plugin
         const int pair_cell_width = pair_content_width + scaled(12);
         const int wbc_row_width = 2 * pair_cell_width + grid_h_spacing;
         const int compact_cell_width = (wbc_row_width - 2 * grid_h_spacing) / 3;
-        // 模式下拉框单独收窄：以最长选项“自定义”为准，列宽仍按 compact_cell_width 均分。
         const int combo_width =
             label_fm.horizontalAdvance(QString::fromUtf8("自定义")) + scaled(24);
         const int panel_width = wbc_row_width;
@@ -153,16 +149,13 @@ namespace arms_rviz_control_plugin
         const int combo_padding_right = combo_padding_left;
         const int combo_dropdown_width = 0;
 
-        // Create main layout
         auto* main_layout = new QVBoxLayout(this);
         setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
 
-        // Title with status indicator - centered
         auto* title_layout = new QHBoxLayout();
         auto* title_label = new QLabel("Current FSM", this);
         title_label->setStyleSheet(QString("QLabel { font-weight: bold; font-size: %1px; }").arg(title_font_size));
 
-        // Small status indicator
         current_state_label_ = std::make_unique<QLabel>("HOLD", this);
         current_state_label_->setStyleSheet(QString(
             "QLabel { padding: %1px %2px; background-color: #e3f2fd; border: 1px solid #2196F3; "
@@ -180,23 +173,19 @@ namespace arms_rviz_control_plugin
         title_layout->addStretch();
         main_layout->addLayout(title_layout);
 
-        // State transition buttons group
         button_group_ = std::make_unique<QGroupBox>(this);
         button_group_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         auto* button_layout = new QVBoxLayout(button_group_.get());
         button_layout->setSpacing(2);
 
-        // HOME → HOLD (command = 2)
         home_to_hold_btn_ = std::make_unique<QPushButton>("HOLD", this);
         home_to_hold_btn_->setStyleSheet(buttonStyle("#FF9800"));
         button_layout->addWidget(home_to_hold_btn_.get());
 
-        // Switch pose button (command = 4) - 只在HOME状态显示
         switch_pose_btn_ = std::make_unique<QPushButton>("切换姿态 (Home ↔ Rest)", this);
         switch_pose_btn_->setStyleSheet(buttonStyle("#FF5722"));
         button_layout->addWidget(switch_pose_btn_.get());
 
-        // HOLD → OCS2 和 HOLD → MOVEJ 同一行
         auto* hold_to_row = new QHBoxLayout();
         hold_to_row->setSpacing(2);
         hold_to_ocs2_btn_ = std::make_unique<QPushButton>("OCS2", this);
@@ -207,7 +196,6 @@ namespace arms_rviz_control_plugin
         hold_to_row->addWidget(hold_to_movej_btn_.get());
         button_layout->addLayout(hold_to_row);
 
-        // OCS2 → HOLD 和 MOVEJ → HOLD 同一行
         auto* to_hold_row = new QHBoxLayout();
         to_hold_row->setSpacing(2);
         ocs2_to_hold_btn_ = std::make_unique<QPushButton>("HOLD", this);
@@ -218,27 +206,23 @@ namespace arms_rviz_control_plugin
         to_hold_row->addWidget(movej_to_hold_btn_.get());
         button_layout->addLayout(to_hold_row);
 
-        // HOLD → HOME (command = 1)
         hold_to_home_btn_ = std::make_unique<QPushButton>("HOME", this);
         hold_to_home_btn_->setStyleSheet(buttonStyle("#9C27B0"));
         button_layout->addWidget(hold_to_home_btn_.get());
 
         main_layout->addWidget(button_group_.get(), 0, Qt::AlignHCenter);
 
-        // ==================== WBC Control Section (OCS2 mode only) ====================
         wbc_container_ = std::make_unique<QWidget>(this);
         wbc_container_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         wbc_layout_ = std::make_unique<QVBoxLayout>(wbc_container_.get());
         wbc_layout_->setContentsMargins(0, scaled(8), 0, 0);
         wbc_layout_->setSpacing(scaled(4));
 
-        // Add separator line
         auto* separator = new QFrame(this);
         separator->setFrameShape(QFrame::HLine);
         separator->setFrameShadow(QFrame::Sunken);
         wbc_layout_->addWidget(separator);
 
-        // Upper button layout (equal-width rows)
         upper_button_layout_ = std::make_unique<QGridLayout>();
         upper_button_layout_->setHorizontalSpacing(0);
         upper_button_layout_->setVerticalSpacing(grid_v_spacing);
@@ -294,7 +278,6 @@ namespace arms_rviz_control_plugin
         pair_grid->setColumnMinimumWidth(6, inner_spacing);
         pair_grid->setColumnMinimumWidth(7, switch_width);
 
-        // 第一行：左臂 | 右臂（标签在外侧，开关靠中间）
         left_arm_label_ = std::make_unique<QLabel>("左臂", this);
         left_arm_switch_ = std::make_unique<SwitchButton>(this);
         pair_grid->addWidget(makeInlineCell(left_arm_label_.get(), left_arm_switch_.get(), true),
@@ -307,7 +290,6 @@ namespace arms_rviz_control_plugin
 
         pair_grid->addWidget(makeDividerCol(pair_block_height), 0, 4, 2, 1, Qt::AlignHCenter);
 
-        // 第二行：双臂耦合 | 参考关节（同样镜像摆放）
         bimanual_label_ = std::make_unique<QLabel>("双臂耦合", this);
         bimanual_switch_ = std::make_unique<SwitchButton>(this);
         pair_grid->addWidget(makeInlineCell(bimanual_label_.get(), bimanual_switch_.get(), true),
@@ -318,7 +300,6 @@ namespace arms_rviz_control_plugin
         pair_grid->addWidget(makeInlineCell(home_pose_label_.get(), home_pose_switch_.get(), false),
                              1, 5, 1, 3, Qt::AlignVCenter | Qt::AlignRight);
 
-        // 第三、四行：底盘模式 / 身体模式 / 头部模式 + 三个下拉框
         const int mode_block_height = mode_label_height + grid_v_spacing + combo_height;
         auto* mode_block = new QWidget(this);
         mode_block->setFixedSize(wbc_row_width, mode_block_height);
@@ -326,7 +307,6 @@ namespace arms_rviz_control_plugin
         mode_grid->setContentsMargins(0, 0, 0, 0);
         mode_grid->setHorizontalSpacing(0);
         mode_grid->setVerticalSpacing(grid_v_spacing);
-        // 5 列：模式 | 分割线 | 模式 | 分割线 | 模式。
         for (int col : {0, 2, 4}) {
             mode_grid->setColumnMinimumWidth(col, compact_cell_width);
         }
@@ -440,13 +420,11 @@ namespace arms_rviz_control_plugin
 
         main_layout->addWidget(wbc_container_.get(), 0, Qt::AlignHCenter);
 
-        // Reserve the full WBC height before its initially hidden controls are shown.
         const auto margins = main_layout->contentsMargins();
         setMinimumSize(panel_width + margins.left() + margins.right(),
             margins.top() + title_layout->sizeHint().height()
             + main_layout->spacing() + wbc_container_->height() + margins.bottom());
 
-        // Connect signals
         connect(home_to_hold_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onHomeToHold);
         connect(hold_to_ocs2_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onHoldToOCS2);
         connect(ocs2_to_hold_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onOCS2ToHold);
@@ -455,7 +433,6 @@ namespace arms_rviz_control_plugin
         connect(hold_to_home_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onHoldToHome);
         connect(switch_pose_btn_.get(), &QPushButton::clicked, this, &OCS2FSMPanel::onSwitchPose);
 
-        // Connect WBC signals
         connect(base_combo_box_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged), this, &OCS2FSMPanel::onBaseModeChanged);
         connect(bimanual_switch_.get(), &SwitchButton::clicked, this, &OCS2FSMPanel::onBimanualToggled);
         connect(left_arm_switch_.get(), &SwitchButton::clicked, this, &OCS2FSMPanel::onLeftArmToggled);
@@ -465,13 +442,10 @@ namespace arms_rviz_control_plugin
         connect(body_combo_box_.get(), QOverload<int>::of(&QComboBox::currentIndexChanged), this, &OCS2FSMPanel::onBodyModeChanged);
         connect(ocs2_to_hold_wbc_btn, &QPushButton::clicked, this, &OCS2FSMPanel::onOCS2ToHold);
 
-        // Initialize button visibility (initial state is HOLD)
         updateButtonVisibility();
 
-        // Initially hide WBC container (only shown in OCS2 mode)
         wbc_container_->setVisible(false);
 
-        // Create reset timer
         reset_timer_ = std::make_unique<QTimer>(this);
         reset_timer_->setSingleShot(true);
         reset_timer_->setInterval(100);
@@ -482,15 +456,11 @@ namespace arms_rviz_control_plugin
 
     void OCS2FSMPanel::onInitialize()
     {
-        // Use RViz display context to get the node
         node_ = this->getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
 
-        // 话题全部使用相对名：多机器人部署时靠节点命名空间隔离
-        // （/robot_a/fsm_command 与 /robot_b/fsm_command）。
         fsm_command_publisher_ = node_->create_publisher<std_msgs::msg::Int32>(
             "fsm_command", 10);
 
-        // 订阅真实状态（transient_local：控制器只在变化时发，后加入也能拿到）
         fsm_state_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
             "fsm_state", rclcpp::QoS(1).reliable().transient_local(),
             std::bind(&OCS2FSMPanel::onFsmStateReceived, this, std::placeholders::_1));
@@ -509,8 +479,6 @@ namespace arms_rviz_control_plugin
                 onReceiveCurrentState(msg, true);
             });
 
-        // 合并自 main：不再依赖 launch 传入的 wbc_available 参数，
-        // 改为轮询当前 ROS 图里是否出现 ocs2_wbc_controller（30 s 内有效）。
         wbc_poll_timer_ = std::make_unique<QTimer>(this);
         connect(wbc_poll_timer_.get(), &QTimer::timeout, this, [this]() { pollWbcController(); });
         wbc_poll_timer_->start(500);
@@ -566,7 +534,6 @@ namespace arms_rviz_control_plugin
         {
             split_mode_container_->hide();
         }
-        // 话题沿用 feature 分支的相对名 + transient_local（多机器人命名空间隔离）。
         if (!mode_command_pub_)
         {
             mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>("mode_command", 10);
@@ -648,10 +615,8 @@ namespace arms_rviz_control_plugin
 
     void OCS2FSMPanel::updateButtonVisibility()
     {
-        // Update FSM buttons visibility based on current state
         if (current_state_ == "HOME")
         {
-            // Show button group
             button_group_->setVisible(true);
 
             hold_to_ocs2_btn_->setVisible(false);
@@ -664,7 +629,6 @@ namespace arms_rviz_control_plugin
             switch_pose_btn_->setVisible(true);
             switch_pose_btn_->setEnabled(true);
 
-            // Hide WBC controls in HOME mode (if available)
             if (wbc_container_)
             {
                 wbc_container_->setVisible(false);
@@ -672,7 +636,6 @@ namespace arms_rviz_control_plugin
         }
         else if (current_state_ == "HOLD")
         {
-            // Show button group
             button_group_->setVisible(true);
 
             home_to_hold_btn_->setVisible(false);
@@ -686,7 +649,6 @@ namespace arms_rviz_control_plugin
             hold_to_movej_btn_->setVisible(true);
             hold_to_movej_btn_->setEnabled(true);
 
-            // Hide WBC controls in HOLD mode (if available)
             if (wbc_container_)
             {
                 wbc_container_->setVisible(false);
@@ -696,7 +658,6 @@ namespace arms_rviz_control_plugin
         {
             if (wbc_available_)
             {
-                // WBC模式：隐藏原按钮组，显示WBC控件
                 button_group_->setVisible(false);
 
                 if (wbc_container_)
@@ -727,7 +688,6 @@ namespace arms_rviz_control_plugin
         }
         else if (current_state_ == "MOVEJ")
         {
-            // Show button group
             button_group_->setVisible(true);
 
             home_to_hold_btn_->setVisible(false);
@@ -739,7 +699,6 @@ namespace arms_rviz_control_plugin
             movej_to_hold_btn_->setVisible(true);
             movej_to_hold_btn_->setEnabled(true);
 
-            // Hide WBC controls in MOVEJ mode
             if (wbc_container_)
             {
                 wbc_container_->setVisible(false);
@@ -747,7 +706,6 @@ namespace arms_rviz_control_plugin
         }
         else
         {
-            // Show button group but hide all buttons
             button_group_->setVisible(true);
 
             home_to_hold_btn_->setVisible(false);
@@ -796,14 +754,11 @@ namespace arms_rviz_control_plugin
             return;
         }
 
-        // 直接采用控制器报的真实状态。这里不再用本地规则表推断：
-        // 规则表与控制器实际行为并不一致（例如 HOME + 命令 3 控制器会回 HOLD）。
         static constexpr const char* kNames[] = {"RESET", "HOME", "HOLD", "OCS2", "MOVEJ"};
         const int32_t code = msg->data;
         const char* name = (code >= 0 && code <= 4) ? kNames[code] : "UNKNOWN";
 
         current_command_ = code;
-        // 本回调运行在 rviz 的 executor 线程，标签/按钮只能在 GUI 线程改。
         const std::string state_name(name);
         QMetaObject::invokeMethod(
             this, [this, state_name]() { setCurrentState(state_name); }, Qt::QueuedConnection);
@@ -883,8 +838,6 @@ namespace arms_rviz_control_plugin
                                 capability_state_.has_home_joint_reference && split_mode_state_received_,
                                 current_wbc_state_.home_joint_reference_enabled);
     }
-
-    // ==================== WBC Control Methods ====================
 
     void OCS2FSMPanel::onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg, bool split)
     {
@@ -1120,10 +1073,8 @@ namespace arms_rviz_control_plugin
         const bool bimanual_coupled = current_wbc_state_.bimanual_state == State::BIMANUAL_COUPLED;
         const bool any_arm_disabled = (!left_enabled || !right_enabled);
 
-        // 底盘模式由下拉框显示，锁定/随动/跟随三态直接对应控制器状态。
         updateBaseComboBox();
 
-        // 限制1：任意一侧手臂禁用时，不允许开启双臂耦合，并显示灰色OFF
         if (!capability_state_.has_bimanual_coupling || any_arm_disabled)
         {
             bimanual_switch_->setVisualState(SwitchButton::VisualState::InvalidOffGray);
@@ -1134,7 +1085,6 @@ namespace arms_rviz_control_plugin
             updateSwitchVisualState(bimanual_switch_.get(), true, bimanual_coupled);
         }
 
-        // 限制2：双臂耦合启用时，不允许调整左右臂禁用，并显示为ON
         if (bimanual_coupled)
         {
             left_arm_switch_->setVisualState(SwitchButton::VisualState::EnabledOnGreen);
@@ -1174,7 +1124,6 @@ namespace arms_rviz_control_plugin
         const QString command = getBaseModeCommand(mode);
         if (command.isEmpty()) return;
         publishModeCommand(command.toStdString());
-        // Keep displaying the acknowledged mode until the controller accepts the command.
         updateBaseComboBox();
     }
 
@@ -1186,7 +1135,6 @@ namespace arms_rviz_control_plugin
         const QString command = getBodyModeCommand(mode);
         if (command.isEmpty()) return;
         publishModeCommand(command.toStdString());
-        // Keep displaying the acknowledged mode until the controller accepts the command.
         updateBodyComboBox();
     }
 
@@ -1198,7 +1146,6 @@ namespace arms_rviz_control_plugin
         const QString command = getHeadModeCommand(mode);
         if (command.isEmpty()) return;
         publishModeCommand(command.toStdString());
-        // Keep displaying the acknowledged mode until the controller accepts the command.
         updateHeadComboBox();
     }
 
@@ -1207,7 +1154,6 @@ namespace arms_rviz_control_plugin
     void OCS2FSMPanel::onLeftArmToggled()
     {
         using State = arms_ros2_control_msgs::msg::WbcCurrentState;
-        // 双臂耦合启用时，禁止调整左右臂禁用状态
         if (current_wbc_state_.bimanual_state == State::BIMANUAL_COUPLED)
         {
             RCLCPP_INFO(node_->get_logger(), "Left arm toggle blocked: bimanual coupling is enabled");
@@ -1222,7 +1168,6 @@ namespace arms_rviz_control_plugin
     void OCS2FSMPanel::onRightArmToggled()
     {
         using State = arms_ros2_control_msgs::msg::WbcCurrentState;
-        // 双臂耦合启用时，禁止调整左右臂禁用状态
         if (current_wbc_state_.bimanual_state == State::BIMANUAL_COUPLED)
         {
             RCLCPP_INFO(node_->get_logger(), "Right arm toggle blocked: bimanual coupling is enabled");
@@ -1239,7 +1184,6 @@ namespace arms_rviz_control_plugin
         using State = arms_ros2_control_msgs::msg::WbcCurrentState;
         if (!capability_state_.has_bimanual_coupling) return;
         if (!wbc_available_ && (!split_mode_state_received_ || current_state_ != "OCS2")) return;
-        // 任意一侧手臂禁用时，禁止开启双臂耦合
         if (wbc_available_ &&
             (current_wbc_state_.left_arm_state != State::ARM_ENABLED ||
              current_wbc_state_.right_arm_state != State::ARM_ENABLED))

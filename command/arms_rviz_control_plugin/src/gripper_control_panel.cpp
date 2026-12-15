@@ -38,7 +38,6 @@ namespace arms_rviz_control_plugin
 
     void GripperControlPanel::onInitialize()
     {
-        // Use RViz display context to get the node instead of creating a new one
         node_ = this->getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
         gripper_poll_timer_ = std::make_unique<QTimer>(this);
         connect(gripper_poll_timer_.get(), &QTimer::timeout, this,
@@ -140,7 +139,6 @@ namespace arms_rviz_control_plugin
     {
         Panel::load(config);
 
-        // Load gripper state if available
         QVariant saved_left_state, saved_right_state;
         if (config.mapGetValue("left_gripper_open", &saved_left_state))
         {
@@ -157,7 +155,6 @@ namespace arms_rviz_control_plugin
     {
         Panel::save(config);
 
-        // Save current gripper state
         config.mapSetValue("left_gripper_open", left_gripper_open_);
         config.mapSetValue("right_gripper_open", right_gripper_open_);
     }
@@ -166,7 +163,6 @@ namespace arms_rviz_control_plugin
     void GripperControlPanel::onTargetCommandReceived(const std::string& controller_name,
                                                       const std_msgs::msg::Int32::SharedPtr msg)
     {
-        // Get state pointer from controller name
         auto it = controller_to_state_.find(controller_name);
         if (it == controller_to_state_.end())
         {
@@ -177,10 +173,8 @@ namespace arms_rviz_control_plugin
 
         bool is_open = msg->data == 1;
 
-        // Update gripper state directly
         *it->second = is_open;
 
-        // 本回调运行在 rviz 的 executor 线程，控件更新投递回 GUI 线程。
         QMetaObject::invokeMethod(
             this, [this]() { updateGripperDisplay(); }, Qt::QueuedConnection);
     }
@@ -195,12 +189,10 @@ namespace arms_rviz_control_plugin
             return;
         }
 
-        // Publish to /<controller_name>/target_command
         auto target_msg = std_msgs::msg::Int32();
         target_msg.data = open ? 1 : 0;
         it->second->publish(target_msg);
 
-        // Update state immediately when we publish (don't wait for subscription callback)
         auto state_it = controller_to_state_.find(controller_name);
         if (state_it != controller_to_state_.end())
         {
@@ -249,7 +241,6 @@ namespace arms_rviz_control_plugin
     {
         std::string name = controller_name;
 
-        // Remove common suffixes
         std::vector<std::string> suffixes = {"_controller", "controller", "_gripper", "gripper", "_hand", "hand"};
         for (const auto& suffix : suffixes)
         {
@@ -260,7 +251,6 @@ namespace arms_rviz_control_plugin
                 std::string suffix_lower = suffix;
                 std::transform(suffix_lower.begin(), suffix_lower.end(), suffix_lower.begin(), ::tolower);
 
-                // Check if ends with suffix
                 if (name_lower.length() >= suffix_lower.length() &&
                     name_lower.substr(name_lower.length() - suffix_lower.length()) == suffix_lower)
                 {
@@ -270,7 +260,6 @@ namespace arms_rviz_control_plugin
             }
         }
 
-        // Remove leading/trailing underscores
         while (!name.empty() && name.front() == '_')
         {
             name = name.substr(1);
@@ -280,10 +269,8 @@ namespace arms_rviz_control_plugin
             name = name.substr(0, name.length() - 1);
         }
 
-        // Replace underscores with spaces
         std::replace(name.begin(), name.end(), '_', ' ');
 
-        // Capitalize first letter of each word
         bool capitalize_next = true;
         for (char& c : name)
         {
@@ -315,27 +302,23 @@ namespace arms_rviz_control_plugin
 
         for (const auto& controller_name : hand_controllers_)
         {
-            // Convert to lowercase for case-insensitive matching
             std::string name_lower = controller_name;
             std::transform(name_lower.begin(), name_lower.end(), name_lower.begin(), ::tolower);
 
             if (name_lower.find("left") != std::string::npos)
             {
-                // Left arm controller
                 left_controller_name_ = controller_name;
                 left_display_name_ = getDisplayNameFromControllerName(controller_name);
                 controller_to_state_[controller_name] = &left_gripper_open_;
             }
             else if (name_lower.find("right") != std::string::npos)
             {
-                // Right arm controller
                 right_controller_name_ = controller_name;
                 right_display_name_ = getDisplayNameFromControllerName(controller_name);
                 controller_to_state_[controller_name] = &right_gripper_open_;
             }
             else
             {
-                // Single-side / diff-eef: first unnamed controller maps to left slot
                 if (left_controller_name_.empty())
                 {
                     left_controller_name_ = controller_name;
@@ -359,8 +342,6 @@ namespace arms_rviz_control_plugin
 
         for (const auto& controller_name : hand_controllers_)
         {
-            // Create publisher for target_command topic
-            // Use volatile QoS to allow subscribers to receive messages
             std::string topic_name = "/" + controller_name + "/target_command";
             auto publisher = node_->create_publisher<std_msgs::msg::Int32>(
                 topic_name, rclcpp::QoS(10));
@@ -377,11 +358,8 @@ namespace arms_rviz_control_plugin
 
         for (const auto& controller_name : hand_controllers_)
         {
-            // Create subscription for target_command topic to sync state
-            // Use same QoS as publisher to ensure compatibility
             std::string topic_name = "/" + controller_name + "/target_command";
 
-            // Use lambda to capture controller_name
             auto subscription = node_->create_subscription<std_msgs::msg::Int32>(
                 topic_name, rclcpp::QoS(10),
                 [this, controller_name](const std_msgs::msg::Int32::SharedPtr msg)
