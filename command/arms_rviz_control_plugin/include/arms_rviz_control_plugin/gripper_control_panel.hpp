@@ -45,10 +45,12 @@ namespace arms_rviz_control_plugin
         void createTargetCommandSubscriptions();
         void createToolControlUi();
         void determineControllerMapping();
+        std::vector<std::string> discoverGripperControllers() const;
         void pollGripperControllers();
         void applyGripperControllers(const std::vector<std::string>& controllers);
         void clearGripperControllers();
         void clearToolControlUi();
+        void setControllerOpenState(const std::string& controller_name, bool is_open);
         std::string getDisplayNameFromControllerName(const std::string& controller_name);
 
         rclcpp::Node::SharedPtr node_;
@@ -63,20 +65,14 @@ namespace arms_rviz_control_plugin
         std::map<std::string, QDoubleSpinBox*> pos_spin_by_controller_;
 
         // controller name -> is_open
-        std::map<std::string, bool*> controller_to_state_;
+        std::map<std::string, bool> controller_open_state_;
 
         std::string left_controller_name_;
         std::string right_controller_name_;
 
-        std::string left_display_name_;
-        std::string right_display_name_;
-
-
         std::unique_ptr<QLabel> no_controller_label_;
         QGroupBox* tool_control_group_{nullptr};
-        QPushButton* tool_control_send_btn_{nullptr};
 
-        bool is_dual_arm_mode_ = false;
         std::vector<std::string> hand_controllers_;
         std::vector<std::string> observed_gripper_controllers_;
         std::unique_ptr<QTimer> gripper_poll_timer_;

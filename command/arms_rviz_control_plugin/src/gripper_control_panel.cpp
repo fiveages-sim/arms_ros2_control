@@ -14,7 +14,6 @@
 #include <QDoubleSpinBox>
 #include <QString>
 #include <QTimer>
-#include <cmath>
 
 namespace arms_rviz_control_plugin
 {
@@ -46,14 +45,14 @@ namespace arms_rviz_control_plugin
         pollGripperControllers();
     }
 
-    void GripperControlPanel::pollGripperControllers()
+    std::vector<std::string> GripperControlPanel::discoverGripperControllers() const
     {
+        std::vector<std::string> found;
         if (!node_)
         {
-            return;
+            return found;
         }
 
-        std::vector<std::string> found;
         const std::string suffix = "_controller";
         for (const auto& full_name : node_->get_node_names())
         {
@@ -79,16 +78,21 @@ namespace arms_rviz_control_plugin
         }
         std::sort(found.begin(), found.end());
         found.erase(std::unique(found.begin(), found.end()), found.end());
+        return found;
+    }
 
-        if (found.empty())
+    void GripperControlPanel::pollGripperControllers()
+    {
+        if (!node_ || !rclcpp::ok(node_->get_node_base_interface()->get_context()))
         {
-            observed_gripper_controllers_.clear();
-            if (!hand_controllers_.empty())
+            if (gripper_poll_timer_)
             {
-                clearGripperControllers();
+                gripper_poll_timer_->stop();
             }
             return;
         }
+
+        const auto found = discoverGripperControllers();
         if (found != observed_gripper_controllers_)
         {
             observed_gripper_controllers_ = found;
@@ -99,16 +103,21 @@ namespace arms_rviz_control_plugin
             return;
         }
 
+        if (found.empty())
+        {
+            clearGripperControllers();
+            return;
+        }
+
         applyGripperControllers(found);
     }
 
     void GripperControlPanel::applyGripperControllers(
         const std::vector<std::string>& controllers)
     {
+        target_command_subscriptions_.clear();
         hand_controllers_ = controllers;
         determineControllerMapping();
-        is_dual_arm_mode_ =
-            !left_controller_name_.empty() && !right_controller_name_.empty();
         updateButtonVisibility();
         createTargetCommandPublishers();
         createTargetCommandSubscriptions();
@@ -121,8 +130,9 @@ namespace arms_rviz_control_plugin
         target_command_publishers_.clear();
         target_percent_publishers_.clear();
         target_command_subscriptions_.clear();
-        determineControllerMapping();
-        is_dual_arm_mode_ = false;
+        left_controller_name_.clear();
+        right_controller_name_.clear();
+        controller_open_state_.clear();
         clearToolControlUi();
         updateButtonVisibility();
     }
@@ -148,7 +158,24 @@ namespace arms_rviz_control_plugin
         }
         toggle_btn_by_controller_.clear();
         pos_spin_by_controller_.clear();
-        tool_control_send_btn_ = nullptr;
+    }
+
+    void GripperControlPanel::setControllerOpenState(const std::string& controller_name, bool is_open)
+    {
+        auto it = controller_open_state_.find(controller_name);
+        if (it == controller_open_state_.end())
+        {
+            return;
+        }
+        it->second = is_open;
+        if (controller_name == left_controller_name_)
+        {
+            left_gripper_open_ = is_open;
+        }
+        else if (controller_name == right_controller_name_)
+        {
+            right_gripper_open_ = is_open;
+        }
     }
 
     void GripperControlPanel::load(const rviz_common::Config& config)
@@ -159,10 +186,18 @@ namespace arms_rviz_control_plugin
         if (config.mapGetValue("left_gripper_open", &saved_left_state))
         {
             left_gripper_open_ = saved_left_state.toBool();
+            if (!left_controller_name_.empty())
+            {
+                setControllerOpenState(left_controller_name_, left_gripper_open_);
+            }
         }
         if (config.mapGetValue("right_gripper_open", &saved_right_state))
         {
             right_gripper_open_ = saved_right_state.toBool();
+            if (!right_controller_name_.empty())
+            {
+                setControllerOpenState(right_controller_name_, right_gripper_open_);
+            }
         }
         updateGripperDisplay();
     }
@@ -179,20 +214,24 @@ namespace arms_rviz_control_plugin
     void GripperControlPanel::onTargetCommandReceived(const std::string& controller_name,
                                                       const std_msgs::msg::Int32::SharedPtr msg)
     {
-        auto it = controller_to_state_.find(controller_name);
-        if (it == controller_to_state_.end())
+        if (!msg)
         {
-            RCLCPP_WARN(node_->get_logger(), "Received target command from unknown controller: %s",
-                        controller_name.c_str());
             return;
         }
 
-        bool is_open = msg->data == 1;
-
-        *it->second = is_open;
-
+        const bool is_open = (msg->data == 1);
         QMetaObject::invokeMethod(
-            this, [this]() { updateGripperDisplay(); }, Qt::QueuedConnection);
+            this,
+            [this, controller_name, is_open]()
+            {
+                if (controller_open_state_.find(controller_name) == controller_open_state_.end())
+                {
+                    return;
+                }
+                setControllerOpenState(controller_name, is_open);
+                updateGripperDisplay();
+            },
+            Qt::QueuedConnection);
     }
 
     void GripperControlPanel::publishGripperCommand(bool open, const std::string& controller_name)
@@ -209,10 +248,9 @@ namespace arms_rviz_control_plugin
         target_msg.data = open ? 1 : 0;
         it->second->publish(target_msg);
 
-        auto state_it = controller_to_state_.find(controller_name);
-        if (state_it != controller_to_state_.end())
+        if (controller_open_state_.find(controller_name) != controller_open_state_.end())
         {
-            *(state_it->second) = open;
+            setControllerOpenState(controller_name, open);
             updateGripperDisplay();
         }
 
@@ -230,12 +268,12 @@ namespace arms_rviz_control_plugin
 
         for (const auto& [controller_name, btn] : toggle_btn_by_controller_)
         {
-            auto state_it = controller_to_state_.find(controller_name);
-            if (state_it == controller_to_state_.end() || !btn)
+            auto state_it = controller_open_state_.find(controller_name);
+            if (state_it == controller_open_state_.end() || !btn)
             {
                 continue;
             }
-            const bool is_open = *state_it->second;
+            const bool is_open = state_it->second;
             const std::string display = getDisplayNameFromControllerName(controller_name);
             btn->setText(is_open ? QString("Close %1").arg(QString::fromStdString(display))
                                  : QString("Open %1").arg(QString::fromStdString(display)));
@@ -310,43 +348,67 @@ namespace arms_rviz_control_plugin
 
     void GripperControlPanel::determineControllerMapping()
     {
+        const auto previous_state = std::move(controller_open_state_);
+        controller_open_state_.clear();
         left_controller_name_.clear();
         right_controller_name_.clear();
-        left_display_name_.clear();
-        right_display_name_.clear();
-        controller_to_state_.clear();
+
+        auto to_lower = [](std::string text)
+        {
+            std::transform(text.begin(), text.end(), text.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            return text;
+        };
 
         for (const auto& controller_name : hand_controllers_)
         {
-            std::string name_lower = controller_name;
-            std::transform(name_lower.begin(), name_lower.end(), name_lower.begin(), ::tolower);
-
+            const std::string name_lower = to_lower(controller_name);
             if (name_lower.find("left") != std::string::npos)
-            {
-                left_controller_name_ = controller_name;
-                left_display_name_ = getDisplayNameFromControllerName(controller_name);
-                controller_to_state_[controller_name] = &left_gripper_open_;
-            }
-            else if (name_lower.find("right") != std::string::npos)
-            {
-                right_controller_name_ = controller_name;
-                right_display_name_ = getDisplayNameFromControllerName(controller_name);
-                controller_to_state_[controller_name] = &right_gripper_open_;
-            }
-            else
             {
                 if (left_controller_name_.empty())
                 {
                     left_controller_name_ = controller_name;
-                    left_display_name_ = getDisplayNameFromControllerName(controller_name);
-                    controller_to_state_[controller_name] = &left_gripper_open_;
                 }
-                else
+            }
+            else if (name_lower.find("right") != std::string::npos)
+            {
+                if (right_controller_name_.empty())
                 {
-                    RCLCPP_WARN(node_->get_logger(),
-                                "Hand controller '%s' has no left/right in name; ignored",
-                                controller_name.c_str());
+                    right_controller_name_ = controller_name;
                 }
+            }
+        }
+
+        if (left_controller_name_.empty())
+        {
+            for (const auto& controller_name : hand_controllers_)
+            {
+                if (controller_name != right_controller_name_)
+                {
+                    left_controller_name_ = controller_name;
+                    break;
+                }
+            }
+        }
+
+        for (const auto& controller_name : hand_controllers_)
+        {
+            const auto prev_it = previous_state.find(controller_name);
+            if (prev_it != previous_state.end())
+            {
+                controller_open_state_[controller_name] = prev_it->second;
+            }
+            else if (controller_name == left_controller_name_)
+            {
+                controller_open_state_[controller_name] = left_gripper_open_;
+            }
+            else if (controller_name == right_controller_name_)
+            {
+                controller_open_state_[controller_name] = right_gripper_open_;
+            }
+            else
+            {
+                controller_open_state_[controller_name] = false;
             }
         }
     }
@@ -394,22 +456,7 @@ namespace arms_rviz_control_plugin
             return;
         }
 
-        if (QLayout* old = tool_control_group_->layout())
-        {
-            QLayoutItem* item;
-            while ((item = old->takeAt(0)) != nullptr)
-            {
-                if (item->widget())
-                {
-                    delete item->widget();
-                }
-                delete item;
-            }
-            delete old;
-        }
-
-        toggle_btn_by_controller_.clear();
-        pos_spin_by_controller_.clear();
+        clearToolControlUi();
 
         std::vector<std::string> ordered;
         if (!left_controller_name_.empty())
@@ -461,10 +508,10 @@ namespace arms_rviz_control_plugin
             connect(toggle_btn, &QPushButton::clicked, this,
                     [this, name]()
                     {
-                        auto state_it = controller_to_state_.find(name);
-                        if (state_it != controller_to_state_.end())
+                        auto state_it = controller_open_state_.find(name);
+                        if (state_it != controller_open_state_.end())
                         {
-                            publishGripperCommand(!*state_it->second, name);
+                            publishGripperCommand(!state_it->second, name);
                         }
                     });
             grid->addWidget(toggle_btn, row_idx, 2, Qt::AlignLeft | Qt::AlignVCenter);
@@ -474,10 +521,10 @@ namespace arms_rviz_control_plugin
         grid->setColumnMinimumWidth(1, kPosSpinWidth);
         grid->setColumnMinimumWidth(2, kToggleBtnWidth);
 
-        tool_control_send_btn_ = new QPushButton(QStringLiteral("发送位置"), tool_control_group_);
-        connect(tool_control_send_btn_, &QPushButton::clicked, this,
+        auto* send_btn = new QPushButton(QStringLiteral("发送位置"), tool_control_group_);
+        connect(send_btn, &QPushButton::clicked, this,
                 &GripperControlPanel::onPublishToolControlClicked);
-        grid->addWidget(tool_control_send_btn_, row_idx, 0, 1, 3);
+        grid->addWidget(send_btn, row_idx, 0, 1, 3);
 
         updateGripperDisplay();
         updateButtonVisibility();

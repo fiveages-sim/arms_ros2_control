@@ -73,7 +73,7 @@ source install/setup.bash
 
 ### 2.3 WBC（可选）
 
-面板启动后 30 s 内每 500 ms 检查 ROS 图中是否出现 `ocs2_wbc_controller`（无需 launch 传参）；超过 30 s 才出现的 WBC 控制器不会被识别，需要重启 RViz。在 OCS2 状态下显示 WBC 控件，布局为：
+面板每 500 ms 持续检查 ROS 图中的节点名称（忽略 `spawner_*`），在发现 `ocs2_wbc_controller` 连续两拍稳定出现后自动切换到 WBC 控件与订阅，在其退出后自动切回分体/双臂模式（支持控制器晚启动、重载与退出）。在 OCS2 状态下显示 WBC 控件，布局为：
 
 | 行 | 左列 | 中列 | 右列 |
 |---|---|---|---|
@@ -230,16 +230,16 @@ FSM 面板在分体/双臂模式下按控制器能力显示“双臂耦合”和
 
 ## 4. GripperControlPanel
 
-从当前 ROS 图中持续发现夹爪控制器：名字包含 `gripper`，或名为 `hand_controller`、`left_hand_controller`、`right_hand_controller`。控制器晚于面板启动、重新加载或退出时，面板会自动更新。提供开关与位置（0~1）发送。
+从当前 ROS 图中持续发现夹爪控制器（忽略 `spawner_*`）：名字包含 `gripper`，或名为 `hand_controller`、`left_hand_controller`、`right_hand_controller`。集合变化或全部退出经连续两拍（500 ms 周期）确认后自动更新界面。提供开关与位置（0~1）发送。
 
 | 方向 | 话题 | 类型 |
 |---|---|---|
 | 发布 / 订阅 | `/<controller>/target_command` | `Int32`（开合同步） |
 | 发布 | `/<controller>/target_percent` | `Float64`（0~1） |
 
-- **左右映射**：名字含 `left` 的映射到左按钮，含 `right` 的映射到右按钮；都不含时，第一个映射到左按钮，其余忽略并打 WARN。
+- **排列与状态映射**：优先将首条含 `left` 的控制器置于首行、首条含 `right` 的置于次行（若无 `left` 则以首个其它名称控制器作为主左行），其余控制器按名称顺序追加；每个控制器各自维护独立的开合状态。
 - **按钮名称**：由控制器名去掉 `_controller` / `_gripper` / `_hand` 等后缀、下划线转空格、首字母大写得到。
-- **状态同步与持久化**：通过订阅同一 `target_command` 话题同步；本面板发布后立即更新显示，不等回调。配置保存 `left_gripper_open` / `right_gripper_open`。
+- **状态同步与持久化**：通过订阅同一 `target_command` 话题同步，本面板发布后立即更新显示；左右主控制器的开合状态持久化到 `left_gripper_open` / `right_gripper_open`。
 
 ---
 

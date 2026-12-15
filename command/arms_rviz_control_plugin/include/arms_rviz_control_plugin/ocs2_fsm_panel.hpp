@@ -14,7 +14,6 @@
 #include <QFrame>
 #include <QMetaObject>
 #include <QTimer>
-#include <chrono>
 
 #include <rviz_common/panel.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -62,16 +61,19 @@ private Q_SLOTS:
 
 private:
   void publishCommand(int32_t command);
-  void updateStatusDisplay();
   void updateButtonVisibility();
   void setCurrentState(const std::string& state);
   void onFsmStateReceived(const std_msgs::msg::Int32::SharedPtr msg);
 
   bool wbc_available_ = false;
+  bool observed_wbc_available_ = false;
+  bool hasWbcController() const;
   void pollWbcController();
+  void subscribeModeTopics(bool wbc);
   void enableWbcControls();
+  void disableWbcControls();
+  void clearSplitModeControls();
   std::unique_ptr<QTimer> wbc_poll_timer_;
-  std::chrono::steady_clock::time_point wbc_poll_started_{};
   void publishModeCommand(const std::string& cmd);
   void onReceiveCapability(const arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg, bool split);
   void onReceiveCurrentState(const arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg, bool split);
@@ -140,7 +142,6 @@ private:
   std::unique_ptr<QComboBox> head_combo_box_;
   std::unique_ptr<QComboBox> base_combo_box_;
 
-  int32_t current_command_ = 0;
   std::string current_state_ = "HOLD";
 
   arms_ros2_control_msgs::msg::WbcCapability capability_state_{};

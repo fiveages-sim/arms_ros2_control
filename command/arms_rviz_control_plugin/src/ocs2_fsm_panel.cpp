@@ -18,6 +18,7 @@
 #include <QStylePainter>
 #include <QStyleOptionComboBox>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -465,59 +466,108 @@ namespace arms_rviz_control_plugin
             "fsm_state", rclcpp::QoS(1).reliable().transient_local(),
             std::bind(&OCS2FSMPanel::onFsmStateReceived, this, std::placeholders::_1));
 
-        mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>("mode_command", 10);
-        capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
-            "ocs2_arm_controller/wbc_capabilities",
-            rclcpp::QoS(1).reliable().transient_local(),
-            [this](arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg) {
-                onReceiveCapability(msg, true);
-            });
-        state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
-            "ocs2_arm_controller/current_state",
-            rclcpp::QoS(1).reliable().transient_local(),
-            [this](arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg) {
-                onReceiveCurrentState(msg, true);
-            });
+        subscribeModeTopics(false);
 
         wbc_poll_timer_ = std::make_unique<QTimer>(this);
         connect(wbc_poll_timer_.get(), &QTimer::timeout, this, [this]() { pollWbcController(); });
         wbc_poll_timer_->start(500);
-        wbc_poll_started_ = std::chrono::steady_clock::now();
         pollWbcController();
 
         RCLCPP_INFO(node_->get_logger(), "OCS2 FSM Panel initialized with fsm_command / fsm_state topics");
     }
 
-    void OCS2FSMPanel::pollWbcController()
+    bool OCS2FSMPanel::hasWbcController() const
     {
-        if (!node_ || wbc_available_ || !rclcpp::ok(node_->get_node_base_interface()->get_context()))
+        if (!node_)
         {
-            if (wbc_poll_timer_)
-            {
-                wbc_poll_timer_->stop();
-            }
-            return;
-        }
-        if (std::chrono::steady_clock::now() - wbc_poll_started_ > std::chrono::seconds(30))
-        {
-            if (wbc_poll_timer_)
-            {
-                wbc_poll_timer_->stop();
-            }
-            return;
+            return false;
         }
         for (const auto& full_name : node_->get_node_names())
         {
-            if (full_name.find("ocs2_wbc_controller") == std::string::npos)
+            const auto slash = full_name.find_last_of('/');
+            const std::string name =
+                slash == std::string::npos ? full_name : full_name.substr(slash + 1);
+            std::string lower = name;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (lower.rfind("spawner_", 0) == 0)
             {
                 continue;
             }
-            enableWbcControls();
+            if (lower.find("ocs2_wbc_controller") != std::string::npos)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void OCS2FSMPanel::subscribeModeTopics(bool wbc)
+    {
+        if (!node_)
+        {
+            return;
+        }
+        capability_sub_.reset();
+        state_sub_.reset();
+        if (!mode_command_pub_)
+        {
+            mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>("mode_command", 10);
+        }
+        const std::string ns = wbc ? "ocs2_wbc_controller" : "ocs2_arm_controller";
+        const bool split = !wbc;
+        capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
+            ns + "/wbc_capabilities",
+            rclcpp::QoS(1).reliable().transient_local(),
+            [this, split](arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg) {
+                onReceiveCapability(msg, split);
+            });
+        state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
+            ns + "/current_state",
+            rclcpp::QoS(1).reliable().transient_local(),
+            [this, split](arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg) {
+                onReceiveCurrentState(msg, split);
+            });
+    }
+
+    void OCS2FSMPanel::clearSplitModeControls()
+    {
+        split_mode_container_.reset();
+        split_home_row_ = nullptr;
+        split_coupling_row_ = nullptr;
+        split_divider_ = nullptr;
+        split_home_switch_ = nullptr;
+        split_coupling_switch_ = nullptr;
+        split_mode_state_received_ = false;
+    }
+
+    void OCS2FSMPanel::pollWbcController()
+    {
+        if (!node_ || !rclcpp::ok(node_->get_node_base_interface()->get_context()))
+        {
             if (wbc_poll_timer_)
             {
                 wbc_poll_timer_->stop();
             }
             return;
+        }
+        const bool found_wbc = hasWbcController();
+        if (found_wbc != observed_wbc_available_)
+        {
+            observed_wbc_available_ = found_wbc;
+            return;
+        }
+        if (found_wbc == wbc_available_)
+        {
+            return;
+        }
+        if (found_wbc)
+        {
+            enableWbcControls();
+        }
+        else
+        {
+            disableWbcControls();
         }
     }
 
@@ -530,27 +580,27 @@ namespace arms_rviz_control_plugin
         wbc_available_ = true;
         capability_state_ = arms_ros2_control_msgs::msg::WbcCapability{};
         current_wbc_state_ = arms_ros2_control_msgs::msg::WbcCurrentState{};
-        if (split_mode_container_)
+        clearSplitModeControls();
+        subscribeModeTopics(true);
+        updateButtonVisibility();
+    }
+
+    void OCS2FSMPanel::disableWbcControls()
+    {
+        if (!wbc_available_)
         {
-            split_mode_container_->hide();
+            return;
         }
-        if (!mode_command_pub_)
+        wbc_available_ = false;
+        capability_state_ = arms_ros2_control_msgs::msg::WbcCapability{};
+        current_wbc_state_ = arms_ros2_control_msgs::msg::WbcCurrentState{};
+        clearSplitModeControls();
+        if (wbc_container_)
         {
-            mode_command_pub_ = node_->create_publisher<std_msgs::msg::String>("mode_command", 10);
+            wbc_container_->hide();
         }
-        capability_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCapability>(
-            "ocs2_wbc_controller/wbc_capabilities",
-            rclcpp::QoS(1).reliable().transient_local(),
-            [this](arms_ros2_control_msgs::msg::WbcCapability::SharedPtr msg) {
-                onReceiveCapability(msg, false);
-            });
-        state_sub_ = node_->create_subscription<arms_ros2_control_msgs::msg::WbcCurrentState>(
-            "ocs2_wbc_controller/current_state",
-            rclcpp::QoS(1).reliable().transient_local(),
-            [this](arms_ros2_control_msgs::msg::WbcCurrentState::SharedPtr msg) {
-                onReceiveCurrentState(msg, false);
-            });
-        setCurrentState(current_state_);
+        subscribeModeTopics(false);
+        updateButtonVisibility();
     }
 
     void OCS2FSMPanel::onHomeToHold()
@@ -604,13 +654,7 @@ namespace arms_rviz_control_plugin
         auto msg = std_msgs::msg::Int32();
         msg.data = command;
         fsm_command_publisher_->publish(msg);
-        current_command_ = command;
         RCLCPP_INFO(node_->get_logger(), "Published FSM command: %d", command);
-    }
-
-    void OCS2FSMPanel::updateStatusDisplay()
-    {
-        updateButtonVisibility();
     }
 
     void OCS2FSMPanel::updateButtonVisibility()
@@ -758,7 +802,6 @@ namespace arms_rviz_control_plugin
         const int32_t code = msg->data;
         const char* name = (code >= 0 && code <= 4) ? kNames[code] : "UNKNOWN";
 
-        current_command_ = code;
         const std::string state_name(name);
         QMetaObject::invokeMethod(
             this, [this, state_name]() { setCurrentState(state_name); }, Qt::QueuedConnection);
