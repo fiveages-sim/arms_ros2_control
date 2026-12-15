@@ -43,7 +43,6 @@ namespace arms_rviz_control_plugin
         connect(gripper_poll_timer_.get(), &QTimer::timeout, this,
                 [this]() { pollGripperControllers(); });
         gripper_poll_timer_->start(500);
-        gripper_poll_started_ = std::chrono::steady_clock::now();
         pollGripperControllers();
     }
 
@@ -54,18 +53,8 @@ namespace arms_rviz_control_plugin
             return;
         }
 
-        const auto stop_poll = [this]() {
-            if (gripper_poll_timer_)
-            {
-                gripper_poll_timer_->stop();
-            }
-        };
-        const auto now = std::chrono::steady_clock::now();
-
         std::vector<std::string> found;
         const std::string suffix = "_controller";
-        bool has_left = false;
-        bool has_right = false;
         for (const auto& full_name : node_->get_node_names())
         {
             const auto slash = full_name.find_last_of('/');
@@ -87,8 +76,6 @@ namespace arms_rviz_control_plugin
                 continue;
             }
             found.push_back(name);
-            has_left = has_left || lower.find("left") != std::string::npos;
-            has_right = has_right || lower.find("right") != std::string::npos;
         }
         std::sort(found.begin(), found.end());
         found.erase(std::unique(found.begin(), found.end()), found.end());
@@ -96,9 +83,9 @@ namespace arms_rviz_control_plugin
         if (found.empty())
         {
             observed_gripper_controllers_.clear();
-            if (now - gripper_poll_started_ > std::chrono::seconds(30))
+            if (!hand_controllers_.empty())
             {
-                stop_poll();
+                clearGripperControllers();
             }
             return;
         }
@@ -109,30 +96,59 @@ namespace arms_rviz_control_plugin
         }
         if (found == hand_controllers_)
         {
-            const bool both_sides = has_left && has_right;
-            const bool single_named = !has_left && !has_right;
-            if (both_sides || single_named ||
-                (gripper_one_side_since_.time_since_epoch().count() != 0 &&
-                 now - gripper_one_side_since_ > std::chrono::seconds(8)))
-            {
-                stop_poll();
-            }
             return;
         }
 
-        hand_controllers_ = found;
+        applyGripperControllers(found);
+    }
+
+    void GripperControlPanel::applyGripperControllers(
+        const std::vector<std::string>& controllers)
+    {
+        hand_controllers_ = controllers;
         determineControllerMapping();
-        is_dual_arm_mode_ = !left_controller_name_.empty() && !right_controller_name_.empty();
+        is_dual_arm_mode_ =
+            !left_controller_name_.empty() && !right_controller_name_.empty();
         updateButtonVisibility();
         createTargetCommandPublishers();
         createTargetCommandSubscriptions();
         createToolControlUi();
-        if ((has_left && has_right) || (!has_left && !has_right))
+    }
+
+    void GripperControlPanel::clearGripperControllers()
+    {
+        hand_controllers_.clear();
+        target_command_publishers_.clear();
+        target_percent_publishers_.clear();
+        target_command_subscriptions_.clear();
+        determineControllerMapping();
+        is_dual_arm_mode_ = false;
+        clearToolControlUi();
+        updateButtonVisibility();
+    }
+
+    void GripperControlPanel::clearToolControlUi()
+    {
+        if (tool_control_group_)
         {
-            stop_poll();
-            return;
+            if (QLayout* old = tool_control_group_->layout())
+            {
+                QLayoutItem* item;
+                while ((item = old->takeAt(0)) != nullptr)
+                {
+                    if (item->widget())
+                    {
+                        delete item->widget();
+                    }
+                    delete item;
+                }
+                delete old;
+            }
+            tool_control_group_->setVisible(false);
         }
-        gripper_one_side_since_ = now;
+        toggle_btn_by_controller_.clear();
+        pos_spin_by_controller_.clear();
+        tool_control_send_btn_ = nullptr;
     }
 
     void GripperControlPanel::load(const rviz_common::Config& config)

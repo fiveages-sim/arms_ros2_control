@@ -230,7 +230,7 @@ FSM 面板在分体/双臂模式下按控制器能力显示“双臂耦合”和
 
 ## 4. GripperControlPanel
 
-从当前 ROS 图中发现夹爪控制器：名字包含 `gripper`，或名为 `hand_controller`、`left_hand_controller`、`right_hand_controller`。提供开关与位置（0~1）发送。
+从当前 ROS 图中持续发现夹爪控制器：名字包含 `gripper`，或名为 `hand_controller`、`left_hand_controller`、`right_hand_controller`。控制器晚于面板启动、重新加载或退出时，面板会自动更新。提供开关与位置（0~1）发送。
 
 | 方向 | 话题 | 类型 |
 |---|---|---|
