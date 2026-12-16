@@ -93,8 +93,33 @@ reject commands and clear pending requests on lifecycle changes. The queue holds
 32 requests and drops the oldest on overflow. ON validates the applied HOME vector against
 the controller's joint count and URDF limits; `.info` must have
 `homeJointReference.activate=true`. OFF keeps the reference vector and disables
-only its soft cost, without changing FSM, motor enable, or end-effector targets.
+its contribution without changing the FSM, motor enable, or end-effector targets.
 Application and rejection results are logged by the controller.
+
+In the task file, `homeJointReference.mode` selects one HOME objective.
+
+- `jointPosition` (default) penalizes the joint error with weight `mu`.
+  The fade factor multiplies the residual, so its square scales the cost.
+- `nullSpaceVelocity` supports fixed-base arms with seven joints per arm in
+  end-effector order. At the start of each solve, the controller projects
+  the HOME error onto the current Jacobian null space and adds the resulting
+  velocity to the desired input. Cost clones share this offset for the entire
+  horizon. This is a local velocity preference. It does not enforce a hard
+  task hierarchy. Excluded joints contribute no HOME error but may still
+  move to preserve the end-effector pose.
+
+With both goals available, `fadeMode perArm` fades each arm independently.
+Coupled tracking and the default `shared` mode use the larger fade factor.
+For AR5, the factor reaches zero within 30 mm and 3 degrees and reaches one
+at 150 mm or 15 degrees. Both AR5 split profiles use `nullSpaceVelocity`.
+At zero fade, EEF retains 20% of the projected speed. TCP teleoperation
+sets `minFadeScale` to zero so HOME guidance stops near the target.
+
+`jointPositionLimits.penaltyType smoothThresholdBarrier` activates the soft
+position penalty within `activationDistance` radians of each bound. This
+distance must exceed `delta`. At the cutoff, cost, gradient and curvature
+are zero. Omitting the penalty type retains the full-range `relaxedBarrier`.
+Velocity limits and collision costs use their existing penalties.
 
 RViz's FSM panel also shows a `参考关节` switch in split/arm mode. The controller
 reuses WBC's messages on two private topics:

@@ -604,11 +604,11 @@ namespace ocs2::mobile_manipulator
 
         const bool use_left = snap.left_active && left_goal.size() >= 7;
         const bool use_right = snap.right_active && right_goal.size() >= 7;
-        const scalar_t scale = computeHomeJointReferenceScale(
-            fade_cfg,
+        const auto scales = computeHomeJointReferenceScales(
+            fade_cfg, snap.has_coupling,
             use_left, snap.left.data(), use_left ? left_goal.data() : nullptr,
             use_right, snap.right.data(), use_right ? right_goal.data() : nullptr);
-        interface_->setHomeJointReferenceScale(scale);
+        interface_->setHomeJointReferenceScales(scales);
     }
 
     void CtrlComponent::advanceMpc()
