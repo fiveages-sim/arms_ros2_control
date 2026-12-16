@@ -1,20 +1,16 @@
-//
-// Created for Arms ROS2 Control - ControlInputHandler
-//
-
 #include "arms_target_manager/ControlInputHandler.h"
 
 #include <algorithm>
 #include <cmath>
 #include "arms_target_manager/ArmsTargetManager.h"
+#include <std_msgs/msg/int32.hpp>
+#include <std_msgs/msg/float64.hpp>
 
 namespace arms_ros2_control::command
 {
     ControlInputHandler::ControlInputHandler(
         rclcpp::Node::SharedPtr node,
         ArmsTargetManager* targetManager,
-        rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr left_twist_publisher,
-        rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr right_twist_publisher,
         const double linearScale,
         const double angularScale,
         const double controlInputRate,
@@ -24,10 +20,14 @@ namespace arms_ros2_control::command
           , linear_scale_(linearScale)
           , angular_scale_(angularScale)
           , control_input_rate_(std::max(1.0, controlInputRate))
-          , left_twist_publisher_(std::move(left_twist_publisher))
-          , right_twist_publisher_(std::move(right_twist_publisher))
           , hand_controllers_(handControllers)
+          , hand_bus_(node_, handControllers)
     {
+        left_twist_publisher_ = node_->create_publisher<geometry_msgs::msg::Twist>(
+            "left_target/twist", 10);
+        right_twist_publisher_ = node_->create_publisher<geometry_msgs::msg::Twist>(
+            "right_target/twist", 10);
+
     }
 
     void ControlInputHandler::processControlInput(const arms_ros2_control_msgs::msg::Inputs::ConstSharedPtr msg)
@@ -51,6 +51,16 @@ namespace arms_ros2_control::command
         twist.angular.z = yaw_input * angular_scale_;
 
         const bool is_left = msg->target != 2;
+
+        if (target_manager_ && !target_manager_->canAcceptSpeedCommand(is_left))
+        {
+            RCLCPP_DEBUG_THROTTLE(node_->get_logger(), *node_->get_clock(), 3000,
+                                  "🎮 %s臂当前由其它方式控制，忽略 control_input 速度流",
+                                  is_left ? "左" : "右");
+            processHandCommand(msg->target, msg->hand_command);
+            return;
+        }
+
         if (is_left)
         {
             left_twist_publisher_->publish(twist);
@@ -60,54 +70,20 @@ namespace arms_ros2_control::command
             right_twist_publisher_->publish(twist);
         }
 
-        if (hasValidInput && target_manager_)
+        if (hasValidInput && target_manager_ &&
+            target_manager_->getCurrentMode() != MarkerState::Continuous)
         {
-            if (target_manager_->getCurrentMode() != MarkerState::CONTINUOUS)
-            {
-                target_manager_->togglePublishMode();
-                RCLCPP_INFO(node_->get_logger(), "🎮 ArmsTargetManager switched to CONTINUOUS mode for control input");
-            }
-
-            const double inv_rate = 1.0 / control_input_rate_;
-            std::array<double, 3> positionDelta = {
-                twist.linear.x * inv_rate,
-                twist.linear.y * inv_rate,
-                twist.linear.z * inv_rate
-            };
-            std::array<double, 3> rpyDelta = {
-                twist.angular.x * inv_rate,
-                twist.angular.y * inv_rate,
-                twist.angular.z * inv_rate
-            };
-
-            std::string armType = is_left ? "left" : "right";
-            target_manager_->updateMarkerPoseIncremental(armType, positionDelta, rpyDelta, false);
-
-            RCLCPP_DEBUG(node_->get_logger(),
-                         "🎮 Published %s twist vel pos[%.3f, %.3f, %.3f] ang[%.3f, %.3f, %.3f]",
-                         armType.c_str(),
-                         twist.linear.x, twist.linear.y, twist.linear.z,
-                         twist.angular.x, twist.angular.y, twist.angular.z);
+            target_manager_->togglePublishMode();
+            RCLCPP_INFO(node_->get_logger(), "🎮 ArmsTargetManager switched to CONTINUOUS mode for control input");
         }
 
+        // marker 显示由控制器回传的 current_target 驱动。
         processHandCommand(msg->target, msg->hand_command);
     }
 
     std::string ControlInputHandler::resolveHandControllerName(int32_t target) const
     {
-        if (hand_controllers_.empty()) {
-            return "";
-        }
-
-        size_t controller_index = 0;
-        if (hand_controllers_.size() > 1) {
-            controller_index = static_cast<size_t>(target - 1);
-            if (controller_index >= hand_controllers_.size()) {
-                return "";
-            }
-        }
-
-        return hand_controllers_[controller_index];
+        return hand_bus_.controllerFor(target);
     }
 
     void ControlInputHandler::processHandCommand(int32_t target, float hand_command)
@@ -125,6 +101,7 @@ namespace arms_ros2_control::command
         }
 
         const double value = static_cast<double>(hand_command);
+        // 精确 0/1 走开关接口，其余比例走 target_percent。
         const bool use_switch = (hand_command == 0.0f || hand_command == 1.0f);
         const std::string arm_label = (hand_controllers_.size() == 1)
             ? controller_name
@@ -132,29 +109,16 @@ namespace arms_ros2_control::command
 
         if (use_switch)
         {
-            auto& pub = hand_switch_publishers_[controller_name];
-            if (!pub)
-            {
-                pub = node_->create_publisher<std_msgs::msg::Int32>(
-                    controller_name + "/target_command", 10);
-            }
-            std_msgs::msg::Int32 cmd;
-            cmd.data = (hand_command >= 0.5f) ? 1 : 0;
-            pub->publish(cmd);
-            RCLCPP_DEBUG(node_->get_logger(), "🎮 Hand switch %s -> %d", arm_label.c_str(), cmd.data);
+            hand_bus_.publishSwitch(controller_name, hand_command >= 0.5f);
+            RCLCPP_DEBUG(node_->get_logger(), "🎮 Hand switch %s -> %d",
+                         arm_label.c_str(), hand_command >= 0.5f ? 1 : 0);
         }
         else
         {
-            auto& pub = hand_percent_publishers_[controller_name];
-            if (!pub)
-            {
-                pub = node_->create_publisher<std_msgs::msg::Float64>(
-                    controller_name + "/target_percent", 10);
-            }
-            std_msgs::msg::Float64 pct;
-            pct.data = std::clamp(value, 0.0, 1.0);
-            pub->publish(pct);
-            RCLCPP_DEBUG(node_->get_logger(), "🎮 Hand percent %s -> %.3f", arm_label.c_str(), pct.data);
+            const double percent = std::clamp(value, 0.0, 1.0);
+            hand_bus_.publishPercent(controller_name, percent);
+            RCLCPP_DEBUG(node_->get_logger(), "🎮 Hand percent %s -> %.3f",
+                         arm_label.c_str(), percent);
         }
     }
 } // namespace arms_ros2_control::command

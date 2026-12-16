@@ -19,9 +19,10 @@
 #include <vector>
 
 namespace arms_rviz_control_plugin {
-// Screen-space text rendered by RViz's Ogre overlay system; no QWidget; only the small trend textures update at 5 Hz.
 class ErrorDashboard {
 public:
+    static constexpr size_t kRowCount = 5;
+
     ErrorDashboard() {
         static std::atomic<unsigned> next_id{0};
         name_ = "TrackingErrorHUD/" + std::to_string(next_id++);
@@ -52,8 +53,8 @@ public:
         mpc_unit_ = addText("MPC (ms)", 12, 86, 20, Ogre::ColourValue::Black);
         mpc_status_ = addText("Waiting for timing", 12, 112, 16, Ogre::ColourValue::Black);
 
-        const char* names[] = {"ARM", "RIGHT ARM", "BODY", "HEAD"};
-        for (size_t row = 0; row < 4; ++row) {
+        const char* names[kRowCount] = {"ARM", "RIGHT ARM", "BODY", "HEAD", "BASE"};
+        for (size_t row = 0; row < kRowCount; ++row) {
             auto* card = static_cast<Ogre::BorderPanelOverlayElement*>(manager.createOverlayElement(
                 "BorderPanel", name_+"/card"+std::to_string(row)));
             card->setMetricsMode(Ogre::GMM_PIXELS);
@@ -66,7 +67,8 @@ public:
             for (size_t col = 0; col < 2; ++col) {
                 charts_[row][col] = std::make_unique<ErrorSparkline>(name_+"/chart"+std::to_string(row*2+col), card, 12+col*174);
                 values_[row][col] = addText("--", 12+col*174, 38, 46, muted());
-                units_[row][col] = addText(col == 0 ? "POS (mm)" : "ANG (deg)", 12+col*174, 86, 20, Ogre::ColourValue::Black);
+                const char* unit = (col == 0) ? "POS (mm)" : (row == 4 ? "YAW (deg)" : "ANG (deg)");
+                units_[row][col] = addText(unit, 12+col*174, 86, 20, Ogre::ColourValue::Black);
             }
             status_[row] = addText("Waiting for poses", 12, 112, 16, Ogre::ColourValue::Black);
         }
@@ -95,7 +97,7 @@ public:
     }
     ErrorDashboard(const ErrorDashboard&) = delete;
     ErrorDashboard& operator=(const ErrorDashboard&) = delete;
-    void setActive(const std::array<bool, 4>& active) {
+    void setActive(const std::array<bool, kRowCount>& active) {
         if (active == active_) return;
         for (size_t row = 0; row < cards_.size(); ++row) {
             if (active[row] != active_[row]) {
@@ -124,8 +126,6 @@ public:
     void show() { overlay_->show(); }
     void hide() { overlay_->hide(); }
     void refreshLayout() {
-        // TextArea adjusts its width on the first rendered frame. Refresh once afterwards
-        // so short static labels use their final clipping rectangle.
         if (!layout_pending_) return;
         for (auto* text : texts_) text->_positionsOutOfDate();
         layout_pending_ = false;
@@ -136,7 +136,6 @@ public:
         charts_[row][1]->update(degrees, valid, limits[2], limits[3]);
         setReading(values_[row][0], mm, valid, limits[0], limits[1]);
         setReading(values_[row][1], degrees, valid, limits[2], limits[3]);
-        // The font shipped with RViz supports Latin labels; retain all invalid-state reasons.
         const std::string message = valid ? "" :
             status == "当前位姿已超时" ? "State timed out" :
             status == "参考坐标系不一致" ? "Frame mismatch" :
@@ -146,7 +145,6 @@ public:
     void setMpcTiming(double solve_ms, double period_ms, bool valid) {
         const bool overrun = valid && period_ms > 0 && solve_ms > period_ms;
         const double green = period_ms > 0 ? period_ms : 0;
-        // Sparkline red line at period; ceiling is 2x that (same as EE charts).
         const double red = period_ms > 0 ? period_ms : 1;
         mpc_chart_->update(solve_ms, valid, green, red);
         setMpcReading(solve_ms, valid, period_ms);
@@ -248,7 +246,6 @@ private:
             value >= red ? Ogre::ColourValue(0.90, 0.34, 0.40) : Ogre::ColourValue(0.86, 0.63, 0.22);
         if (text->getCaption() != caption) text->setCaption(caption);
         if (text->getColour() != color) text->setColour(color);
-        // Keep large readings inside their card without clipping the actual value.
         const float height = (caption.size() > 7 ? 32.f : 46.f) * scale_;
         if (text->getCharHeight() != height) text->setCharHeight(height);
     }
@@ -268,9 +265,9 @@ private:
         const float height = (caption.size() > 7 ? 32.f : 46.f) * scale_;
         if (mpc_value_->getCharHeight() != height) mpc_value_->setCharHeight(height);
     }
-    std::array<std::array<std::unique_ptr<ErrorSparkline>, 2>, 4> charts_{};
+    std::array<std::array<std::unique_ptr<ErrorSparkline>, 2>, kRowCount> charts_{};
     std::unique_ptr<ErrorSparkline> mpc_chart_;
-    std::array<bool, 4> active_{};
+    std::array<bool, kRowCount> active_{};
     float scale_{1};
     bool layout_pending_{true};
     std::string name_;
@@ -279,16 +276,16 @@ private:
     Ogre::FontPtr font_;
     std::vector<Ogre::MaterialPtr> materials_;
     Ogre::BorderPanelOverlayElement* mpc_card_{};
-    std::array<Ogre::BorderPanelOverlayElement*, 4> cards_{};
+    std::array<Ogre::BorderPanelOverlayElement*, kRowCount> cards_{};
     Ogre::OverlayContainer* text_parent_{};
     std::vector<Ogre::TextAreaOverlayElement*> texts_;
     Ogre::TextAreaOverlayElement* mpc_title_{};
     Ogre::TextAreaOverlayElement* mpc_value_{};
     Ogre::TextAreaOverlayElement* mpc_unit_{};
     Ogre::TextAreaOverlayElement* mpc_status_{};
-    std::array<Ogre::TextAreaOverlayElement*, 4> titles_{};
-    std::array<std::array<Ogre::TextAreaOverlayElement*, 2>, 4> values_{};
-    std::array<std::array<Ogre::TextAreaOverlayElement*, 2>, 4> units_{};
-    std::array<Ogre::TextAreaOverlayElement*, 4> status_{};
+    std::array<Ogre::TextAreaOverlayElement*, kRowCount> titles_{};
+    std::array<std::array<Ogre::TextAreaOverlayElement*, 2>, kRowCount> values_{};
+    std::array<std::array<Ogre::TextAreaOverlayElement*, 2>, kRowCount> units_{};
+    std::array<Ogre::TextAreaOverlayElement*, kRowCount> status_{};
 };
 }

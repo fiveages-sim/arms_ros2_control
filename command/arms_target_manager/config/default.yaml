@@ -1,8 +1,62 @@
 /**:
   ros__parameters:
+    # 手柄/键盘速度缩放（满杆线速度 m/s、角速度 rad/s）
     linear_scale: 0.1
     angular_scale: 0.25
+
+    # control_input 标称频率 (Hz)
     control_input_rate: 50.0
+
+    # VR 摇杆微调步进缩放（线性 m/step、角度 rad/step）
+    vr_thumbstick_linear_scale: 0.005
+    vr_thumbstick_angular_scale: 0.05
+
+    # VR 手柄位置缩放因子（推荐范围 [0.75, 1.5]）
     vr_pose_scale: 1.0
+
+    # VR 末端目标跟随参考系（同时作为全身映射中的底座参考系）
     vr_follow_frame: base_footprint
+
+    # 全身骨架绝对位姿映射（详见 doc/02-VR代码逻辑.md 与 doc/03-VR操作手册.md）
+    # 双臂末端数据源（hand / wrist）
+    body_ee_source: wrist
+
+    # 骨架分段尺度（仅缩放段向量位置）
+    body_length_scale: 1.0
+    shoulder_width_scale: 1.2
+    arm_length_scale: 1.4
+
+    # 人体到机器人关键点平移偏置 [x, y, z]（m，H 系：x 前 / y 左 / z 上）
+    human_to_robot_offset_xyz: [0.0, 0.0, 0.0]
+
+    # 源坐标系到目标坐标系固定旋转偏置（固定轴 RPY，度，R = Rz*Ry*Rx）
+    hand_to_ee_rpy_deg_left: [-90.0, 0.0, 0.0]
+    hand_to_ee_rpy_deg_right: [90.0, 0.0, 0.0]
+    body_src_to_ee_rpy_deg: [0.0, 0.0, 0.0]
+    head_src_to_ee_rpy_deg: [0.0, 0.0, 0.0]
+
+    # 绝对目标一阶低通滤波系数（0 = 不滤波）
+    absolute_filter_alpha: 0.3
+
+    # 标定前等待姿态稳定时长 (ms)
+    capture_settle_ms: 200.0
+
+    # 骨架单关节看门狗超时 (s)
+    skeleton_timeout: 0.2
+
+    # 胸部位置沿脊柱轴（spine3 -> pelvis）的锚点比例（0 = spine3，1 = pelvis）
+    body_anchor_lambda: 1.0
+
+    # 骨架几何一致性容差比例（<=0 关闭）
+    skeleton_geometry_tolerance: 0.2
+
+    # 接管渐入（仅过渡段限速，详见 doc/03-VR操作手册.md）
+    absolute_ramp_enable: true
+    absolute_ramp_max_linear_velocity: 0.15   # 最大线速度 (m/s)
+    absolute_ramp_max_angular_velocity: 0.4   # 最大角速度 (rad/s)
+    absolute_ramp_min_duration: 0.2           # 最短过渡时长 (s)
+    absolute_ramp_max_duration: 3.0           # 最长过渡时长 (s)
+    absolute_ramp_resume_gap: 0.3             # 中断重渐入阈值 (s)
+
+    # 是否启用 VR 输入处理
     enable_vr: false

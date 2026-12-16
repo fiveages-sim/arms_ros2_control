@@ -20,7 +20,7 @@
 |------|------|----------|------|
 | `joystick_teleop` | `sensor_msgs/Joy` | `control_input`、`teleop_mode`、`/cmd_vel`、腰部指令、`/fsm_command` | 经 launch 选 `game_controller_node` 或 `joy_node` |
 | `keyboard_teleop` | 终端 stdin（TTY） | 与手柄相同，**不发布** `/fsm_command` | 独立终端运行；参数可调 |
-| `foot_pedal_teleop` | Linux evdev 键盘设备 | `teleop/controller_state`（`std_msgs/Int32`） | **只发修改事件**给 `VRInputHandler`；当前模式读 ATM 的 `teleop/mode_state`；须与 ATM 同命名空间；不发 `fsm_command` |
+| `foot_pedal_teleop` | Linux evdev 键盘设备 | `teleop/controller_state`（`std_msgs/Int32`） | **只发修改事件**给 ATM 的 `VrTeleopHandler`；当前模式读 ATM 的 `teleop/mode_state`；须与 ATM 同命名空间；不发 `fsm_command` |
 
 ## 2. 编译
 
@@ -143,7 +143,7 @@ ros2 run arms_teleop keyboard_teleop --ros-args -p discrete_key_stale_ms:=350
 
 ## 5. 脚踏板遥操
 
-`foot_pedal_teleop` 读取一个 Linux evdev 键盘设备，向相对话题 `teleop/controller_state` 发布与 VR 面键相同的 `std_msgs/Int32` 事件流（**修改链路**）。须与目标机器人的 ATM **同命名空间**（如 `--ros-args -r __ns:=/robot_a`），多机同场景互不串扰。FSM / 遥操开关由 `VRInputHandler` 统一处理；本节点**不**发布模式快照，也**不**发 `fsm_command`。
+`foot_pedal_teleop` 读取一个 Linux evdev 键盘设备，向相对话题 `teleop/controller_state` 发布与 VR 面键相同的 `std_msgs/Int32` 事件流（**修改链路**）。须与目标机器人的 ATM **同命名空间**（如 `--ros-args -r __ns:=/robot_a`），多机同场景互不串扰。FSM / 遥操开关由 ATM 的 `VrTeleopHandler` 统一处理；本节点**不**发布模式快照，也**不**发 `fsm_command`。
 
 踩踏改镜像 / UPDATE / 单臂 pause 后，当前语义从同命名空间下 ATM 反馈话题 `teleop/mode_state`（`TeleopModeState`，`Reliable` + `TransientLocal`）读取（**反馈链路**）。与 VR 面键、未来外骨骼共用同一对链路；勿在脚踏节点旁路再发一份模式状态。
 
@@ -224,7 +224,7 @@ sudo udevadm control --reload-rules
 | `/fsm_command` | `std_msgs/Int32` | **仅手柄** | 键盘 / 脚踏板不发 |
 | `teleop/controller_state` | `std_msgs/Int32` | **本包仅脚踏板**（VR 面键由 fa-py 等同话题发布） | **修改链路**：相对名，须与 ATM 同 ns；不表示当前模式 |
 
-事件总线的**反馈链路**由 ATM `VRInputHandler` 发布同 ns 下的 `teleop/mode_state`（`TeleopModeState`），不在本包节点内发出。脚踏改镜像 / UPDATE / pause 后请在对应命名空间下 `ros2 topic echo /<ns>/teleop/mode_state` 验收。
+事件总线的**反馈链路**由 ATM `VrSession`（`ModeReporter`）发布同 ns 下的 `teleop/mode_state`（`TeleopModeState`），不在本包节点内发出。脚踏改镜像 / UPDATE / pause 后请在对应命名空间下 `ros2 topic echo /<ns>/teleop/mode_state` 验收。
 
 速度字段：键盘 `speed_level` 为 1–10，`speed_scale = level * 0.1`；手柄 `0`=LOW / `1`=HIGH，比例由配置的 low/high scale 决定。
 
@@ -238,7 +238,7 @@ sudo udevadm control --reload-rules
 
 ### 6.3 `/cmd_vel` 与 WBC
 
-仅当 **FSM=OCS2 且 `BASE_UNLOCKED`** 时，遥操节点向 WBC 让出 `/cmd_vel`。HOLD、底盘锁定的 OCS2、分体（无 WBC 状态）仍由本节点发布。离开 OCS2 时由 WBC `stopBase()` 清零，而不是本节点。键盘在 ARM 模式下发的零速度，在 WBC 占用话题时也会跳过。
+仅当 **FSM=OCS2 且底盘不是锁定状态**（随动或跟随）时，遥操节点向 WBC 让出 `/cmd_vel`。HOLD、底盘锁定的 OCS2、分体（无 WBC 状态）仍由本节点发布。离开 OCS2 时由 WBC `stopBase()` 清零，而不是本节点。键盘在 ARM 模式下发的零速度，在 WBC 占用话题时也会跳过。
 
 ## 7. 依赖
 

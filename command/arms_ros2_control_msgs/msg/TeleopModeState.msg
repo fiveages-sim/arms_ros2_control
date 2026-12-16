@@ -1,16 +1,13 @@
-# control topology (ATM detects active controller)
+# topology
 uint8 TOPOLOGY_UNKNOWN=0
 uint8 TOPOLOGY_SPLIT_BODY=1
 uint8 TOPOLOGY_FULL_BODY=2
 
-# stick / body-thumbstick plane (0=default, 1=alt for that stick)
-# Arm sticks: PLANE_XY / PLANE_Z_YAW
-# Body left  (body_stick_plane):       0=XY, 1=X_ROLL (forward + roll)
-# Body right (body_right_stick_plane): 0=Z_YAW (lift + yaw), 1=PITCH_YAW
+# stick plane
 uint8 PLANE_XY=0
 uint8 PLANE_Z_YAW=1
 
-# mirror processing profile (only meaningful when mirror_movement is true)
+# mirror profile
 uint8 MIRROR_PROFILE_A=0
 uint8 MIRROR_PROFILE_B=1
 

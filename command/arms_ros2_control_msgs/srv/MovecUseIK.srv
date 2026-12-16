@@ -1,8 +1,7 @@
-# 请求部分
+# Request
 arms_ros2_control_msgs/CircleMessage circle_params
-
 ---
-# 响应部分
+# Response
 bool success
 string message
 float64 estimated_duration

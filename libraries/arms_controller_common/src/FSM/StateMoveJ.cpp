@@ -3685,17 +3685,44 @@ namespace arms_controller_common
             }
         }
 
-        if (waist_lifting_planer_ && !waist_lifting_planer_->isBodyThreeJoint())
+        bool turning_joint_resolved = false;
+        if (node_->has_parameter("waist_turning_joint"))
         {
-            waist_turning_joint_index_ = (joint_names_.size() > 1) ? 1 : 0;
+            const std::string turning_joint_name = node_->get_parameter("waist_turning_joint").as_string();
+            if (!turning_joint_name.empty())
+            {
+                const auto it = std::find(joint_names_.begin(), joint_names_.end(), turning_joint_name);
+                if (it != joint_names_.end())
+                {
+                    waist_turning_joint_index_ = static_cast<size_t>(std::distance(joint_names_.begin(), it));
+                    turning_joint_resolved = true;
+                    RCLCPP_INFO(node_->get_logger(),
+                                "Waist turning joint resolved by name: '%s' (index %zu)",
+                                turning_joint_name.c_str(), waist_turning_joint_index_);
+                }
+                else
+                {
+                    RCLCPP_WARN(node_->get_logger(),
+                                "waist_turning_joint '%s' not found in controller joints; falling back to default index",
+                                turning_joint_name.c_str());
+                }
+            }
         }
-        else if (joint_names_.size() > waist_joint_count_)
+
+        if (!turning_joint_resolved)
         {
-            waist_turning_joint_index_ = waist_joint_count_;
-        }
-        else
-        {
-            waist_turning_joint_index_ = 0;
+            if (waist_lifting_planer_ && !waist_lifting_planer_->isBodyThreeJoint())
+            {
+                waist_turning_joint_index_ = (joint_names_.size() > 1) ? 1 : 0;
+            }
+            else if (joint_names_.size() > waist_joint_count_)
+            {
+                waist_turning_joint_index_ = waist_joint_count_;
+            }
+            else
+            {
+                waist_turning_joint_index_ = 0;
+            }
         }
         // Update limits via joint_limits_manager if present
         updateWaistLiftingLimits();
