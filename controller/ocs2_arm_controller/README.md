@@ -119,7 +119,15 @@ sets `minFadeScale` to zero so HOME guidance stops near the target.
 position penalty within `activationDistance` radians of each bound. This
 distance must exceed `delta`. At the cutoff, cost, gradient and curvature
 are zero. Omitting the penalty type retains the full-range `relaxedBarrier`.
-Velocity limits and collision costs use their existing penalties.
+
+For arm joints, `jointVelocityLimits.penaltyType smoothThresholdBarrier`
+requires symmetric speed bounds and an `activationRatio` strictly between
+zero and one. The penalty starts at that fraction of each joint's speed
+limit. The remaining distance to the limit must exceed `delta`. In the
+AR5 split EEF profile this leaves the input cost R in control of velocity
+tracking up to 80% of the limit. Soft limits allow some overshoot.
+Omitting the velocity penalty type keeps the full-range `relaxedBarrier`.
+Base velocities and collision costs retain their existing penalties.
 
 RViz's FSM panel also shows a `参考关节` switch in split/arm mode. The controller
 reuses WBC's messages on two private topics:
