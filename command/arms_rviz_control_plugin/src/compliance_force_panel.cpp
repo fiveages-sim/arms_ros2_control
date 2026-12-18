@@ -643,84 +643,116 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         auto* group_layout = new QVBoxLayout(group);
         group_layout->setContentsMargins(4, 3, 4, 2);
         group_layout->setSpacing(3);
-        auto* grid = new QGridLayout();
-        grid->setHorizontalSpacing(10);
-        grid->setVerticalSpacing(2);
-        grid->setContentsMargins(0, 0, 0, 0);
+        // 左右臂各自保留一套控件，合并成单表 + 下拉切换显示，节省纵向空间。
+        auto* side_row = new QHBoxLayout();
+        side_row->setSpacing(6);
+        side_row->addWidget(new QLabel("手臂", group));
+        force_side_combo_ = new QComboBox(group);
+        force_side_combo_->addItem(QString::fromUtf8("左臂（L）"), 0);
+        force_side_combo_->addItem(QString::fromUtf8("右臂（R）"), 1);
+        force_side_combo_->setToolTip(
+            "切换编辑左/右臂；两侧力控轴与目标力独立保存并同时下发");
+        force_side_combo_->setMinimumWidth(
+            minTextWidth(QApplication::font(), QString::fromUtf8("左臂（L）"), 80));
+        side_row->addWidget(force_side_combo_);
+        force_side_title_ = new QLabel(QString::fromUtf8("—"), group);
+        setHintRole(force_side_title_, "hint");
+        side_row->addWidget(force_side_title_, 1);
+        group_layout->addLayout(side_row);
 
-        grid->addWidget(new QLabel("轴", group), 0, 0);
-        grid->addWidget(new QLabel("力控", group), 0, 1);
-        grid->addWidget(new QLabel("F_des", group), 0, 2);
-        // 表头与值列必须同宽，否则右对齐后表头会漂在值的左边
+        force_side_stack_ = new QStackedWidget(group);
         const int value_col_w = std::max(
             minTextWidth(monoUiFont(), QString::fromUtf8("-0.00"), 14),
-            minTextWidth(QApplication::font(), QString::fromUtf8("F_meas L"), 14));
-        // 表头跟值同宽同对齐，否则表头会漂在列左侧、和右对齐的数值错位
-        const auto add_right_header = [&](const char* text, int column) {
-            auto* label = new QLabel(QString::fromUtf8(text), group);
-            label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            label->setMinimumWidth(value_col_w);
-            grid->addWidget(label, 0, column);
-            return label;
-        };
-        add_right_header("F_meas L", 3);
-        meas_right_header_ = add_right_header("F_meas R", 4);
-        add_right_header("err L", 5);
-        // 尾部占位列：没有真实控件时 setColumnStretch 对不存在的列是空操作，
-        // 多余宽度会被 last column 吃掉，读数列就漂到面板最右。
-        grid->addWidget(new QWidget(group), 0, 6, 7, 1);
-        // 列宽按内容确定；F_des 小幅伸展，多余宽度主要留在尾部。
-        grid->setColumnStretch(2, 1);
-        grid->setColumnStretch(6, 3);
-
-        for (int i = 0; i < 6; ++i)
+            minTextWidth(QApplication::font(), QString::fromUtf8("F_meas"), 14));
+        auto add_side_table = [&](int side)
         {
-            axis_name_label_[i] = new QLabel(
-                QString("%1 [%2]").arg(kAxisNames[i]).arg(kAxisUnits[i]), group);
-            force_axis_cb_[i] = new QCheckBox(group);
-            force_axis_cb_[i]->setToolTip("勾选 = 力控轴 (S=1)，取消 = 位控轴 (S=0)");
+            auto* page = new QWidget(force_side_stack_);
+            auto* grid = new QGridLayout(page);
+            grid->setHorizontalSpacing(10);
+            grid->setVerticalSpacing(2);
+            grid->setContentsMargins(0, 0, 0, 0);
 
-            setpoint_spin_[i] = new QDoubleSpinBox(group);
-            setpoint_spin_[i]->setDecimals(2);
-            setpoint_spin_[i]->setSingleStep(i < 3 ? 0.5 : 0.1);
-            setpoint_spin_[i]->setRange(
-                i < 3 ? -20.0 : -5.0, i < 3 ? 20.0 : 5.0);
-            setpoint_spin_[i]->setMinimumWidth(
-                minTextWidth(monoUiFont(), QString::fromUtf8("-20.00"), 44));
-            // 默认 Preferred 不会填满被 stretch 拉宽的单元格，会留下一条空隙
-            setpoint_spin_[i]->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-            setMonoFont(setpoint_spin_[i]);
-            // 不设右对齐：数字会和上下箭头按钮挤在一起
-
-            // 实测/误差列：等宽 + 右对齐 + 按字体算的实际宽度，读数才能纵向一眼比较
-            const auto make_value_label = [&](const char* tip) {
-                auto* label = new QLabel("—", group);
-                setMonoFont(label);
+            grid->addWidget(new QLabel("轴", page), 0, 0);
+            grid->addWidget(new QLabel("力控", page), 0, 1);
+            grid->addWidget(new QLabel("F_des", page), 0, 2);
+            // 表头与值列必须同宽，否则右对齐后表头会漂在值的左边
+            const auto add_right_header = [&](const char* text, int column) {
+                auto* label = new QLabel(QString::fromUtf8(text), page);
                 label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
                 label->setMinimumWidth(value_col_w);
-                label->setToolTip(tip);
-                return label;
+                grid->addWidget(label, 0, column);
             };
-            meas_left_label_[i] = make_value_label("左臂实测");
-            meas_right_label_[i] = make_value_label("右臂实测");
-            err_left_label_[i] = make_value_label(
-                "左臂 F_des − F_meas；仅力控轴有意义（位控轴灰显）");
+            add_right_header("F_meas", 3);
+            add_right_header("err", 4);
+            // 尾部占位列：没有真实控件时 setColumnStretch 对不存在的列是空操作，
+            // 多余宽度会被 last column 吃掉，读数列就漂到面板最右。
+            grid->addWidget(new QWidget(page), 0, 5, 7, 1);
+            grid->setColumnStretch(2, 1);
+            grid->setColumnStretch(5, 3);
 
-            const int row = i + 1;
-            grid->addWidget(axis_name_label_[i], row, 0);
-            grid->addWidget(force_axis_cb_[i], row, 1, Qt::AlignCenter);
-            grid->addWidget(setpoint_spin_[i], row, 2);
-            grid->addWidget(meas_left_label_[i], row, 3);
-            grid->addWidget(meas_right_label_[i], row, 4);
-            grid->addWidget(err_left_label_[i], row, 5);
+            const char* selection_param = side == 0
+                ? "compliance_task_selection_left"
+                : "compliance_task_selection_right";
+            for (int i = 0; i < 6; ++i)
+            {
+                axis_name_label_[side][i] = new QLabel(
+                    QString("%1 [%2]").arg(kAxisNames[i]).arg(kAxisUnits[i]), page);
+                force_axis_cb_[side][i] = new QCheckBox(page);
+                force_axis_cb_[side][i]->setToolTip(
+                    QString("勾选 = 力控轴 (S=1)，取消 = 位控轴 (S=0)\n%1")
+                        .arg(QString::fromLatin1(selection_param)));
 
-            connect(force_axis_cb_[i], &QCheckBox::toggled,
-                    this, &ComplianceForcePanel::onUserEdited);
-            connect(setpoint_spin_[i], QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-                    this, &ComplianceForcePanel::onUserEdited);
-        }
+                setpoint_spin_[side][i] = new QDoubleSpinBox(page);
+                setpoint_spin_[side][i]->setDecimals(2);
+                setpoint_spin_[side][i]->setSingleStep(i < 3 ? 0.5 : 0.1);
+                setpoint_spin_[side][i]->setRange(
+                    i < 3 ? -20.0 : -5.0, i < 3 ? 20.0 : 5.0);
+                setpoint_spin_[side][i]->setMinimumWidth(
+                    minTextWidth(monoUiFont(), QString::fromUtf8("-20.00"), 44));
+                // 默认 Preferred 不会填满被 stretch 拉宽的单元格，会留下一条空隙
+                setpoint_spin_[side][i]->setSizePolicy(
+                    QSizePolicy::Expanding, QSizePolicy::Fixed);
+                setMonoFont(setpoint_spin_[side][i]);
+                // 不设右对齐：数字会和上下箭头按钮挤在一起
 
-        group_layout->addLayout(grid);
+                // 实测/误差列：等宽 + 右对齐 + 按字体算的实际宽度，读数才能纵向一眼比较
+                const auto make_value_label = [&](const char* tip) {
+                    auto* label = new QLabel("—", page);
+                    setMonoFont(label);
+                    label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                    label->setMinimumWidth(value_col_w);
+                    label->setToolTip(tip);
+                    return label;
+                };
+                meas_label_[side][i] = make_value_label("该臂实测");
+                err_label_[side][i] = make_value_label(
+                    "该臂 F_des − F_meas；仅力控轴有意义（位控轴或无 FT 时灰显）");
+
+                const int row = i + 1;
+                grid->addWidget(axis_name_label_[side][i], row, 0);
+                grid->addWidget(force_axis_cb_[side][i], row, 1, Qt::AlignCenter);
+                grid->addWidget(setpoint_spin_[side][i], row, 2);
+                grid->addWidget(meas_label_[side][i], row, 3);
+                grid->addWidget(err_label_[side][i], row, 4);
+
+                connect(force_axis_cb_[side][i], &QCheckBox::toggled,
+                        this, &ComplianceForcePanel::onUserEdited);
+                connect(setpoint_spin_[side][i],
+                        QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+                        this, &ComplianceForcePanel::onUserEdited);
+            }
+            force_side_stack_->addWidget(page);
+        };
+        add_side_table(0);
+        add_side_table(1);
+        group_layout->addWidget(force_side_stack_);
+        connect(force_side_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int index) {
+                    if (force_side_stack_)
+                        force_side_stack_->setCurrentIndex(index);
+                    if (have_status_)
+                        updateMeasuredLabels(last_status_);
+                });
 
         // 贴合偏置由旋转位控轴跟踪。
         auto* align_sep = new QFrame(group);
@@ -1001,15 +1033,21 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             applyStateBadge(state_badge_, false);
             telemetry_label_->setText("无数据（控制器不在 COMPLIANCE 或未响应）");
             frame_label_->setText("frame: —");
-            for (int i = 0; i < 6; ++i)
+            if (force_side_title_)
             {
-                meas_left_label_[i]->setText("—");
-                meas_right_label_[i]->setText("—");
-                err_left_label_[i]->setText("—");
-                meas_left_label_[i]->setStyleSheet("QLabel { color: #888; }");
-                meas_right_label_[i]->setStyleSheet("QLabel { color: #888; }");
-                err_left_label_[i]->setStyleSheet("QLabel { color: #888; }");
-                axis_name_label_[i]->setStyleSheet("QLabel { color: #888; }");
+                force_side_title_->setText(QString::fromUtf8("—"));
+                force_side_title_->setStyleSheet(QString());
+            }
+            for (int side = 0; side < 2; ++side)
+            {
+                for (int i = 0; i < 6; ++i)
+                {
+                    meas_label_[side][i]->setText("—");
+                    err_label_[side][i]->setText("—");
+                    meas_label_[side][i]->setStyleSheet("QLabel { color: #888; }");
+                    err_label_[side][i]->setStyleSheet("QLabel { color: #888; }");
+                    axis_name_label_[side][i]->setStyleSheet("QLabel { color: #888; }");
+                }
             }
             align_left_label_->setText("—");
             align_right_label_->setText("—");
@@ -1463,15 +1501,18 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             }
         }
         // Older controllers leave these fields at zero (unset), not a 0 N limit.
-        for (int i = 0; i < 6; ++i)
+        for (int side = 0; side < 2; ++side)
         {
-            const double maximum = i < 3 ? 20.0 : 5.0;
-            const double reported = i < 3 ? msg->force_setpoint_limit : msg->torque_setpoint_limit;
-            const double limit = std::clamp(
-                std::isfinite(reported) && reported > 0.0 ? reported : maximum,
-                i < 3 ? 0.1 : 0.01, maximum);
-            QSignalBlocker blocker(setpoint_spin_[i]);
-            setpoint_spin_[i]->setRange(-limit, limit);
+            for (int i = 0; i < 6; ++i)
+            {
+                const double maximum = i < 3 ? 20.0 : 5.0;
+                const double reported = i < 3 ? msg->force_setpoint_limit : msg->torque_setpoint_limit;
+                const double limit = std::clamp(
+                    std::isfinite(reported) && reported > 0.0 ? reported : maximum,
+                    i < 3 ? 0.1 : 0.01, maximum);
+                QSignalBlocker blocker(setpoint_spin_[side][i]);
+                setpoint_spin_[side][i]->setRange(-limit, limit);
+            }
         }
         const int joint_count = identification_arm_combo_->currentData().toString() == "right"
             ? msg->right_joint_count : msg->left_joint_count;
@@ -1564,45 +1605,57 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
 
     void ComplianceForcePanel::updateMeasuredLabels(const StatusMsg& msg)
     {
-        // 右臂 FT 没启用时 F_meas R 恒为 0.00 —— 整列隐藏，把宽度让给别的列
-        const bool show_right = msg.right_ft_active;
-        // 用 isHidden() 而不是 isVisible()：面板没显示时 isVisible() 恒为 false，
-        // 会让每次回包都重新 setVisible。
-        if (meas_right_header_ && meas_right_header_->isHidden() == show_right)
+        for (int side = 0; side < 2; ++side)
         {
-            meas_right_header_->setVisible(show_right);
-            for (auto* label : meas_right_label_) label->setVisible(show_right);
+            const bool ft_on = side == 0 ? msg.left_ft_active : msg.right_ft_active;
+            const auto& selection = side == 0
+                ? msg.task_selection_left : msg.task_selection_right;
+            const auto& setpoint = side == 0
+                ? msg.force_setpoint_left : msg.force_setpoint_right;
+            const auto& measured = side == 0
+                ? msg.force_measured_left : msg.force_measured_right;
+            for (int i = 0; i < 6; ++i)
+            {
+                const double des = setpoint[i];
+                const double meas = measured[i];
+                const bool force_axis = selection[i] > 0.5;
+                const bool active_force = force_axis && ft_on;
+                meas_label_[side][i]->setText(
+                    ft_on ? QString::number(meas, 'f', 2) : QString("—"));
+                err_label_[side][i]->setText(
+                    active_force ? QString::number(des - meas, 'f', 2) : QString("—"));
+                const QString readout = active_force
+                    ? "QLabel { color: #1E88E5; font-weight: bold; }"
+                    : "QLabel { color: #888; }";
+                meas_label_[side][i]->setStyleSheet(readout);
+                const double err = des - meas;
+                const double tol = i < 3 ? 1.0 : 0.2;
+                if (!active_force)
+                    err_label_[side][i]->setStyleSheet("QLabel { color: #888; }");
+                else if (std::abs(err) > tol)
+                    err_label_[side][i]->setStyleSheet(
+                        "QLabel { color: #E53935; font-weight: bold; }");
+                else
+                    err_label_[side][i]->setStyleSheet(
+                        "QLabel { color: #43A047; font-weight: bold; }");
+                // 轴名跟着勾选走：一眼看出哪些轴在力控；无 FT 时红字提示不计算。
+                axis_name_label_[side][i]->setStyleSheet(
+                    active_force ? "QLabel { font-weight: bold; }"
+                    : (force_axis ? "QLabel { color: #E53935; }" : QString()));
+            }
         }
-        for (int i = 0; i < 6; ++i)
+        const int active_side = force_side_combo_
+            ? force_side_combo_->currentIndex() : 0;
+        const bool active_ft = active_side == 0
+            ? msg.left_ft_active : msg.right_ft_active;
+        if (force_side_title_)
         {
-            const double des = msg.force_setpoint[i];
-            const double ml = msg.force_measured_left[i];
-            const double mr = msg.force_measured_right[i];
-            meas_left_label_[i]->setText(QString::number(ml, 'f', 2));
-            meas_right_label_[i]->setText(QString::number(mr, 'f', 2));
-            err_left_label_[i]->setText(QString::number(des - ml, 'f', 2));
-
-            const bool force_axis = msg.task_selection[i] > 0.5;
-            // 只有力控轴的读数有意义；位控轴灰显，避免把 F_des 当成有效目标。
-            const QString readout = force_axis
-                ? "QLabel { color: #1E88E5; font-weight: bold; }"
-                : "QLabel { color: #888; }";
-            meas_left_label_[i]->setStyleSheet(readout);
-            meas_right_label_[i]->setStyleSheet(readout);
-            // 误差：力控轴上超差标红、到位标绿，位控轴灰显
-            const double err = des - ml;
-            const double tol = i < 3 ? 1.0 : 0.2;
-            if (!force_axis)
-                err_left_label_[i]->setStyleSheet("QLabel { color: #888; }");
-            else if (std::abs(err) > tol)
-                err_left_label_[i]->setStyleSheet(
-                    "QLabel { color: #E53935; font-weight: bold; }");
-            else
-                err_left_label_[i]->setStyleSheet(
-                    "QLabel { color: #43A047; font-weight: bold; }");
-            // 轴名跟着勾选走：一眼看出哪些轴在力控
-            axis_name_label_[i]->setStyleSheet(
-                force_axis ? "QLabel { font-weight: bold; }" : QString());
+            force_side_title_->setText(active_ft
+                ? QString::fromUtf8("FT 已启用")
+                : QString::fromUtf8("FT 未启用 · 力控不计算"));
+            force_side_title_->setStyleSheet(active_ft
+                ? QString()
+                : "QLabel { color: #E53935; font-weight: bold; }");
         }
     }
 
@@ -1635,11 +1688,16 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
 
         // 偏置只能被位控轴跟踪：旋转轴仍为力控时外环不生效（控制器每 5 s 也会 WARN）。
         QString conflict;
-        for (int i = 3; i < 6; ++i)
+        const auto append_conflict = [&](const QString& side, const auto& selection)
         {
-            if (msg.task_selection[i] > 0.5)
-                conflict += QString("%1 ").arg(kAxisNames[i]);
-        }
+            for (int i = 3; i < 6; ++i)
+            {
+                if (selection[i] > 0.5)
+                    conflict += QString("%1:%2 ").arg(side, kAxisNames[i]);
+            }
+        };
+        append_conflict(QString::fromUtf8("L"), msg.task_selection_left);
+        append_conflict(QString::fromUtf8("R"), msg.task_selection_right);
         conflict = conflict.trimmed();
 
         if (!msg.align_enabled)
@@ -1811,12 +1869,19 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
 
     void ComplianceForcePanel::syncUiFromStatus(const StatusMsg& msg)
     {
-        for (int i = 0; i < 6; ++i)
+        for (int side = 0; side < 2; ++side)
         {
-            QSignalBlocker b1(force_axis_cb_[i]);
-            QSignalBlocker b2(setpoint_spin_[i]);
-            force_axis_cb_[i]->setChecked(msg.task_selection[i] > 0.5);
-            setpoint_spin_[i]->setValue(msg.force_setpoint[i]);
+            const auto& selection = side == 0
+                ? msg.task_selection_left : msg.task_selection_right;
+            const auto& setpoint = side == 0
+                ? msg.force_setpoint_left : msg.force_setpoint_right;
+            for (int i = 0; i < 6; ++i)
+            {
+                QSignalBlocker b1(force_axis_cb_[side][i]);
+                QSignalBlocker b2(setpoint_spin_[side][i]);
+                force_axis_cb_[side][i]->setChecked(selection[i] > 0.5);
+                setpoint_spin_[side][i]->setValue(setpoint[i]);
+            }
         }
         {
             QSignalBlocker b1(align_enable_cb_);
@@ -1855,12 +1920,16 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             return;
         }
 
-        std::vector<double> selection(6, 0.0);
-        std::vector<double> setpoint(6, 0.0);
+        std::vector<double> selection_left(6, 0.0);
+        std::vector<double> selection_right(6, 0.0);
+        std::vector<double> setpoint_left(6, 0.0);
+        std::vector<double> setpoint_right(6, 0.0);
         for (int i = 0; i < 6; ++i)
         {
-            selection[i] = force_axis_cb_[i]->isChecked() ? 1.0 : 0.0;
-            setpoint[i] = setpoint_spin_[i]->value();
+            selection_left[i] = force_axis_cb_[0][i]->isChecked() ? 1.0 : 0.0;
+            selection_right[i] = force_axis_cb_[1][i]->isChecked() ? 1.0 : 0.0;
+            setpoint_left[i] = setpoint_spin_[0][i]->value();
+            setpoint_right[i] = setpoint_spin_[1][i]->value();
         }
 
         const bool align_enabled = align_enable_cb_->isChecked();
@@ -1876,8 +1945,10 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         const std::string control_frame_right =
             normalize_frame(control_frame_right_combo_->currentText());
         std::vector<rclcpp::Parameter> params = {
-            rclcpp::Parameter("compliance_task_selection", selection),
-            rclcpp::Parameter("compliance_force_setpoint", setpoint),
+            rclcpp::Parameter("compliance_task_selection_left", selection_left),
+            rclcpp::Parameter("compliance_task_selection_right", selection_right),
+            rclcpp::Parameter("compliance_force_setpoint_left", setpoint_left),
+            rclcpp::Parameter("compliance_force_setpoint_right", setpoint_right),
             rclcpp::Parameter("compliance_control_frame_left", control_frame_left),
             rclcpp::Parameter("compliance_control_frame_right", control_frame_right),
             rclcpp::Parameter("compliance_align_enable", align_enabled),
@@ -1888,8 +1959,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         status_label_->setText("正在应用设定…");
         (void)param_client_->set_parameters(
             params,
-            [this, selection, setpoint, control_frame_left, control_frame_right,
-             align_enabled, align_max_deg,
+            [this, selection_left, selection_right, setpoint_left, setpoint_right,
+             control_frame_left, control_frame_right, align_enabled, align_max_deg,
              align_release](std::shared_future<
                 std::vector<rcl_interfaces::msg::SetParametersResult>> future) {
                 bool success = true;
@@ -1911,9 +1982,9 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 }
                 QMetaObject::invokeMethod(
                     this,
-                    [this, selection, setpoint, control_frame_left,
-                     control_frame_right, align_enabled, align_max_deg,
-                     align_release, success, reason]() {
+                    [this, selection_left, selection_right, setpoint_left,
+                     setpoint_right, control_frame_left, control_frame_right,
+                     align_enabled, align_max_deg, align_release, success, reason]() {
                         if (!success)
                         {
                             ui_dirty_ = true;
@@ -1927,14 +1998,20 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                         RCLCPP_INFO(
                             node_->get_logger(),
                             "ComplianceForcePanel applied: "
-                            "S=[%.0f %.0f %.0f %.0f %.0f %.0f] "
-                            "F_des=[%.2f %.2f %.2f %.2f %.2f %.2f] "
+                            "S L=[%.0f %.0f %.0f %.0f %.0f %.0f] "
+                            "R=[%.0f %.0f %.0f %.0f %.0f %.0f] "
+                            "F_des L=[%.2f %.2f %.2f %.2f %.2f %.2f] "
+                            "R=[%.2f %.2f %.2f %.2f %.2f %.2f] "
                             "align_frame_left=%s align_frame_right=%s "
                             "align=%s max=%.1fdeg release=%.2f",
-                            selection[0], selection[1], selection[2],
-                            selection[3], selection[4], selection[5],
-                            setpoint[0], setpoint[1], setpoint[2],
-                            setpoint[3], setpoint[4], setpoint[5],
+                            selection_left[0], selection_left[1], selection_left[2],
+                            selection_left[3], selection_left[4], selection_left[5],
+                            selection_right[0], selection_right[1], selection_right[2],
+                            selection_right[3], selection_right[4], selection_right[5],
+                            setpoint_left[0], setpoint_left[1], setpoint_left[2],
+                            setpoint_left[3], setpoint_left[4], setpoint_left[5],
+                            setpoint_right[0], setpoint_right[1], setpoint_right[2],
+                            setpoint_right[3], setpoint_right[4], setpoint_right[5],
                             control_frame_left.c_str(),
                             control_frame_right.c_str(),
                             align_enabled ? "on" : "off", align_max_deg,

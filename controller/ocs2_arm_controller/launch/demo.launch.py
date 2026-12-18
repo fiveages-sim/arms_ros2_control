@@ -97,6 +97,7 @@ def launch_setup(context, *args, **kwargs):
     rviz_node = ocs2_common.build_rviz_node(
         ctx,
         ocs2_common.resolve_rviz_config(ctx.robot_name, "demo_ocs2.rviz"),
+        wbc_available=False,
     )
 
     return ocs2_common.assemble_nodes(

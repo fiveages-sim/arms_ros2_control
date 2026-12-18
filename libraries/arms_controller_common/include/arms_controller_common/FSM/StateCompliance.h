@@ -312,6 +312,10 @@ namespace arms_controller_common
         };
 
         ArmSide& arm(bool is_left) { return arms_[is_left ? 0 : 1]; }
+        const std::vector<double>& taskSelectionFor(bool is_left) const
+        { return task_selection_[is_left ? 0 : 1]; }
+        const std::vector<double>& forceSetpointFor(bool is_left) const
+        { return force_setpoint_[is_left ? 0 : 1]; }
 
         /**
          * 刷新 compliance_* 参数。只在参数变化（on-set 回调置 dirty）时才真正读取，
@@ -501,10 +505,17 @@ namespace arms_controller_common
         bool teleop_enable_{true};
         std::string teleop_base_frame_{"base_link"};
         std::mutex teleop_mutex_;
-        std::vector<double> task_selection_{1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        // 左/右臂各自独立的 6 轴力控选择（index 0=left, 1=right）。
+        std::array<std::vector<double>, 2> task_selection_{
+            std::vector<double>{1.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+            std::vector<double>{1.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
         // 力控→位置控切换检测：取消柔顺轴后需就地重捕获 target（防回弹）。
-        std::vector<double> task_selection_prev_;
-        bool pending_retarget_{false};
+        std::array<std::vector<double>, 2> task_selection_prev_;
+        std::array<bool, 2> pending_retarget_{false, false};
+        // 旧版全局参数兼容：未提供侧参数时作为两侧初值，运行时变更时同步两侧。
+        std::vector<double> legacy_task_selection_{1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        std::vector<double> legacy_task_selection_prev_;
+        bool legacy_task_selection_valid_{false};
 
         // ── Position-axis gains ──
         // 这里是所有 compliance_* 参数的唯一定义处：updateParam() 会用下面的
@@ -588,7 +599,12 @@ namespace arms_controller_common
         double hybrid_force_ki_max_{10.0};
         double hybrid_force_ki_leak_{0.5};        // integral leakage [1/s], anti-windup during drag
         double hybrid_force_deadband_{0.5};
-        std::vector<double> force_setpoint_{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        std::array<std::vector<double>, 2> force_setpoint_{
+            std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+            std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+        std::vector<double> legacy_force_setpoint_{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        std::vector<double> legacy_force_setpoint_prev_;
+        bool legacy_force_setpoint_valid_{false};
         double force_feedback_sign_{-1.0};
         // Low-pass on admittance output v_des (virtual inertia). Smaller = more damping.
         double force_vel_lpf_alpha_{0.3};

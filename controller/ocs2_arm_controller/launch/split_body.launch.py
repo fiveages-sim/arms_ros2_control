@@ -111,7 +111,7 @@ def launch_setup(context, *args, **kwargs):
             tag=f"split_body_{ctx.robot_name}",
         )
 
-    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path)
+    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path, wbc_available=False)
 
     # In split-body mode joint_state_broadcaster may publish before the separately
     # spawned body controller exists.  The RViz panel checks waist_lifting_enabled

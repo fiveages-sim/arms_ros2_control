@@ -142,7 +142,7 @@ def launch_setup(context, *args, **kwargs):
         except Exception as exc:
             print(f"[WARN] Failed to patch RViz Fixed Frame for ARM type: {exc}")
 
-    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path)
+    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path, wbc_available=True)
 
     # 无物理仿真下没有任何节点发布 world→base，而 WBC 只在 on_activate 里探测一次
     # （mobile_base_tf_timeout_sec），探不到就把底盘当固定基座锁死。这里补一个

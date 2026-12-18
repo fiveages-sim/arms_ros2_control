@@ -477,13 +477,20 @@ ros2 topic pub --once /left_compliance_path arms_ros2_control_msgs/msg/Complianc
 
 ### 3. 设置力控轴与目标力（S=1 轴）
 
+左右臂各自独立设置：`compliance_task_selection_left/right` 与
+`compliance_force_setpoint_left/right`。某一侧没有力矩传感器时，该侧勾选的力控轴
+不参与计算（速度置 0，保持不动）；另一侧不受影响。
+
 ```bash
-# X 轴力控 5 N，其余位控
-ros2 param set /ocs2_arm_controller compliance_task_selection "[1,0,0,0,0,0]"
-ros2 param set /ocs2_arm_controller compliance_force_setpoint "[5.0,0.0,0.0,0.0,0.0,0.0]"
+# 左臂 X 轴力控 5 N，右臂全位控
+ros2 param set /ocs2_arm_controller compliance_task_selection_left "[1,0,0,0,0,0]"
+ros2 param set /ocs2_arm_controller compliance_force_setpoint_left "[5.0,0.0,0.0,0.0,0.0,0.0]"
+ros2 param set /ocs2_arm_controller compliance_task_selection_right "[0,0,0,0,0,0]"
+ros2 param set /ocs2_arm_controller compliance_force_setpoint_right "[0.0,0.0,0.0,0.0,0.0,0.0]"
 ```
 
 或在 RViz **ComplianceForcePanel** 编辑后点 **应用设定**。参数每控制周期重读，**即时生效**。
+旧全局参数 `compliance_task_selection` / `compliance_force_setpoint` 仍兼容：未提供侧参数时作为两侧初值，运行时修改会同步到两侧。
 
 ### 4. 退出
 
@@ -498,13 +505,17 @@ ros2 topic pub /fsm_command std_msgs/msg/Int32 "data: 2" -1
 预置于 `demo_ocs2.rviz` / `splitbody.rviz` / `fullbody.rviz` / `demo.rviz`。  
 未显示：**Panels → Add Panel → ComplianceForcePanel**。
 
+力控页合并为一张表，顶部用 **手臂** 下拉框切换 **左臂（L）** / **右臂（R）**；
+两侧独立保存并同时下发。各列含义：
+
 | 列 | 含义 | 写 | 读 |
 |----|------|----|----|
-| 力控 | S=1 力控 / S=0 位控 | `compliance_task_selection` | `task_selection[i]` |
-| F_des | 目标力 [N/Nm] | `compliance_force_setpoint` | `force_setpoint[i]` |
-| F_meas L/R | 左/右臂实测力 | — | `force_measured_left/right[i]` |
-| err L | F_des − F_meas（左） | — | Panel 本地计算 |
+| 力控 | S=1 力控 / S=0 位控 | `compliance_task_selection_left/right` | `task_selection_left/right[i]` |
+| F_des | 目标力 [N/Nm] | `compliance_force_setpoint_left/right` | `force_setpoint_left/right[i]` |
+| F_meas | 该臂实测力 | — | `force_measured_left/right[i]` |
+| err | 该臂 F_des − F_meas | — | Panel 本地计算 |
 
+某侧 FT 未启用时，该侧标题与力控轴会标红，F_meas/err 显示 `—`（控制器不计算该侧力控）。
 轴序：`[Fx, Fy, Fz, Mx, My, Mz]`。力控/位控轴固定在 `header.frame_id`
 （= `compliance_teleop_base_frame`，默认 `base_link`）；曲面贴合使用左右臂各自
 独立的 `compliance_control_frame_left/right`（默认 `ee` = 各自模型 EE frame，仅
@@ -549,7 +560,8 @@ RViz **ComplianceForcePanel** 把力控设定、位置环／接触链路辨识�
    至少采集 6 个姿态，默认 9 个，需绕两个不同轴倾斜；仅绕重力方向旋转不足以辨识完整重心。
 5. 采完自动拟合并显示结果。「停止采样」或关闭面板会结束采集，保留已完成姿态的数据。
 
-进入 COMPLIANCE 不会自动切成全位控：默认 `S=[1,0,0,0,0,0]`，Fx 仍是力控。
+进入 COMPLIANCE 不会自动切成全位控：控制器默认 `S=[1,0,0,0,0,0]`（具体以机器人
+`compliance.yaml` 的左右侧参数为准；W2 默认右臂全位控）。
 需取消全部「力控」勾选并点击「应用设定」，等控制器回读为全 0 后再开始。
 这里的六轴指 Fx/Fy/Fz/Mx/My/Mz，与机械臂关节数无关。
 启动失败时，面板会区分状态缺失／超时、其他辨识运行和 S 未归零，并显示控制器实际 S 值。
@@ -631,8 +643,9 @@ ros2 run ocs2_arm_controller identify_payload.py fit \
 
 | 参数 | 类型 | 默认 | 说明 |
 |------|------|------|------|
-| `compliance_task_selection` | `float64[6]` | `[1,0,0,0,0,0]` | 1=力控，0=位控 |
-| `compliance_force_setpoint` | `float64[6]` | 全 0 | 目标力，仅 S=1 轴生效；力各轴 ±20 N，力矩各轴 ±5 N·m |
+| `compliance_task_selection_left/right` | `float64[6]` | `[1,0,0,0,0,0]` | 左右臂各自 1=力控，0=位控 |
+| `compliance_force_setpoint_left/right` | `float64[6]` | 全 0 | 左右臂目标力，仅该侧 S=1 轴生效；力各轴 ±20 N，力矩各轴 ±5 N·m |
+| `compliance_task_selection` / `compliance_force_setpoint` | `float64[6]` | 同上 | 旧版兼容参数：作为两侧初值，运行时修改同步两侧 |
 
 任一目标分量超限，`ros2 param set` 会返回失败并说明轴、数值和允许范围，整组目标保留原值。
 参数服务返回 `successful=false`，终端输出 `Setting parameter failed`；本机 ROS CLI 此时退出码仍为 0，
@@ -643,11 +656,12 @@ ros2 run ocs2_arm_controller identify_payload.py fit \
 
 ```bash
 # Fx=21 N 超过 20 N，返回失败，原目标不变
-ros2 param set /ocs2_arm_controller compliance_force_setpoint "[21.0,0.0,0.0,0.0,0.0,0.0]"
+ros2 param set /ocs2_arm_controller compliance_force_setpoint_left "[21.0,0.0,0.0,0.0,0.0,0.0]"
 ```
 
 ```bash
-ros2 param get /ocs2_arm_controller compliance_task_selection
+ros2 param get /ocs2_arm_controller compliance_task_selection_left
+ros2 param get /ocs2_arm_controller compliance_task_selection_right
 ros2 param list /ocs2_arm_controller | grep compliance
 ```
 
@@ -660,8 +674,12 @@ ros2 param list /ocs2_arm_controller | grep compliance
 
 ```yaml
 std_msgs/Header header
-float64[6] task_selection
-float64[6] force_setpoint
+float64[6] task_selection          # 旧字段：两侧并集（兼容保留）
+float64[6] force_setpoint          # 旧字段：左侧设定（兼容保留）
+float64[6] task_selection_left     # 左臂 S 矩阵
+float64[6] task_selection_right    # 右臂 S 矩阵
+float64[6] force_setpoint_left     # 左臂目标力
+float64[6] force_setpoint_right    # 右臂目标力
 float64[6] force_measured_left    # 已含 force_feedback_sign
 float64[6] force_measured_right
 bool left_ft_active / right_ft_active
@@ -720,7 +738,7 @@ COMPLIANCE 力控轴在新零偏标定完成前保持禁用。校准过程与零
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
-| `compliance_task_selection` | `[1,0,0,0,0,0]` | 6 轴 S 矩阵 |
+| `compliance_task_selection_left/right` | `[1,0,0,0,0,0]` | 左右臂 6 轴 S 矩阵 |
 | `compliance_hybrid_pos_stiffness` | `[20,20,20,10,10,10]` | 位控 K [1/s]；启用伺服守卫时，实际 `K/(1+D)` 受外环速率上限约束；仅检查 K·dt 不能判断含延迟系统的稳定性 |
 | `compliance_hybrid_pos_damping` | `[0,0,0,0,0,0]` | 位控阻尼 |
 | `compliance_hybrid_pos_vel_damping` | `0.0` | 基于上周期指令速度的实验性阻尼；指令速度不等于实测速度，默认关闭 |
@@ -734,7 +752,7 @@ COMPLIANCE 力控轴在新零偏标定完成前保持禁用。校准过程与零
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
-| `compliance_force_setpoint` | 全 0 | 目标力 [N, Nm] |
+| `compliance_force_setpoint_left/right` | 全 0 | 左右臂目标力 [N, Nm] |
 | `compliance_hybrid_force_damping` | `[5000,…,250]` | 力控 D；越大则同一误差下速度越小。启用伺服守卫时，实际 D 不低于 `stiffness_bound / outer_rate` |
 | `compliance_hybrid_force_pos_stiffness` | 全 0 | 力控轴上的回弹（位控）刚度 [1/s]：`v -= K·行程`。0 = 纯导纳（现状：无恢复力，误差追不上时会漂到行程限位后停住）；旋转力控轴设 `0.5~2.0` 可稳定在有限偏置并在误差消失后回中 |
 | `compliance_hybrid_force_realize_tol` | `0.25` | 响应守卫：实测/指令行程比低于此值视为"未实现"（设 `0` 关闭守卫） |
@@ -1399,16 +1417,17 @@ min  ‖ W (J_arm·x − v_des) ‖² + λ²‖q̇_arm‖² + Σ (λ·w_waist)²
 
 **纯位姿跟踪**（默认）：S 矩阵保持默认，拖拽 marker；力控轴维持 F_des=0。
 
-**全轴浮动（导纳）**：
+**全轴浮动（左臂导纳，右臂全位控）**：
 ```bash
-ros2 param set /ocs2_arm_controller compliance_task_selection "[1,1,1,1,1,1]"
-ros2 param set /ocs2_arm_controller compliance_force_setpoint "[0.0,0.0,0.0,0.0,0.0,0.0]"
+ros2 param set /ocs2_arm_controller compliance_task_selection_left "[1,1,1,1,1,1]"
+ros2 param set /ocs2_arm_controller compliance_force_setpoint_left "[0.0,0.0,0.0,0.0,0.0,0.0]"
+ros2 param set /ocs2_arm_controller compliance_task_selection_right "[0,0,0,0,0,0]"
 ```
 
-**接触力控（X 向 5 N，其余位控）**：
+**接触力控（左臂 X 向 5 N，其余位控）**：
 ```bash
-ros2 param set /ocs2_arm_controller compliance_task_selection "[1,0,0,0,0,0]"
-ros2 param set /ocs2_arm_controller compliance_force_setpoint "[5.0,0.0,0.0,0.0,0.0,0.0]"
+ros2 param set /ocs2_arm_controller compliance_task_selection_left "[1,0,0,0,0,0]"
+ros2 param set /ocs2_arm_controller compliance_force_setpoint_left "[5.0,0.0,0.0,0.0,0.0,0.0]"
 ```
 
 **在线调参示例**：

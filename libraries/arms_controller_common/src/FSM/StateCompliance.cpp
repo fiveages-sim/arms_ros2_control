@@ -117,12 +117,18 @@ namespace arms_controller_common
                     }
                     continue;
                 }
-                if (parameter.get_name() != "compliance_force_setpoint") continue;
+                const auto& parameter_name = parameter.get_name();
+                const bool is_force_setpoint =
+                    parameter_name == "compliance_force_setpoint" ||
+                    parameter_name == "compliance_force_setpoint_left" ||
+                    parameter_name == "compliance_force_setpoint_right";
+                if (!is_force_setpoint) continue;
                 if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY ||
                     parameter.as_double_array().size() != 6)
                 {
                     result.successful = false;
-                    result.reason = "compliance_force_setpoint requires six doubles [Fx,Fy,Fz,Mx,My,Mz]";
+                    result.reason = parameter_name +
+                        " requires six doubles [Fx,Fy,Fz,Mx,My,Mz]";
                     return result;
                 }
                 const char* axes[] = {"Fx", "Fy", "Fz", "Mx", "My", "Mz"};
@@ -132,7 +138,7 @@ namespace arms_controller_common
                     const double limit = i < 3 ? kForceSetpointLimit : kTorqueSetpointLimit;
                     if (std::isfinite(values[i]) && std::abs(values[i]) <= limit) continue;
                     std::ostringstream reason;
-                    reason << "compliance_force_setpoint: " << axes[i] << "=" << values[i]
+                    reason << parameter_name << ": " << axes[i] << "=" << values[i]
                            << " must be finite and within [" << -limit << ", " << limit << "] "
                            << (i < 3 ? "N" : "Nm");
                     result.successful = false;
@@ -183,9 +189,12 @@ namespace arms_controller_common
                     return result;
                 });
             // Parameters may already have been declared with YAML overrides before this state exists.
-            if (node_->has_parameter("compliance_force_setpoint"))
+            for (const char* name : {"compliance_force_setpoint",
+                                     "compliance_force_setpoint_left",
+                                     "compliance_force_setpoint_right"})
             {
-                const auto result = validateForceSetpoint({node_->get_parameter("compliance_force_setpoint")});
+                if (!node_->has_parameter(name)) continue;
+                const auto result = validateForceSetpoint({node_->get_parameter(name)});
                 if (!result.successful) throw std::invalid_argument(result.reason);
             }
             tf_buffer_   = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
@@ -241,6 +250,15 @@ namespace arms_controller_common
         auto get_array = [this](const std::string& n, std::vector<double>& v) {
             if (!node_->has_parameter(n))
                 node_->declare_parameter(n, rclcpp::ParameterValue(v));
+            try {
+                const auto p = node_->get_parameter(n).as_double_array();
+                if (p.size() == v.size()) v = p;
+            } catch (...) {}
+        };
+        auto get_array_default = [this](const std::string& n, std::vector<double>& v,
+                                        const std::vector<double>& fallback) {
+            if (!node_->has_parameter(n))
+                node_->declare_parameter(n, rclcpp::ParameterValue(fallback));
             try {
                 const auto p = node_->get_parameter(n).as_double_array();
                 if (p.size() == v.size()) v = p;
@@ -314,7 +332,34 @@ namespace arms_controller_common
             if (!validation.successful) throw std::invalid_argument(validation.reason);
         }
 
-        get_array("compliance_task_selection", task_selection_);
+        {
+            // 左右臂独立选择；旧版全局参数作为初值兜底，并在被运行时修改时同步两侧。
+            const std::vector<double> default_selection{1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            std::vector<double> legacy_sel = legacy_task_selection_;
+            get_array_default("compliance_task_selection", legacy_sel, default_selection);
+            for (int s = 0; s < 2; ++s)
+            {
+                std::vector<double> selection = legacy_sel;
+                get_array_default(s == 0 ? "compliance_task_selection_left"
+                                         : "compliance_task_selection_right",
+                                  selection, legacy_sel);
+                task_selection_[s] = selection;
+            }
+            if (legacy_task_selection_valid_ && legacy_sel != legacy_task_selection_prev_)
+            {
+                for (int s = 0; s < 2; ++s)
+                {
+                    task_selection_[s] = legacy_sel;
+                    const char* name = s == 0 ? "compliance_task_selection_left"
+                                              : "compliance_task_selection_right";
+                    try { (void)node_->set_parameter(rclcpp::Parameter(name, legacy_sel)); }
+                    catch (...) {}
+                }
+            }
+            legacy_task_selection_ = legacy_sel;
+            legacy_task_selection_prev_ = legacy_sel;
+            legacy_task_selection_valid_ = true;
+        }
         get_array("compliance_hybrid_pos_stiffness", hybrid_pos_stiffness_);
         get_array("compliance_hybrid_pos_damping", hybrid_pos_damping_);
         hybrid_pos_vel_damping_ = std::max(0.0, get_double("compliance_hybrid_pos_vel_damping", hybrid_pos_vel_damping_));
@@ -384,7 +429,34 @@ namespace arms_controller_common
             "compliance_hybrid_force_contact_eps", hybrid_force_contact_eps_));
         hybrid_force_approach_vel_ = std::max(0.0, get_double(
             "compliance_hybrid_force_approach_vel", hybrid_force_approach_vel_));
-        get_array("compliance_force_setpoint", force_setpoint_);
+        {
+            // 左右臂独立目标力；旧版全局参数作为初值兜底，并在被运行时修改时同步两侧。
+            const std::vector<double> default_setpoint{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            std::vector<double> legacy_sp = legacy_force_setpoint_;
+            get_array_default("compliance_force_setpoint", legacy_sp, default_setpoint);
+            for (int s = 0; s < 2; ++s)
+            {
+                std::vector<double> setpoint = legacy_sp;
+                get_array_default(s == 0 ? "compliance_force_setpoint_left"
+                                         : "compliance_force_setpoint_right",
+                                  setpoint, legacy_sp);
+                force_setpoint_[s] = setpoint;
+            }
+            if (legacy_force_setpoint_valid_ && legacy_sp != legacy_force_setpoint_prev_)
+            {
+                for (int s = 0; s < 2; ++s)
+                {
+                    force_setpoint_[s] = legacy_sp;
+                    const char* name = s == 0 ? "compliance_force_setpoint_left"
+                                              : "compliance_force_setpoint_right";
+                    try { (void)node_->set_parameter(rclcpp::Parameter(name, legacy_sp)); }
+                    catch (...) {}
+                }
+            }
+            legacy_force_setpoint_ = legacy_sp;
+            legacy_force_setpoint_prev_ = legacy_sp;
+            legacy_force_setpoint_valid_ = true;
+        }
         force_feedback_sign_ = get_double("compliance_force_feedback_sign", force_feedback_sign_);
         force_vel_lpf_alpha_ = std::clamp(
             get_double("compliance_force_vel_lpf_alpha", force_vel_lpf_alpha_), 0.02, 1.0);
@@ -503,20 +575,25 @@ namespace arms_controller_common
         // 腰部参与联合求解时固定使用 QP。
         if (waistQpRequested()) hybrid_inverse_method_ = "QP";
 
-        // 力控→位置控边沿检测（面板取消勾选柔顺轴）：置 pending_retarget_，
-        // 由 run() 用当前实测位姿重捕获 target，避免位置轴全速拉回旧目标。
-        if (task_selection_prev_.size() == task_selection_.size())
+        // 力控→位置控边沿检测（面板取消勾选柔顺轴）：置 pending_retarget_[s]，
+        // 由 run() 用当前实测位姿重捕获该侧 target，避免位置轴全速拉回旧目标。
+        for (int s = 0; s < 2; ++s)
         {
-            for (size_t i = 0; i < task_selection_.size(); ++i)
+            const auto& selection = task_selection_[s];
+            const auto& previous = task_selection_prev_[s];
+            if (previous.size() == selection.size())
             {
-                if (task_selection_prev_[i] > 0.5 && task_selection_[i] <= 0.5)
+                for (size_t i = 0; i < selection.size(); ++i)
                 {
-                    pending_retarget_ = true;
-                    break;
+                    if (previous[i] > 0.5 && selection[i] <= 0.5)
+                    {
+                        pending_retarget_[s] = true;
+                        break;
+                    }
                 }
             }
+            task_selection_prev_[s] = selection;
         }
-        task_selection_prev_ = task_selection_;
     }
 
     bool StateCompliance::alignFrameIsBase(int side) const
@@ -2130,19 +2207,21 @@ namespace arms_controller_common
             RCLCPP_INFO(node_->get_logger(),
                         "COMPLIANCE (first-order hybrid): entered. "
                         "build=%s %s. "
-                        "sel=[%.0f %.0f %.0f %.0f %.0f %.0f], "
-                        "Fd=[%.1f %.1f %.1f] N, zero_cal=%.1f s, "
+                        "sel L=[%.0f %.0f %.0f %.0f %.0f %.0f] "
+                        "R=[%.0f %.0f %.0f %.0f %.0f %.0f], "
+                        "Fd L=[%.1f %.1f %.1f] R=[%.1f %.1f %.1f] N, zero_cal=%.1f s, "
                         "kin=%s (L=%zu R=%zu), ik=%s dls_lambda=%.3f qp_lambda=%.3f "
                         "joint_vmax=%.3f margin=%.3f joint_avoid=%.3f wrist_limit=%.4f "
                         "lin_weight=%.2f "
                         "pos_ramp=%.3f jerk_tau=%.3f vel_damping=%.3f "
                         "force_vel_damping=%.3f",
                         __DATE__, __TIME__,
-                        task_selection_[0], task_selection_[1], task_selection_[2],
-                        task_selection_[3], task_selection_[4], task_selection_[5],
-                        force_setpoint_.empty() ? 0.0 : force_setpoint_[0],
-                        force_setpoint_.size() > 1 ? force_setpoint_[1] : 0.0,
-                        force_setpoint_.size() > 2 ? force_setpoint_[2] : 0.0,
+                        task_selection_[0][0], task_selection_[0][1], task_selection_[0][2],
+                        task_selection_[0][3], task_selection_[0][4], task_selection_[0][5],
+                        task_selection_[1][0], task_selection_[1][1], task_selection_[1][2],
+                        task_selection_[1][3], task_selection_[1][4], task_selection_[1][5],
+                        force_setpoint_[0][0], force_setpoint_[0][1], force_setpoint_[0][2],
+                        force_setpoint_[1][0], force_setpoint_[1][1], force_setpoint_[1][2],
                         zero_cal_duration_,
                         kinematicsAvailable() ? "ok" : "MISSING",
                         arms_[0].joint_count, arms_[1].joint_count,
@@ -2458,9 +2537,15 @@ namespace arms_controller_common
     bool StateCompliance::checkMeasuredWorkspace()
     {
         bool needed = false;
-        for (const auto& a : arms_)
+        for (int s = 0; s < 2; ++s)
+        {
+            const auto& a = arms_[s];
+            const auto& selection = task_selection_[s];
             for (size_t i = 0; i < 6; ++i)
-                needed = needed || task_selection_[i] >= 0.5 || a.workspace_axis_active[i];
+                needed = needed ||
+                    (i < selection.size() && selection[i] >= 0.5) ||
+                    a.workspace_axis_active[i];
+        }
         if (!needed) return true;
         if (!kinematicsAvailable())
             return stopForWorkspaceViolation("kinematics unavailable; cannot check measured workspace");
@@ -2499,9 +2584,10 @@ namespace arms_controller_common
             a.workspace_rot_prev = pose.rotationMatrix;
             a.workspace_rot_prev_valid = true;
 
+            const auto& selection = task_selection_[s];
             for (size_t i = 0; i < 6; ++i)
             {
-                const bool enabled = task_selection_[i] >= 0.5;
+                const bool enabled = i < selection.size() && selection[i] >= 0.5;
                 if (!enabled && !a.workspace_axis_active[i]) continue;
                 const double limit = i < 3 ? hybrid_force_xmax_lin_ : hybrid_force_xmax_ang_;
                 if (!std::isfinite(limit) || limit <= 0.0)
@@ -2578,8 +2664,9 @@ namespace arms_controller_common
         Eigen::Matrix<double, 6, 1> contact_wrench[2];
         for (int s = 0; s < 2; ++s)
         {
+            const auto& selection = task_selection_[s];
             if (arms_[s].joint_count > 0 && arms_[s].force_feedback_valid && !ft_active[s] &&
-                std::any_of(task_selection_.begin(), task_selection_.end(), [](double value) { return value >= 0.5; }))
+                std::any_of(selection.begin(), selection.end(), [](double value) { return value >= 0.5; }))
             {
                 // 切到实测位置 HOLD，撤销尚未执行的推进指令。
                 stopForWorkspaceViolation(std::string(kArmName[s]) + ": force feedback lost during force control");
@@ -2639,15 +2726,16 @@ namespace arms_controller_common
             }
         }
 
-        // 退出力控时就地重设目标。
-        if (pending_retarget_)
+        // 退出力控时就地重设目标（逐侧处理，避免一侧改动拖累另一侧）。
+        if (pending_retarget_[0] || pending_retarget_[1])
         {
-            pending_retarget_ = false;
             if (kinematicsAvailable())
             {
                 const RobotState state_actual = makeRobotState(/*measured=*/true);
                 for (int s = 0; s < 2; ++s)
                 {
+                    if (!pending_retarget_[s]) continue;
+                    pending_retarget_[s] = false;
                     if (arms_[s].joint_count == 0) continue;
                     arms_[s].target =
                         kinematics_->computeSingleEndEffectorPose(state_actual, kArmName[s]);
@@ -2662,6 +2750,7 @@ namespace arms_controller_common
                                 "COMPLIANCE: force axis disabled; target re-captured to current pose (no pull-back)");
                 }
             }
+            pending_retarget_.fill(false);
         }
 
         // ── Hybrid control ──
@@ -2786,10 +2875,25 @@ namespace arms_controller_common
                     teleop_base_frame_.empty() ? "base_link" : teleop_base_frame_;
                 for (int i = 0; i < 6; ++i)
                 {
-                    msg.task_selection[i] =
-                        i < static_cast<int>(task_selection_.size()) ? task_selection_[i] : 0.0;
-                    msg.force_setpoint[i] =
-                        i < static_cast<int>(force_setpoint_.size()) ? force_setpoint_[i] : 0.0;
+                    const double left_selection =
+                        i < static_cast<int>(task_selection_[0].size())
+                            ? task_selection_[0][i] : 0.0;
+                    const double right_selection =
+                        i < static_cast<int>(task_selection_[1].size())
+                            ? task_selection_[1][i] : 0.0;
+                    const double left_setpoint =
+                        i < static_cast<int>(force_setpoint_[0].size())
+                            ? force_setpoint_[0][i] : 0.0;
+                    const double right_setpoint =
+                        i < static_cast<int>(force_setpoint_[1].size())
+                            ? force_setpoint_[1][i] : 0.0;
+                    msg.task_selection_left[i] = left_selection;
+                    msg.task_selection_right[i] = right_selection;
+                    msg.force_setpoint_left[i] = left_setpoint;
+                    msg.force_setpoint_right[i] = right_setpoint;
+                    // 旧字段兼容：task_selection 取两侧并集，force_setpoint 取左侧。
+                    msg.task_selection[i] = std::max(left_selection, right_selection);
+                    msg.force_setpoint[i] = left_setpoint;
                     msg.force_measured_left[i] =
                         force_feedback_sign_ * arms_[0].wrench_filt(i);
                     msg.force_measured_right[i] =
@@ -2862,8 +2966,9 @@ namespace arms_controller_common
         std::array<double, 6> diag_f_damping{}, diag_f_integral{};
         std::array<bool, 6> diag_f_realized{}, diag_f_contact{};
 
+        const auto& selection = taskSelectionFor(is_left);
         auto S = [&](int i) -> double {
-            return i < static_cast<int>(task_selection_.size()) ? task_selection_[i] : 0.0;
+            return i < static_cast<int>(selection.size()) ? selection[i] : 0.0;
         };
 
         // Actual FK/Jacobian (closes loop around real robot)
@@ -2928,8 +3033,8 @@ namespace arms_controller_common
                 node_->get_logger(), kAlignWarnClock, 5000,
                 "COMPLIANCE %s: curve alignment (compliance_align_enable / "
                 "compliance_align_cmd_rpy) biases the TARGET pose, which only a position "
-                "axis tracks, but rx/ry/rz are not S=0. Set compliance_task_selection[3..5]=0.",
-                kArmName[is_left ? 0 : 1]);
+                "axis tracks, but rx/ry/rz are not S=0. Set compliance_task_selection_%s[3..5]=0.",
+                kArmName[is_left ? 0 : 1], is_left ? "left" : "right");
         }
         if (align_enabled_)
         {
@@ -2956,11 +3061,12 @@ namespace arms_controller_common
                 // 力矩误差先在 base 系计算（M_des 是固定 base 系下的力控设定），
                 // 再转到贴合坐标系积分轴角偏置。
                 Eigen::Vector3d torque_err_base = Eigen::Vector3d::Zero();
+                const auto& setpoint = forceSetpointFor(is_left);
                 for (int k = 0; k < 3; ++k)
                 {
                     const int i = k + 3;
-                    const double M_des = i < static_cast<int>(force_setpoint_.size())
-                                             ? force_setpoint_[i] : 0.0;
+                    const double M_des = i < static_cast<int>(setpoint.size())
+                                             ? setpoint[i] : 0.0;
                     torque_err_base(k) = M_des - force_feedback_sign_ * a.wrench_filt(i);
                 }
                 const Eigen::Vector3d torque_err_align = R_a_b * torque_err_base;
@@ -3096,8 +3202,9 @@ namespace arms_controller_common
                     continue;
                 }
 
-                const double F_des = i < static_cast<int>(force_setpoint_.size())
-                                         ? force_setpoint_[i] : 0.0;
+                const auto& setpoint = forceSetpointFor(is_left);
+                const double F_des = i < static_cast<int>(setpoint.size())
+                                         ? setpoint[i] : 0.0;
                 const double f_err = F_des - force_feedback_sign_ * a.wrench_filt(i);
                 const double configured_D = i < static_cast<int>(hybrid_force_damping_.size())
                                      ? hybrid_force_damping_[i] : (i < 3 ? 2000.0 : 100.0);
@@ -3555,8 +3662,9 @@ namespace arms_controller_common
         std::string diag_jlim = p.diag_jlim;
         std::string diag_bounds = p.diag_bounds;
         std::string diag_saturated = p.diag_saturated;
-        auto S = [this](int i) -> double {
-            return i < static_cast<int>(task_selection_.size()) ? task_selection_[i] : 0.0;
+        auto S = [this, is_left](int i) -> double {
+            const auto& selection = taskSelectionFor(is_left);
+            return i < static_cast<int>(selection.size()) ? selection[i] : 0.0;
         };
         // 收尾会就地修正 qdot（限位逃逸、盒钳制），所以用副本。
         Eigen::VectorXd qdot = qdot_in;
@@ -4371,9 +4479,11 @@ namespace arms_controller_common
                     increment[s] = difference(after[s], before[s]);
                     if (!next_lead.allFinite() || !increment[s].allFinite())
                         return stopForWorkspaceViolation("invalid guarded command FK");
+                    const auto& selection = task_selection_[s];
                     for (int i = 0; i < 6; ++i)
                     {
-                        if (task_selection_[i] < 0.5) continue;
+                        if (i >= static_cast<int>(selection.size()) ||
+                            selection[i] < 0.5) continue;
                         // 跳过无反馈轴，避免共享缩放冻结另一臂。
                         if (!arms_[s].force_feedback_valid) continue;
                         const double delta = next_lead(i) - lead[s](i);
@@ -4409,9 +4519,11 @@ namespace arms_controller_common
             a.qdot_prev.resize(static_cast<Eigen::Index>(a.joint_count));
             for (size_t j = 0; j < a.joint_count; ++j)
                 a.qdot_prev(static_cast<Eigen::Index>(j)) = (hold_positions_[offset+j] - previous[offset+j]) / dt;
+            const auto& selection = task_selection_[s];
             for (int i = 0; i < 6; ++i)
             {
-                if (task_selection_[i] < 0.5) continue;
+                if (i >= static_cast<int>(selection.size()) ||
+                    selection[i] < 0.5) continue;
                 a.force_vdisp(i) += increment[s](i);
                 if (a.servo_limited)
                 {
@@ -4981,10 +5093,11 @@ namespace arms_controller_common
             // 只统计位控轴的跟踪误差。
             Eigen::Vector3d delta = a.target.position - current.position;
             int counted = 0;
+            const auto& selection = taskSelectionFor(is_left);
             for (int i = 0; i < 3; ++i)
             {
                 const bool force_axis =
-                    i < static_cast<int>(task_selection_.size()) && task_selection_[i] > 0.5;
+                    i < static_cast<int>(selection.size()) && selection[i] > 0.5;
                 if (force_axis) delta(i) = 0.0;
                 else ++counted;
             }
@@ -5014,9 +5127,10 @@ namespace arms_controller_common
                 if (a.measured_prev_valid && a.measured_velocity.allFinite())
                 {
                     Eigen::Vector3d va = a.measured_velocity.head<3>();
+                    const auto& selection = taskSelectionFor(is_left);
                     for (int i = 0; i < 3; ++i)
-                        if (i < static_cast<int>(task_selection_.size()) &&
-                            task_selection_[i] > 0.5)
+                        if (i < static_cast<int>(selection.size()) &&
+                            selection[i] > 0.5)
                             va(i) = 0.0;
                     v_act = va.norm();
                 }

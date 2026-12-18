@@ -475,8 +475,10 @@ Python 接口及其示例需要另行迁移后才能使用本版消息。
 
 ```bash
 node=/ocs2_arm_controller
-ros2 param get "$node" compliance_task_selection
-ros2 param get "$node" compliance_force_setpoint
+ros2 param get "$node" compliance_task_selection_left
+ros2 param get "$node" compliance_task_selection_right
+ros2 param get "$node" compliance_force_setpoint_left
+ros2 param get "$node" compliance_force_setpoint_right
 ros2 param get "$node" compliance_hybrid_force_damping
 ros2 param set "$node" compliance_hybrid_force_ki 0.0
 ros2 param get "$node" compliance_hybrid_force_ki
@@ -493,10 +495,11 @@ ros2 param get "$node" compliance_hybrid_force_ki
    FT 先扣除工具重力，再用静止采样估计残余零偏。去偏后将力旋转到基座系，
    将力矩参考点从传感器原点移到末端原点。核对负载、`gravity_frame`、
    `gravity_accel` 和 `force_feedback_sign`，避免把重力残差当接触力。
-2. `task_selection` 取 0 跟踪位姿，取 1 跟踪 `force_setpoint`。
-   例如仅 Z 力控用 `[0.0,0.0,1.0,0.0,0.0,0.0]`。力控轴不跟踪该方向路径位置。
-   目标为零仍是力控。每轴设定值校验上限为 20 N、5 N·m，实际接触峰值可能更高。
-   切回位控时就地重设目标，避免追赶旧目标。
+2. 左右臂各自用 `task_selection_left/right`：取 0 跟踪位姿，取 1 跟踪该侧
+   `force_setpoint_left/right`。例如左臂仅 Z 力控用 `[0.0,0.0,1.0,0.0,0.0,0.0]`。
+   力控轴不跟踪该方向路径位置；目标为零仍是力控。每轴设定值校验上限为
+   20 N、5 N·m，实际接触峰值可能更高。某一侧无有效 FT 时，该侧力控轴不计算、
+   速度置 0（保持不动），不影响另一侧。切回位控时就地重设目标，避免追赶旧目标。
 3. 位控使用实测位姿闭环，旋转误差用 AngleAxis 表示。位置反馈、积分和路径前馈
    合成速度，平移与旋转各组同步加减速。力控按接触状态生成速度，经过阻尼、
    限速、滤波和行程限制后，逐轴限制指令领先量，再进行逆解。

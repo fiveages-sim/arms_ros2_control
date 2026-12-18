@@ -438,15 +438,13 @@ def patch_rviz_fixed_frame(
 def build_rviz_node(
     ctx: Ocs2ControlContext,
     rviz_config_path: str,
+    wbc_available: bool,
 ) -> Optional[Node]:
     if not ctx.use_rviz:
         return None
 
-    cm_params = (ctx.config or {}).get("controller_manager", {}).get("ros__parameters", {})
-    wbc_available = (
-        cm_params.get("ocs2_wbc_controller", {}).get("type", "")
-        == "ocs2_wbc_controller/Ocs2WbcController"
-    )
+    # 力控面板参数客户端：全身 -> /ocs2_wbc_controller，分体/双臂 -> /ocs2_arm_controller。
+    # common.yaml 同时定义两种控制器，不能按配置推断，必须由 launch 按模式传入。
     return Node(
         package="rviz2",
         executable="rviz2",

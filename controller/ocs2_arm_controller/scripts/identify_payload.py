@@ -259,8 +259,10 @@ def make_ros_node(cfg, enable_motion=True):
                 raise RuntimeError('COMPLIANCE status unavailable or stale; collection stopped')
             if msg.identification_active:
                 raise RuntimeError('Another identification is active; collection stopped')
-            if any(not np.isfinite(v) or v != 0. for v in msg.task_selection):
-                raise RuntimeError('Payload identification requires all six axes in position control (S=0)')
+            selections = list(msg.task_selection_left) + list(msg.task_selection_right)
+            if any(not np.isfinite(v) or v != 0. for v in selections):
+                raise RuntimeError(
+                    'Payload identification requires all six axes on both arms in position control (S=0)')
 
         def on_joint(self, msg):
             # Some systems publish partial joint states: wait for a message with all chosen joints.

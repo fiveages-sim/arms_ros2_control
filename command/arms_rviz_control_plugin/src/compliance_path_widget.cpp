@@ -771,7 +771,7 @@ void CompliancePathWidget::initialize(const rclcpp::Node::SharedPtr& node,
     publishMarkers();
 
     setStatus(
-        "就绪。下发前请确认：① 控制器在 COMPLIANCE；② compliance_task_selection 全为 0。",
+        "就绪。下发前请确认：① 控制器在 COMPLIANCE；② compliance_task_selection_left/right 全为 0。",
         "#43A047");
 }
 
@@ -2685,7 +2685,7 @@ void CompliancePathWidget::onSend()
         this, "确认下发轨迹",
         QString("%1：%2\n%3 个脚点 / %4 圈 / 总时长 %5 s\n通道：%6\n\n"
                 "下发后手臂会立刻从当前位姿直线入段到第一个脚点并开始运动。\n"
-                "请确认工作空间内无人、无遮挡，且已把 compliance_task_selection "
+                "请确认工作空间内无人、无遮挡，且已把 compliance_task_selection_left/right "
                 "全设为 0。\n\n确定下发？")
             .arg(side_cn)
             .arg(have_group ? QString("路径「%1」").arg(group_label) : QString("折线"))

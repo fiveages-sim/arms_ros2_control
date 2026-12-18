@@ -16,6 +16,7 @@
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QStyle>
 #include <QTableWidget>
 #include <QTimer>
@@ -187,14 +188,15 @@ private:
     QTimer* notice_watchdog_{nullptr};
     QString last_notice_text_;
     QElapsedTimer last_notice_timer_;
-    std::array<QLabel*, 6> axis_name_label_{};
-    std::array<QCheckBox*, 6> force_axis_cb_{};
-    std::array<QDoubleSpinBox*, 6> setpoint_spin_{};
-    std::array<QLabel*, 6> meas_left_label_{};
-    std::array<QLabel*, 6> meas_right_label_{};
-    /// 「F_meas R」表头：右臂 FT 未启用时连同 6 个数值一起隐藏，省一列宽度。
-    QLabel* meas_right_header_{nullptr};
-    std::array<QLabel*, 6> err_left_label_{};
+    // 左右臂独立控件，第一维 0=左臂、1=右臂。
+    std::array<std::array<QLabel*, 6>, 2> axis_name_label_{};
+    std::array<std::array<QCheckBox*, 6>, 2> force_axis_cb_{};
+    std::array<std::array<QDoubleSpinBox*, 6>, 2> setpoint_spin_{};
+    std::array<std::array<QLabel*, 6>, 2> meas_label_{};
+    std::array<std::array<QLabel*, 6>, 2> err_label_{};
+    QComboBox* force_side_combo_{nullptr};
+    QStackedWidget* force_side_stack_{nullptr};
+    QLabel* force_side_title_{nullptr};
     QPushButton* apply_btn_{nullptr};
     QPushButton* sync_btn_{nullptr};
     QPushButton* zero_wrench_btn_{nullptr};

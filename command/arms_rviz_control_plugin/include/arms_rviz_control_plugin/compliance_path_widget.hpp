@@ -44,7 +44,7 @@ namespace arms_rviz_control_plugin
  *         （含全部 loops，不含入段）。
  *
  * 前提：控制器必须处于 COMPLIANCE 状态；且需要把
- * compliance_task_selection 全设为 0，否则被选为力控的轴不会跟轨迹。
+ * compliance_task_selection_left/right 全设为 0，否则被选为力控的轴不会跟轨迹。
  */
 class CompliancePathWidget : public QWidget
 {

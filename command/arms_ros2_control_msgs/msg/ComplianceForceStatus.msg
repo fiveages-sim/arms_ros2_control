@@ -1,11 +1,17 @@
 # Live COMPLIANCE force status for RViz monitoring / tuning.
 # Axes order: Fx Fy Fz Mx My Mz  (base / teleop frame)
-# task_selection: 1 = force axis, 0 = position axis
+# task_selection_left/right: 1 = force axis, 0 = position axis (per arm)
+# The legacy task_selection field mirrors the union of both sides;
+# legacy force_setpoint mirrors the left side for old consumers.
 
 std_msgs/Header header
 
 float64[6] task_selection
 float64[6] force_setpoint
+float64[6] task_selection_left
+float64[6] task_selection_right
+float64[6] force_setpoint_left
+float64[6] force_setpoint_right
 # Accepted target magnitudes; exceeding either limit rejects the parameter update.
 float64 force_setpoint_limit
 float64 torque_setpoint_limit
