@@ -382,7 +382,7 @@ namespace arms_ros2_control::command
 
     void VrTeleopHandler::onFsmState(int32_t code)
     {
-        if (code < 0 || code > static_cast<int32_t>(FsmState::MoveJ))
+        if (code < 0 || code > static_cast<int32_t>(FsmState::Compliance))
         {
             RCLCPP_WARN_THROTTLE(
                 node_->get_logger(), *node_->get_clock(), 5000,

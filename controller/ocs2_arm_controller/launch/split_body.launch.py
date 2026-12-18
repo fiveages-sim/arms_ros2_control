@@ -56,8 +56,7 @@ def launch_setup(context, *args, **kwargs):
         context.launch_configurations.get("enable_gripper", "true").lower() == "true"
     )
     hand_controllers, hand_spawners = ocs2_common.setup_hand_controllers(ctx, enable_gripper)
-
-    ft_controllers, ft_spawners = ocs2_common.setup_ft_broadcasters(ctx)
+    _ft_controllers, ft_spawners = ocs2_common.setup_ft_broadcasters(ctx)
 
     enable_body = context.launch_configurations.get("enable_body", "true").lower() == "true"
     body_controllers = []
@@ -112,7 +111,7 @@ def launch_setup(context, *args, **kwargs):
             tag=f"split_body_{ctx.robot_name}",
         )
 
-    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path)
+    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path, wbc_available=False)
 
     # In split-body mode joint_state_broadcaster may publish before the separately
     # spawned body controller exists.  The RViz panel checks waist_lifting_enabled

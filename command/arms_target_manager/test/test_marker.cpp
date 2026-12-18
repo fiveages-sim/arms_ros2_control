@@ -652,3 +652,100 @@ TEST(ArmsTargetManagerBaseMarker, LateralHandleGatedByHolonomicCapability)
     EXPECT_FALSE(hasControlNamed(*latest_base_marker, "move_y"));
     EXPECT_TRUE(hasControlNamed(*latest_base_marker, "rotate_z"));
 }
+
+// ===========================================================================
+// ArmsTargetManager: COMPLIANCE(5) 必须被接受且双臂 marker 可见/可拖
+// ===========================================================================
+
+TEST(ArmsTargetManagerComplianceMarker, ComplianceStateShowsInteractiveArmMarkers)
+{
+    vr_test::ensureRosInitialized();
+
+    const std::string ns = "/compliance_marker_test";
+    rclcpp::NodeOptions sut_opts;
+    sut_opts.arguments({"--ros-args", "-r", "__ns:=" + ns});
+    auto sut = std::make_shared<rclcpp::Node>("compliance_marker_sut", sut_opts);
+    sut->declare_parameter<std::string>("wbc_controller_name", "test_wbc");
+
+    rclcpp::NodeOptions io_opts;
+    io_opts.arguments({"--ros-args", "-r", "__ns:=" + ns});
+    auto io = std::make_shared<rclcpp::Node>("compliance_marker_io", io_opts);
+
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(sut);
+    executor.add_node(io);
+
+    auto left_pub = sut->create_publisher<geometry_msgs::msg::Pose>("left_target", 1);
+    auto left_stamped_pub =
+        sut->create_publisher<geometry_msgs::msg::PoseStamped>("left_target/stamped", 1);
+    auto right_pub = sut->create_publisher<geometry_msgs::msg::Pose>("right_target", 1);
+    auto right_stamped_pub =
+        sut->create_publisher<geometry_msgs::msg::PoseStamped>("right_target/stamped", 1);
+
+    arc::ArmsTargetManager manager(
+        sut, /*dualArmMode=*/true, "world", "world", 20.0,
+        /*disableAutoUpdateStates=*/{3, 5}, 0.01);
+    manager.initialize(left_pub, left_stamped_pub,
+                       right_pub, right_stamped_pub);
+
+    std::optional<visualization_msgs::msg::InteractiveMarker> left_marker;
+    std::optional<visualization_msgs::msg::InteractiveMarker> right_marker;
+    auto update_sub =
+        io->create_subscription<visualization_msgs::msg::InteractiveMarkerUpdate>(
+            "arms_target_manager/update", rclcpp::QoS(10),
+            [&](const visualization_msgs::msg::InteractiveMarkerUpdate::ConstSharedPtr msg)
+            {
+                for (const auto& m : msg->markers)
+                {
+                    if (m.name == "left_arm_target") left_marker = m;
+                    else if (m.name == "right_arm_target") right_marker = m;
+                }
+            });
+
+    auto fsm_pub = io->create_publisher<std_msgs::msg::Int32>(
+        "fsm_state", arc::stateTopicQos());
+
+    auto spin_until = [&](auto&& predicate, std::chrono::milliseconds timeout)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            executor.spin_some();
+            if (predicate())
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return predicate();
+    };
+
+    ASSERT_TRUE(spin_until(
+        [&]()
+        {
+            return update_sub->get_publisher_count() > 0 &&
+                fsm_pub->get_subscription_count() > 0;
+        },
+        std::chrono::milliseconds(2000)));
+
+    std_msgs::msg::Int32 fsm_msg;
+    fsm_msg.data = static_cast<int32_t>(arc::FsmState::Compliance);
+    fsm_pub->publish(fsm_msg);
+
+    ASSERT_TRUE(spin_until(
+        [&]()
+        {
+            return left_marker.has_value() && right_marker.has_value() &&
+                left_marker->scale > 0.01 && right_marker->scale > 0.01;
+        },
+        std::chrono::milliseconds(1500)))
+        << "fsm_state=5 后左右臂 marker 必须可见且可交互";
+
+    EXPECT_EQ(manager.fsmState(), arc::FsmState::Compliance);
+    EXPECT_EQ(countMode(*left_marker,
+                        visualization_msgs::msg::InteractiveMarkerControl::MOVE_ROTATE_3D),
+              1u);
+    EXPECT_EQ(countMode(*right_marker,
+                        visualization_msgs::msg::InteractiveMarkerControl::MOVE_ROTATE_3D),
+              1u);
+}

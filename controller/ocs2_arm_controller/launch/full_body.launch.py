@@ -68,8 +68,7 @@ def launch_setup(context, *args, **kwargs):
     )
     hand_controllers, hand_spawners = ocs2_common.setup_hand_controllers(ctx, enable_gripper)
     hand_names = [c["name"] for c in hand_controllers] if enable_gripper else []
-
-    ft_controllers, ft_spawners = ocs2_common.setup_ft_broadcasters(ctx)
+    _ft_controllers, ft_spawners = ocs2_common.setup_ft_broadcasters(ctx)
 
     body_spawners = []
     is_arm_controller_type = wbc_controller_type == "ocs2_arm_controller/Ocs2ArmController"
@@ -143,7 +142,7 @@ def launch_setup(context, *args, **kwargs):
         except Exception as exc:
             print(f"[WARN] Failed to patch RViz Fixed Frame for ARM type: {exc}")
 
-    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path)
+    rviz_node = ocs2_common.build_rviz_node(ctx, rviz_config_path, wbc_available=True)
 
     # 无物理仿真下没有任何节点发布 world→base，而 WBC 只在 on_activate 里探测一次
     # （mobile_base_tf_timeout_sec），探不到就把底盘当固定基座锁死。这里补一个
