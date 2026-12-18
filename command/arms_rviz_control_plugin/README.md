@@ -173,7 +173,9 @@ FSM 面板在分体/双臂模式下按控制器能力显示“双臂耦合”和
 | 米 / 弧度 | `qx, qy, qz, qw`（四元数） | 直接写入 `PoseStamped.orientation` |
 | 厘米 / 角度 | `roll, pitch, yaw`（度） | 经 **OrientZYX**（`Rz·Ry·Rx`，同 ABB / `tf2::setRPY`）转为四元数再发送 |
 
-回填当前目标时：厘米/角度用 **EulerZYX**（`tf2::Matrix3x3::getRPY`）把四元数拆成 RPY。
+绝对模式显示控制器在 `*_current_target.header.frame_id` 坐标系下的目标位姿，可能与 RViz 的 Fixed Frame 或实测末端位姿不同。米制下四元数分量无单位。厘米/角度模式按 ZYX 分解四元数，pitch 为 ±90° 时固定 yaw 为 0，等效旋转保留在 roll 中。
+
+切换单位和发送时只读取修改过的字段。未编辑的位置和姿态保留原始精度，单独修改位置会保留原四元数。
 
 相对模式 UI 始终为 `x, y, z, roll, pitch, yaw`（单位随显示模式）。勾选「发送后保持输入」则相对发送后不清空数值。
 

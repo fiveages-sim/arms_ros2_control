@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <QLabel>
 #include <QHBoxLayout>
@@ -150,27 +151,24 @@ namespace arms_rviz_control_plugin
         void applyDisplayUnitToJointSpinboxes();
         bool isPoseTargetCommand() const;
         bool isBodyTrackingPoseMode() const;
-        void applyDisplayUnitToPoseSpinboxes(
-            std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes);
+        struct PoseEditor
+        {
+            std::vector<std::unique_ptr<QDoubleSpinBox>> boxes;
+            geometry_msgs::msg::Pose target;
+            geometry_msgs::msg::Pose absolute;
+            PoseXyzRpy relative;
+            // Qt rounds setValue(). Compare against the actual rendered values to detect edits.
+            std::array<double, 7> displayed{};
+        };
 
         bool useAbsoluteRpyUi() const { return !use_relative_pose_ && use_cm_deg_; }
-        void setArmPoseSpinboxesFromPose(
-            std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes,
-            const geometry_msgs::msg::Pose& pose);
-        geometry_msgs::msg::Pose getArmPoseFromSpinboxes(
-            const std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes) const;
-        void setArmRelativeSpinboxes(
-            std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes,
-            const PoseXyzRpy& xyz_rpy);
-        PoseXyzRpy getArmRelativeSpinboxesRadians(
-            const std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes) const;
-        void configureArmPoseSpinbox(QDoubleSpinBox* spinbox, size_t index) const;
+        void renderPose(PoseEditor& editor);
+        void readPoseEdits(PoseEditor& editor);
         void applyArmPoseUiMode(
             const std::string& side_prefix,
             std::vector<std::unique_ptr<QLabel>>& labels,
             std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes,
             std::vector<std::unique_ptr<QVBoxLayout>>& layouts);
-        void zeroArmPoseSpinboxes(std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes);
         void updatePoseModeControlsVisibility();
         bool publishOcs2ArmPose(bool is_left);
         bool publishOcs2BodyPose();
@@ -222,12 +220,6 @@ namespace arms_rviz_control_plugin
         std::string body_frame_;
         std::mutex frame_id_mutex_;
 
-        geometry_msgs::msg::Pose left_current_pose_;
-        geometry_msgs::msg::Pose right_current_pose_;
-        geometry_msgs::msg::Pose body_current_pose_;
-        bool left_current_pose_valid_ = false;
-        bool right_current_pose_valid_ = false;
-        bool body_current_pose_valid_ = false;
         uint8_t wbc_body_state_ = 0;  // WbcCurrentState::body_state
         uint8_t wbc_head_state_ = 0;  // WbcCurrentState::head_state
 
@@ -237,9 +229,14 @@ namespace arms_rviz_control_plugin
         bool joint_types_ready_ = false;
         QString joint_metadata_status_;
 
+        // Declare Qt parents before children so unique_ptr destroys children first.
+        std::unique_ptr<QScrollArea> scroll_area_;
+        std::unique_ptr<QWidget> scroll_content_widget_;
+        std::unique_ptr<QVBoxLayout> scroll_content_layout_;
+        std::unique_ptr<QGroupBox> waist_group_box_;
+
         std::unique_ptr<QGroupBox> joint_control_group_;
         std::unique_ptr<QVBoxLayout> joint_layout_;
-        std::unique_ptr<QScrollArea> scroll_area_;
         std::unique_ptr<QHBoxLayout> category_layout_;
         std::unique_ptr<QComboBox> category_combo_;
         std::unique_ptr<QComboBox> display_unit_combo_;
@@ -257,13 +254,13 @@ namespace arms_rviz_control_plugin
         // Abs m/rad: xyz+quat; otherwise xyz+rpy (qw hidden)
         std::vector<std::unique_ptr<QVBoxLayout>> left_arm_row_layouts_;
         std::vector<std::unique_ptr<QLabel>> left_arm_labels_;
-        std::vector<std::unique_ptr<QDoubleSpinBox>> left_arm_spinboxes_;
+        PoseEditor left_editor_;
         std::vector<std::unique_ptr<QVBoxLayout>> right_arm_row_layouts_;
         std::vector<std::unique_ptr<QLabel>> right_arm_labels_;
-        std::vector<std::unique_ptr<QDoubleSpinBox>> right_arm_spinboxes_;
+        PoseEditor right_editor_;
         std::vector<std::unique_ptr<QVBoxLayout>> body_pose_row_layouts_;
         std::vector<std::unique_ptr<QLabel>> body_pose_labels_;
-        std::vector<std::unique_ptr<QDoubleSpinBox>> body_pose_spinboxes_;
+        PoseEditor body_editor_;
 
         std::vector<std::string> joint_names_;
         std::vector<double> joint_positions_;
@@ -323,10 +320,6 @@ namespace arms_rviz_control_plugin
         std::unique_ptr<QPushButton> waist_backward_button_;
 
         std::unique_ptr<QTimer> waist_repeat_timer_;
-
-        std::unique_ptr<QWidget> scroll_content_widget_;
-        std::unique_ptr<QVBoxLayout> scroll_content_layout_;
-        std::unique_ptr<QGroupBox> waist_group_box_;
 
         bool waist_up_pressed_ = false;
         bool waist_down_pressed_ = false;
