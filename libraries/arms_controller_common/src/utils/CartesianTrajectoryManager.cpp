@@ -12,6 +12,9 @@ namespace
     // Marker / DLS tracking must stay cheap at control rate. AUTO/BFGS keep the
     // full IK budget so execute_linear still honors ik_type.
     constexpr int kRealtimeIkMaxIterations = 50;
+    // Slow moves can advance less than the fallback tolerance per cycle.
+    // Solve more tightly so DLS does not repeatedly return the previous seed.
+    constexpr double kRealtimeIkSolveTol = 1.0e-5;
     constexpr double kRealtimeIkAcceptTol = 1.0e-3;
 }
 
@@ -562,7 +565,7 @@ namespace arms_controller_common
         const auto solver = arm_kinematics_->getSolverType();
         const bool dls_rt = (solver == ArmKinematics::SolverType::DLS);
         const int max_iters = dls_rt ? kRealtimeIkMaxIterations : 1500;
-        const double tol = dls_rt ? kRealtimeIkAcceptTol : 1.0e-4;
+        const double tol = dls_rt ? kRealtimeIkSolveTol : 1.0e-4;
 
         Eigen::VectorXd solution;
         ArmKinematics::SolutionInfo info;
