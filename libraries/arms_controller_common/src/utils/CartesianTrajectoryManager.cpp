@@ -2,6 +2,7 @@
 #include "arms_controller_common/utils/TrajectoryRecorder.h"
 #include <Eigen/Geometry>
 #include <arms_ros2_control_msgs/msg/linear_message.hpp>
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 
@@ -37,6 +38,14 @@ namespace arms_controller_common
         const std::vector<double>& start_joint_pos,
         const arms_ros2_control_msgs::msg::LinearMessage& target_point_msg,
         const double period)
+    {
+        return planLineArm(start_joint_pos, target_point_msg, period, false);
+    }
+
+    bool CartesianTrajectoryManager::planLineArm(
+        const std::vector<double>& start_joint_pos,
+        const arms_ros2_control_msgs::msg::LinearMessage& target_point_msg,
+        const double period, bool allow_hold)
     {
         last_error_.clear();
         completed_ = false;
@@ -74,18 +83,33 @@ namespace arms_controller_common
         EndEffectorPose start_pose =
             arm_kinematics_->computeSingleEndEffectorPose(js, arm_type_);
 
-        std::unique_ptr<planning::moveL> planner = std::make_unique<planning::moveL>();
         planning::TrajectPoint ps = setCartesianPoint(start_pose);
 
         planning::TrajectPoint pe = setCartesianPoint(target_point_msg.endpoint);
 
-        planning::TrajectoryParameter para = setCartesianParameter(target_point_msg);
-        planning::TrajectoryInitParameters init_para(ps, pe, para, period);
-        if (!planner->init(init_para))
+        // Match moveL::init's distance and shortest-path quaternion half-angle.
+        // A stationary side of a dual goal still contributes its full joint vector.
+        auto q0 = ps.quaternion_point.q;
+        auto q1 = pe.quaternion_point.q;
+        q0.normalized();
+        q1.normalized();
+        const bool hold = allow_hold && (pe.cart_pos - ps.cart_pos).norm() < min_val &&
+            std::acos(std::clamp(std::abs(q0.dot(q1)), 0.0, 1.0)) < min_val;
+        std::unique_ptr<planning::moveL> planner;
+        planningTime_ = 0.0;
+        if (!hold)
         {
-            last_error_ = "Failed to initialize moveL planner";
-            RCLCPP_WARN(logger_, "%s", last_error_.c_str());
-            return false;
+            planner = std::make_unique<planning::moveL>();
+            planning::TrajectoryParameter para = setCartesianParameter(target_point_msg);
+            planning::TrajectoryInitParameters init_para(ps, pe, para, period);
+            if (!planner->init(init_para))
+            {
+                last_error_ = "Failed to initialize moveL planner";
+                RCLCPP_WARN(logger_, "%s", last_error_.c_str());
+                return false;
+            }
+            planner->setRealStartTime(0.0);
+            planningTime_ = planner->getTotalTime();
         }
         ArmKinematics::SolverType ik_tp;
         if (target_point_msg.ik_type == "BFGS")
@@ -104,8 +128,6 @@ namespace arms_controller_common
             RCLCPP_DEBUG(logger_, "IK solver set to AUTO");
         }
         arm_kinematics_->setSolverType(ik_tp);
-        planner->setRealStartTime(0.0);
-        planningTime_ = planner->getTotalTime();
         path_type_ = PathType::LINE;
         if (arm_type_ == "left")
         {
@@ -113,7 +135,7 @@ namespace arms_controller_common
             left_current_joint_pos_ = current_joint_pos;
             right_movel_planner_.reset();
             right_current_joint_pos_.resize(0);
-            left_arm_active_ = true;
+            left_arm_active_ = !hold;
             right_arm_active_ = false;
         }
         else
@@ -123,7 +145,7 @@ namespace arms_controller_common
             left_movel_planner_.reset();
             left_current_joint_pos_.resize(0);
             left_arm_active_ = false;
-            right_arm_active_ = true;
+            right_arm_active_ = !hold;
         }
         return true;
     }
@@ -279,7 +301,7 @@ namespace arms_controller_common
         std::vector<double> left_start(start_joint_pos.begin(), start_joint_pos.begin() + left_count);
         std::vector<double> right_start(start_joint_pos.begin() + left_count, start_joint_pos.end());
 
-        if (!planSingleArmMoveL(left_start, left_msg, period))
+        if (!planLineArm(left_start, left_msg, period, true))
         {
             dual_arm_mode_ = false;
             return false;
@@ -289,7 +311,7 @@ namespace arms_controller_common
         auto left_planner = std::move(left_movel_planner_);
         auto left_joint_pos = left_current_joint_pos_;
 
-        if (!planSingleArmMoveL(right_start, right_msg, period))
+        if (!planLineArm(right_start, right_msg, period, true))
         {
             dual_arm_mode_ = false;
             left_movel_planner_.reset();
@@ -309,8 +331,9 @@ namespace arms_controller_common
         planningTime_ = std::max(left_time, right_time);
         arm_type_ = "both";
         dual_arm_mode_ = true;
-        left_arm_active_ = true;
-        right_arm_active_ = true;
+        left_arm_active_ = left_movel_planner_ != nullptr;
+        right_arm_active_ = right_movel_planner_ != nullptr;
+        // Even a two-sided hold emits one full sample before action completion.
         completed_ = false;
         return true;
     }
@@ -393,11 +416,7 @@ namespace arms_controller_common
     bool CartesianTrajectoryManager::getNextJointPos(std::vector<double>& res)
     {
         last_error_.clear();
-        if (dual_arm_mode_&& path_type_
-
-        ==
-        PathType::LINE
-        )
+        if (dual_arm_mode_ && path_type_ == PathType::LINE)
         {
             std::vector<double> left_res;
             std::vector<double> right_res;
@@ -409,6 +428,10 @@ namespace arms_controller_common
             {
                 return false;
             }
+            if (!left_arm_active_)
+                left_res.assign(left_current_joint_pos_.begin(), left_current_joint_pos_.end());
+            if (!right_arm_active_)
+                right_res.assign(right_current_joint_pos_.begin(), right_current_joint_pos_.end());
             res.clear();
             res.insert(res.end(), left_res.begin(), left_res.end());
             res.insert(res.end(), right_res.begin(), right_res.end());
