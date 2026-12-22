@@ -12,6 +12,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
         "msg/CircleMessage.msg"
         "srv/ExecuteCircle.srv"
         "srv/SetSurfaceTracking.srv"
+        "srv/SetTaskAxisFrame.srv"
         "msg/JointWaypoint.msg"
         "srv/ExecutePath.srv"
         "msg/LinearMessage.msg"

@@ -1,8 +1,9 @@
 # Live COMPLIANCE force status for RViz monitoring / tuning.
-# Axes order: Fx Fy Fz Mx My Mz  (base / teleop frame)
+# Axes order: Fx Fy Fz Mx My Mz  (fixed per-arm task axis frame; default base / teleop frame)
 # task_selection_left/right: 1 = force axis, 0 = position axis (per arm)
 # The legacy task_selection field mirrors the union of both sides;
 # legacy force_setpoint mirrors the left side for old consumers.
+# force_measured_* and force_setpoint_* are expressed in the same task axis frame.
 
 std_msgs/Header header
 
@@ -21,6 +22,8 @@ float64[6] force_measured_right
 bool left_ft_active
 bool right_ft_active
 bool zero_cal_done
+bool left_zero_cal_done
+bool right_zero_cal_done
 float64 force_feedback_sign
 
 # Surface alignment (曲面贴合): torque-driven target-orientation bias.
@@ -40,6 +43,15 @@ float64 align_max
 float64 align_release
 float64[3] align_bias_left
 float64[3] align_bias_right
+
+# Per-arm task axis frame for force/position axes (not alignment frame).
+# task_frame[0]=left, task_frame[1]=right: effective name ("base"/teleop base,
+# "ee" live controlled EE frame, "surface" friction-projected force normal,
+# "quat", or a TF frame). task_quat_* are the configured fixed quaternion
+# [x,y,z,w] relative to base (used when task_frame=="quat").
+string[2] task_frame
+float64[4] task_quat_left
+float64[4] task_quat_right
 
 # Phase-identification telemetry. mode: 0=idle, 1=joint position loop,
 # 2=contact chain (actual displacement -> measured wrench).

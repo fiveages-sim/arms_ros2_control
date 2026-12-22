@@ -201,6 +201,11 @@ private:
     QPushButton* sync_btn_{nullptr};
     QPushButton* zero_wrench_btn_{nullptr};
 
+    // ── 力/位控固定任务轴系（compliance_task_frame_left/right，可选 quat/静态 TF）──
+    std::array<QComboBox*, 2> task_frame_combo_{};
+    std::array<std::array<QDoubleSpinBox*, 4>, 2> task_quat_spin_{};
+    std::vector<std::string> task_frame_options_;
+
     // ── 曲面贴合（力位混合曲面追踪）：力矩驱动的目标姿态偏置外环 ──
     QCheckBox* align_enable_cb_{nullptr};
     QComboBox* control_frame_left_combo_{nullptr};   // compliance_control_frame_left

@@ -35,6 +35,7 @@
 #include <arms_ros2_control_msgs/msg/compliance_path.hpp>
 #include <arms_ros2_control_msgs/srv/set_compliance_path_settings.hpp>
 #include <arms_ros2_control_msgs/srv/set_surface_tracking.hpp>
+#include <arms_ros2_control_msgs/srv/set_task_axis_frame.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
@@ -390,6 +391,7 @@ namespace arms_controller_common
             const std::string& frame_id);
         void setupZeroWrenchService();
         void setupSurfaceTrackingService();
+        void setupTaskAxisFrameService();
 
         // ── 腰部（同一控制器的关节，直接写指令；见 setJointLayout）──
         void setupWaistChannel();
@@ -432,6 +434,21 @@ namespace arms_controller_common
         void refreshAlignControlFrame();
         /** 贴合坐标系切换时清空贴合偏置/积分。 */
         void resetAlignmentFrameState();
+
+        /** 任务轴系（力控/位控轴所在坐标系）：base / ee / quat / 静态 TF。 */
+        bool taskFrameIsBase(int side) const;
+        /** 返回 base ← task 的旋转；只取旋转，不使用原点。 */
+        Eigen::Matrix3d taskFrameRotation(int side) const;
+        /** 界面/遥测显示用的任务轴系名（base / ee / quat / TF frame）。 */
+        std::string effectiveTaskFrame(int side) const;
+        void refreshTaskFrame();
+        /** 连续旋转的任务轴系（ee/surface）把按轴保存的向量状态转换到新轴系。 */
+        void rotateTaskFrameState(int side, const Eigen::Matrix3d& old_to_new);
+        /** 纯反馈曲面控制：用接触力和设定切向移动方向估计法向并更新任务轴系。 */
+        void updateSurfaceTaskFrame(bool is_left, const EndEffectorPose& cur,
+                                    const EndEffectorPose& tgt, double dt);
+        /** 任务轴系切换时清空该臂按轴保存的力/位控状态并重捕获目标。 */
+        void resetTaskFrameState(int side);
 
         bool stampedPoseToBase(const geometry_msgs::msg::PoseStamped& msg,
                                geometry_msgs::msg::Pose& pose_base) const;
@@ -573,7 +590,8 @@ namespace arms_controller_common
         // 如果收到过 left/right_align_cmd 话题（逐周期可调），以话题值为准。
         Eigen::Vector3d align_cmd_{Eigen::Vector3d::Zero()};
         std::mutex align_cmd_mutex_;
-        Eigen::Vector3d align_cmd_stream_{Eigen::Vector3d::Zero()};
+        std::array<Eigen::Vector3d, 2> align_cmd_stream_{
+            Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
         std::array<bool, 2> align_cmd_stream_valid_{{false, false}};
         std::array<rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr, 2>
             align_cmd_subs_;
@@ -595,6 +613,21 @@ namespace arms_controller_common
         Eigen::Matrix3d custom_align_frame_rotation_[2] = {
             Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
         bool custom_align_frame_valid_[2] = {false, false};
+        // 任务轴系（compliance_task_frame_left/right，配合 compliance_task_quat_*）：
+        // 力控/位控的 S、F_des、限位与行程都在该坐标系里解释；只使用旋转，不使用原点。
+        //   "base"/空/与 teleop_base_frame 同名：固定 base 系（默认）；
+        //   "quat"：使用 task_quat_[side] 给出的相对 base 固定四元数 [x,y,z,w]；
+        //   "ee"：实时被控 EE 姿态（纯反馈曲面连续控制：配合贴合外环跟踪曲面法向）；
+        //   "surface"：接触力去摩擦投影得到法向（利用设定切向移动方向）并动态更新轴系；
+        //   其他：静态 TF frame 名（查 base <- frame 的 rotation）。
+        std::array<std::string, 2> task_frame_{{"base", "base"}};
+        std::array<bool, 2> task_frame_changed_{{false, false}};
+        std::array<std::vector<double>, 2> task_quat_{
+            std::vector<double>{0.0, 0.0, 0.0, 1.0},
+            std::vector<double>{0.0, 0.0, 0.0, 1.0}};
+        Eigen::Matrix3d task_frame_rotation_[2] = {
+            Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
+        std::array<bool, 2> surface_frame_ready_{{false, false}};
         double hybrid_force_ki_{2.0};
         double hybrid_force_ki_max_{10.0};
         double hybrid_force_ki_leak_{0.5};        // integral leakage [1/s], anti-windup during drag
@@ -659,7 +692,7 @@ namespace arms_controller_common
         bool zero_cal_enabled_{false};
         bool zero_cal_pending_{false};
         bool zero_cal_running_{false};
-        bool zero_cal_done_{false};
+        std::array<bool, 2> zero_cal_done_{false, false};
         rclcpp::Time zero_cal_start_;
 
         // ── 诊断日志（排查"追踪不到位/下垂"：奇异衰减/关节限位/力轴残差/硬件跟踪间隙）──
@@ -771,6 +804,7 @@ namespace arms_controller_common
         rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr path_viz_pub_;
         rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr zero_wrench_service_;
         rclcpp::Service<arms_ros2_control_msgs::srv::SetSurfaceTracking>::SharedPtr surface_tracking_service_;
+        rclcpp::Service<arms_ros2_control_msgs::srv::SetTaskAxisFrame>::SharedPtr task_axis_frame_service_;
         /// 轨迹设置服务 + 轨迹下发 Action（与 /<arm>_compliance_path 同生命周期）。
         rclcpp::Service<arms_ros2_control_msgs::srv::SetCompliancePathSettings>::SharedPtr
             set_path_settings_service_;

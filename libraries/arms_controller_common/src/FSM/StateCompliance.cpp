@@ -23,6 +23,10 @@ namespace arms_controller_common
         constexpr double kTorqueSetpointLimit = 5.0;  // Nm, per axis
         // 曲面贴合：力小于此值时不做对准（力方向/接触点估计不可靠）。
         constexpr double kAlignMinForce = 1.0;        // N
+        // 纯反馈曲面法向估计：设定切向速度低于此值时不更新（静摩擦方向不可信）。
+        constexpr double kSurfaceMinTangentialSpeed = 0.005;  // m/s
+        // 法向估计的最大旋转速率 [rad/s]，避免反馈噪声/摩擦抖动直接甩动轴系。
+        constexpr double kSurfaceNormalMaxRate = 2.0;
         // 路径回放守卫：目标超前实测超过该距离并持续该时长 → 判定"跟不上"，
         // 停回放（否则目标会一路跑完而机器人卡在原地）。
         constexpr double kPathTrackErrorLimit = 0.02;  // m
@@ -113,6 +117,31 @@ namespace arms_controller_common
                         result.reason = name + (damping
                             ? " must be a finite positive double"
                             : " must be a finite nonnegative double");
+                        return result;
+                    }
+                    continue;
+                }
+                if (name == "compliance_task_quat_left" ||
+                    name == "compliance_task_quat_right")
+                {
+                    if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY ||
+                        parameter.as_double_array().size() != 4 ||
+                        !std::all_of(parameter.as_double_array().begin(),
+                                     parameter.as_double_array().end(),
+                                     [](double value) { return std::isfinite(value); }))
+                    {
+                        result.successful = false;
+                        result.reason = name + " requires four finite doubles [x,y,z,w]";
+                        return result;
+                    }
+                    const auto& quat = parameter.as_double_array();
+                    const double norm = std::sqrt(
+                        quat[0] * quat[0] + quat[1] * quat[1] +
+                        quat[2] * quat[2] + quat[3] * quat[3]);
+                    if (!(norm > 1e-9))
+                    {
+                        result.successful = false;
+                        result.reason = name + " quaternion norm must be > 0";
                         return result;
                     }
                     continue;
@@ -208,6 +237,7 @@ namespace arms_controller_common
         setupWrenchSubscriptions();
         setupZeroWrenchService();
         setupSurfaceTrackingService();
+        setupTaskAxisFrameService();
     }
 
     FSMStateName StateCompliance::checkChange()
@@ -410,6 +440,46 @@ namespace arms_controller_common
             }
         }
         {
+            // 任务轴系（力控/位控轴）：base / ee / quat / 静态 TF；左右臂独立。
+            get_string("compliance_teleop_base_frame", teleop_base_frame_);
+            const std::string base_frame =
+                teleop_base_frame_.empty() ? "base_link" : teleop_base_frame_;
+            const char* frame_params[2] = {
+                "compliance_task_frame_left", "compliance_task_frame_right"};
+            const char* quat_params[2] = {
+                "compliance_task_quat_left", "compliance_task_quat_right"};
+            const std::vector<double> default_quat{0.0, 0.0, 0.0, 1.0};
+            for (int s = 0; s < 2; ++s)
+            {
+                const size_t index = static_cast<size_t>(s);
+                std::string requested = task_frame_[index];
+                get_string(frame_params[s], requested);
+                requested = trimAscii(requested);
+                const std::string lower = lowerAscii(requested);
+                if (requested.empty() || lower == "base" || requested == base_frame)
+                    requested = "base";
+                else if (lower == "quat" || lower == "ee" || lower == "surface")
+                    requested = lower;
+
+                std::vector<double> quat = task_quat_[index];
+                get_array_default(quat_params[s], quat, default_quat);
+                const double norm = std::sqrt(
+                    quat[0] * quat[0] + quat[1] * quat[1] +
+                    quat[2] * quat[2] + quat[3] * quat[3]);
+                if (std::isfinite(norm) && norm > 1e-9)
+                    for (double& value : quat) value /= norm;
+                else
+                    quat = default_quat;
+                if (requested != task_frame_[index])
+                {
+                    task_frame_changed_[index] = true;
+                    surface_frame_ready_[index] = false;
+                }
+                task_frame_[index] = requested;
+                task_quat_[index] = quat;
+            }
+        }
+        {
             // 贴合初始 RPY 可由话题覆盖。
             std::vector<double> cmd{0.0, 0.0, 0.0};
             get_array("compliance_align_cmd_rpy", cmd);
@@ -592,6 +662,8 @@ namespace arms_controller_common
                     }
                 }
             }
+            if (previous != selection && task_frame_[static_cast<size_t>(s)] == "surface")
+                surface_frame_ready_[static_cast<size_t>(s)] = false;
             task_selection_prev_[s] = selection;
         }
     }
@@ -723,6 +795,250 @@ namespace arms_controller_common
                         "alignment bias/integral reset",
                         align_control_frame_[0].c_str(),
                         align_control_frame_[1].c_str());
+        }
+    }
+
+    bool StateCompliance::taskFrameIsBase(int side) const
+    {
+        const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
+        const std::string frame = trimAscii(task_frame_[index]);
+        const std::string lower = lowerAscii(frame);
+        if (frame.empty() || lower == "base") return true;
+        const std::string base =
+            teleop_base_frame_.empty() ? "base_link" : teleop_base_frame_;
+        return frame == base;
+    }
+
+    Eigen::Matrix3d StateCompliance::taskFrameRotation(int side) const
+    {
+        const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
+        return task_frame_rotation_[index];
+    }
+
+    std::string StateCompliance::effectiveTaskFrame(int side) const
+    {
+        const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
+        if (taskFrameIsBase(side))
+            return teleop_base_frame_.empty() ? std::string("base_link")
+                                              : teleop_base_frame_;
+        const std::string frame = trimAscii(task_frame_[index]);
+        const std::string lower = lowerAscii(frame);
+        if (lower == "quat" || lower == "ee" || lower == "surface") return lower;
+        return frame;
+    }
+
+    void StateCompliance::refreshTaskFrame()
+    {
+        const std::string base =
+            teleop_base_frame_.empty() ? "base_link" : teleop_base_frame_;
+        for (int s = 0; s < 2; ++s)
+        {
+            const auto index = static_cast<size_t>(s);
+            const std::string requested = trimAscii(task_frame_[index]);
+            const std::string lower = lowerAscii(requested);
+            const bool surface_mode = lower == "surface";
+            if (surface_mode && surface_frame_ready_[index]) continue;
+            const bool dynamic_ee = lower == "ee" || surface_mode;
+            Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+            bool resolved = true;
+            if (taskFrameIsBase(s))
+            {
+                rotation = Eigen::Matrix3d::Identity();
+            }
+            else if (lower == "quat")
+            {
+                const auto& q = task_quat_[index];
+                const Eigen::Quaterniond quat(q[3], q[0], q[1], q[2]);
+                if (quat.coeffs().allFinite() && quat.norm() > 1e-9)
+                    rotation = quat.normalized().toRotationMatrix();
+            }
+            else if (dynamic_ee)
+            {
+                if (kinematicsAvailable() && arms_[s].joint_count > 0)
+                {
+                    try
+                    {
+                        const RobotState state = makeRobotState(/*measured=*/true);
+                        const EndEffectorPose pose =
+                            kinematics_->computeSingleEndEffectorPose(state, kArmName[s]);
+                        if (pose.rotationMatrix.allFinite())
+                            rotation = pose.rotationMatrix;
+                        else
+                            resolved = false;
+                    }
+                    catch (const std::exception&)
+                    {
+                        resolved = false;
+                    }
+                }
+                else
+                {
+                    resolved = false;
+                }
+            }
+            else if (tf_buffer_)
+            {
+                try
+                {
+                    const auto tf = tf_buffer_->lookupTransform(
+                        base, requested, tf2::TimePointZero);
+                    const auto& q = tf.transform.rotation;
+                    const Eigen::Quaterniond quat(q.w, q.x, q.y, q.z);
+                    if (quat.coeffs().allFinite() && quat.norm() > 1e-9)
+                        rotation = quat.normalized().toRotationMatrix();
+                    else
+                        resolved = false;
+                }
+                catch (const tf2::TransformException& error)
+                {
+                    resolved = false;
+                    if (node_)
+                    {
+                        static rclcpp::Clock kTaskFrameClock(RCL_STEADY_TIME);
+                        RCLCPP_WARN_THROTTLE(
+                            node_->get_logger(), kTaskFrameClock, 5000,
+                            "COMPLIANCE: %s task axis frame TF %s <- %s unavailable (%s); "
+                            "keeping last valid rotation",
+                            kArmName[s], base.c_str(), requested.c_str(), error.what());
+                    }
+                }
+            }
+            else
+            {
+                resolved = false;
+                if (node_)
+                {
+                    static rclcpp::Clock kTaskFrameClock(RCL_STEADY_TIME);
+                    RCLCPP_WARN_THROTTLE(
+                        node_->get_logger(), kTaskFrameClock, 5000,
+                        "COMPLIANCE: task axis frame '%s' (%s) requires TF, "
+                        "but TF buffer is unavailable; keeping last valid rotation",
+                        requested.c_str(), kArmName[s]);
+                }
+            }
+            if (resolved && !rotation.isApprox(task_frame_rotation_[index], 1e-9))
+            {
+                // ee/surface 以及会随机器人运动的 TF frame 都按动态轴系处理：
+                // 只旋转已保存的向量状态，不重置会话/目标；固定 base/quat 变化才重置。
+                const bool dynamic_frame =
+                    dynamic_ee || (!taskFrameIsBase(s) && lower != "quat");
+                if (dynamic_frame)
+                {
+                    rotateTaskFrameState(
+                        s, rotation.transpose() * task_frame_rotation_[index]);
+                }
+                task_frame_rotation_[index] = rotation;
+                if (!dynamic_frame) task_frame_changed_[index] = true;
+            }
+        }
+    }
+
+    void StateCompliance::rotateTaskFrameState(int side,
+                                               const Eigen::Matrix3d& old_to_new)
+    {
+        const auto rotate6 = [&old_to_new](Eigen::Matrix<double, 6, 1>& value)
+        {
+            value.head<3>() = old_to_new * value.head<3>();
+            value.tail<3>() = old_to_new * value.tail<3>();
+        };
+        auto& a = arms_[static_cast<size_t>(side == 0 ? 0 : 1)];
+        rotate6(a.pos_integral);
+        rotate6(a.force_integral);
+        rotate6(a.force_disp);
+        rotate6(a.force_vdisp);
+        rotate6(a.v_des_filt);
+        rotate6(a.v_pos_prev);
+        rotate6(a.v_pos_filt);
+        a.workspace_position_reference =
+            old_to_new * a.workspace_position_reference;
+        a.workspace_rot_travel = old_to_new * a.workspace_rot_travel;
+    }
+
+    void StateCompliance::updateSurfaceTaskFrame(
+        bool is_left, const EndEffectorPose& cur, const EndEffectorPose& tgt, double dt)
+    {
+        const auto& selection = taskSelectionFor(is_left);
+        const Eigen::Vector3d selection_xyz(
+            selection.size() > 0 ? selection[0] : 0.0,
+            selection.size() > 1 ? selection[1] : 0.0,
+            selection.size() > 2 ? selection[2] : 0.0);
+        const int normal_axis = compliance_detail::alignmentNormalAxis(selection_xyz);
+        if (normal_axis < 0) return;
+
+        const int side = is_left ? 0 : 1;
+        const auto index = static_cast<size_t>(side);
+        ArmSide& a = arms_[index];
+        if (!a.force_feedback_valid) return;
+        const Eigen::Vector3d f_eff =
+            force_feedback_sign_ * a.wrench_filt.head<3>();
+        if (!f_eff.allFinite() || f_eff.norm() < kAlignMinForce) return;
+
+        const Eigen::Matrix3d old_R = task_frame_rotation_[index];
+        const Eigen::Vector3d old_normal =
+            old_R.col(static_cast<Eigen::Index>(normal_axis)).normalized();
+
+        // 设定运动方向：优先路径前馈速度，否则用目标位置误差方向。
+        Eigen::Vector3d v_cmd = a.target_twist.head<3>();
+        if (!v_cmd.allFinite() || v_cmd.norm() < kSurfaceMinTangentialSpeed)
+            v_cmd = tgt.position - cur.position;
+        if (!v_cmd.allFinite()) return;
+        const Eigen::Vector3d tangent =
+            v_cmd - old_normal * v_cmd.dot(old_normal);
+        if (tangent.norm() < kSurfaceMinTangentialSpeed) return;
+        const Eigen::Vector3d t_hat = tangent.normalized();
+
+        // 滑动摩擦沿设定切向运动方向；投影掉该方向后剩余分量即法向。
+        const Eigen::Vector3d f_perp = f_eff - t_hat * f_eff.dot(t_hat);
+        if (!f_perp.allFinite() || f_perp.norm() < kAlignMinForce) return;
+        Eigen::Vector3d n_meas = f_perp.normalized();
+        if (n_meas.dot(old_normal) < 0.0) n_meas = -n_meas;
+
+        Eigen::Vector3d axis = old_normal.cross(n_meas);
+        const double sin_angle = axis.norm();
+        if (sin_angle < 1e-9)
+        {
+            // 当前法向已与反馈估计一致：结束 EE 初始化阶段，之后保持/继续反馈更新。
+            surface_frame_ready_[index] = true;
+            return;
+        }
+        const double cos_angle = std::clamp(old_normal.dot(n_meas), -1.0, 1.0);
+        const double angle = std::atan2(sin_angle, cos_angle);
+        const double step = std::min(angle, kSurfaceNormalMaxRate * dt);
+        axis /= sin_angle;
+        const Eigen::Matrix3d new_R =
+            Eigen::AngleAxisd(step, axis).toRotationMatrix() * old_R;
+        rotateTaskFrameState(side, new_R.transpose() * old_R);
+        task_frame_rotation_[index] = new_R;
+        surface_frame_ready_[index] = true;
+    }
+
+    void StateCompliance::resetTaskFrameState(int side)
+    {
+        const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
+        auto& a = arms_[index];
+        a.pos_integral.setZero();
+        a.force_integral.setZero();
+        a.force_disp.setZero();
+        a.force_vdisp.setZero();
+        a.v_des_filt.setZero();
+        a.v_pos_prev.setZero();
+        a.v_pos_filt.setZero();
+        a.force_stall_time.fill(0.0);
+        a.force_axis_stalled.fill(false);
+        a.force_in_contact.fill(false);
+        a.force_disp_pinned.fill(false);
+        a.force_lead_scale.fill(1.0);
+        a.workspace_axis_active.fill(false);
+        a.workspace_rot_travel.setZero();
+        a.workspace_rot_prev_valid = false;
+        a.alignment.reset();
+        pending_retarget_[index] = true;
+        if (node_)
+        {
+            RCLCPP_INFO(node_->get_logger(),
+                        "COMPLIANCE: %s task axis frame changed to '%s'; "
+                        "force/position state reset",
+                        kArmName[side], effectiveTaskFrame(side).c_str());
         }
     }
 
@@ -882,7 +1198,9 @@ namespace arms_controller_common
                     format(a.wrench_bias).c_str(), format(tared).c_str(),
                     format(a.wrench_diag_raw).c_str(), format(a.wrench_diag_gravity).c_str(),
                     format(a.wrench_diag_bias).c_str(), format(a.wrench_diag_output).c_str(),
-                    zero_cal_pending_, zero_cal_running_, zero_cal_done_, a.zero_cal_samples);
+                    zero_cal_pending_, zero_cal_running_,
+                    static_cast<int>(zero_cal_done_[static_cast<size_t>(s)]),
+                    a.zero_cal_samples);
             }
             a.wrench_diag_valid = true;
             a.wrench_diag_gravity_ok = gravity_ok;
@@ -937,6 +1255,85 @@ namespace arms_controller_common
                     response->success = result.successful;
                     response->message = result.successful
                         ? "Surface tracking configured; effective in COMPLIANCE with valid calibrated FT and position-controlled rotation axes"
+                        : result.reason;
+                }
+                catch (const std::exception& exception)
+                {
+                    response->success = false;
+                    response->message = exception.what();
+                }
+            });
+    }
+
+    void StateCompliance::setupTaskAxisFrameService()
+    {
+        if (!node_) return;
+        task_axis_frame_service_ =
+            node_->create_service<arms_ros2_control_msgs::srv::SetTaskAxisFrame>(
+            "set_task_axis_frame",
+            [this](const std::shared_ptr<arms_ros2_control_msgs::srv::SetTaskAxisFrame::Request> request,
+                   std::shared_ptr<arms_ros2_control_msgs::srv::SetTaskAxisFrame::Response> response)
+            {
+                const auto normalize_quat = [](const std::array<double, 4>& q,
+                                               std::vector<double>& out)
+                {
+                    if (!std::all_of(q.begin(), q.end(),
+                                     [](double v) { return std::isfinite(v); }))
+                        return false;
+                    const double norm = std::sqrt(
+                        q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+                    if (!(norm > 1e-9)) return false;
+                    out = {q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm};
+                    return true;
+                };
+                const std::string left = trimAscii(request->left_frame);
+                const std::string right = trimAscii(request->right_frame);
+                std::vector<rclcpp::Parameter> params;
+                const auto append_arm = [&](const std::string& side,
+                                            const std::string& frame,
+                                            const std::array<double, 4>& q,
+                                            std::string& error)
+                {
+                    if (frame.empty()) return true;
+                    const std::string lower = lowerAscii(frame);
+                    if (lower == "quat")
+                    {
+                        std::vector<double> quat;
+                        if (!normalize_quat(q, quat))
+                        {
+                            error = side + "_quat must be finite with norm > 0 (x,y,z,w)";
+                            return false;
+                        }
+                        params.emplace_back(
+                            "compliance_task_frame_" + side, std::string("quat"));
+                        params.emplace_back("compliance_task_quat_" + side, quat);
+                        return true;
+                    }
+                    params.emplace_back("compliance_task_frame_" + side,
+                                        lower == "base" ? std::string("base") : frame);
+                    return true;
+                };
+                std::string error;
+                if (!append_arm("left", left, request->left_quat, error) ||
+                    !append_arm("right", right, request->right_quat, error))
+                {
+                    response->success = false;
+                    response->message = error;
+                    return;
+                }
+                if (params.empty())
+                {
+                    response->success = false;
+                    response->message = "left_frame and right_frame are both empty";
+                    return;
+                }
+                try
+                {
+                    const auto result = node_->set_parameters_atomically(params);
+                    response->success = result.successful;
+                    response->message = result.successful
+                        ? "Task axis frame configured (L='" + left + "', R='" + right +
+                              "'); does not change FSM state"
                         : result.reason;
                 }
                 catch (const std::exception& exception)
@@ -1017,7 +1414,7 @@ namespace arms_controller_common
                             cmd(i) = msg->data[static_cast<size_t>(i)];
                         }
                         std::lock_guard<std::mutex> lk(align_cmd_mutex_);
-                        align_cmd_stream_ = cmd;
+                        align_cmd_stream_[static_cast<size_t>(s)] = cmd;
                         align_cmd_stream_valid_[static_cast<size_t>(s)] = true;
                     });
 
@@ -2061,6 +2458,7 @@ namespace arms_controller_common
         collision_active_rows_ = 0;
 
         // 先重置，再保存新目标，避免目标被清空。
+        surface_frame_ready_.fill(false);
         for (auto& a : arms_)
         {
             a.resetControlState();
@@ -2120,6 +2518,7 @@ namespace arms_controller_common
 
         {
             std::lock_guard<std::mutex> lk(align_cmd_mutex_);
+            align_cmd_stream_ = {Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
             align_cmd_stream_valid_ = {{false, false}};
         }
         setupTeleopSubscriptions();
@@ -2324,7 +2723,7 @@ namespace arms_controller_common
             zero_cal_enabled_ = true;
             zero_cal_pending_ = true;
             zero_cal_running_ = false;
-            zero_cal_done_ = false;
+            zero_cal_done_.fill(false);
             zero_cal_start_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
             measured_joint_vel_max_ = 0.0;
             q_meas_prev_all_.resize(0);
@@ -2361,21 +2760,26 @@ namespace arms_controller_common
             }
         }
 
-        // 零力校准期间仍允许位控遥操作。
-        if (zero_cal_enabled_ && !zero_cal_pending_ && !zero_cal_running_ && !zero_cal_done_ &&
-            (ft_active[0] || ft_active[1]))
+        // 零力校准期间仍允许位控遥操作；按侧判断是否还有未标定的在线 FT。
+        const auto uncalibrated_active = [&]() {
+            return (ft_active[0] && !zero_cal_done_[0]) ||
+                   (ft_active[1] && !zero_cal_done_[1]);
+        };
+        if (zero_cal_enabled_ && !zero_cal_pending_ && !zero_cal_running_ &&
+            uncalibrated_active())
         {
-            for (auto& a : arms_)
+            for (int s = 0; s < 2; ++s)
             {
-                a.zero_cal_sum.fill(0.0);
-                a.zero_cal_samples = 0;
+                if (!ft_active[s] || zero_cal_done_[s]) continue;
+                arms_[s].zero_cal_sum.fill(0.0);
+                arms_[s].zero_cal_samples = 0;
             }
             zero_cal_pending_ = true;
             RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
                                  "COMPLIANCE: FT available but zero-cal not completed — "
                                  "restarting zero-cal, keep arm still");
         }
-        if (zero_cal_pending_ && (ft_active[0] || ft_active[1]))
+        if (zero_cal_pending_ && uncalibrated_active())
         {
             zero_cal_pending_ = false;
             zero_cal_running_ = true;
@@ -2383,7 +2787,7 @@ namespace arms_controller_common
             RCLCPP_INFO(node_->get_logger(),
                         "COMPLIANCE zero_cal started (%.2f s). Keep arm still.", zero_cal_duration_);
         }
-        if (zero_cal_pending_ && !ft_active[0] && !ft_active[1])
+        if (zero_cal_pending_ && !uncalibrated_active())
         {
             if (zero_cal_start_.nanoseconds() == 0)
                 zero_cal_start_ = time;
@@ -2393,7 +2797,7 @@ namespace arms_controller_common
                 // NOT zero_cal_done_: no calibration was performed; it will be
                 // re-armed automatically above once FT becomes available.
                 RCLCPP_WARN(node_->get_logger(),
-                            "COMPLIANCE: no FT within 2 s — calibration waiting; "
+                            "COMPLIANCE: no uncalibrated FT within 2 s — calibration waiting; "
                             "zero-cal starts automatically once FT is available.");
             }
         }
@@ -2405,7 +2809,7 @@ namespace arms_controller_common
             {
                 for (int s = 0; s < 2; ++s)
                 {
-                    if (!ft_active[s]) continue;
+                    if (!ft_active[s] || zero_cal_done_[s]) continue;
                     for (int i = 0; i < 6; ++i)
                         arms_[s].zero_cal_sum[i] += net[s][i];
                     ++arms_[s].zero_cal_samples;
@@ -2415,7 +2819,9 @@ namespace arms_controller_common
             {
                 bool active_side_needs_samples = false;
                 for (int s = 0; s < 2; ++s)
-                    active_side_needs_samples |= ft_active[s] && arms_[s].zero_cal_samples < 10;
+                    active_side_needs_samples |=
+                        ft_active[s] && !zero_cal_done_[s] &&
+                        arms_[s].zero_cal_samples < 10;
                 if (active_side_needs_samples && elapsed < 3.0 * zero_cal_duration_)
                 {
                     RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
@@ -2428,6 +2834,7 @@ namespace arms_controller_common
                     bool any_calibrated = false;
                     for (int s = 0; s < 2; ++s)
                     {
+                        if (zero_cal_done_[s]) continue;
                         if (arms_[s].zero_cal_samples <= 0)
                         {
                             // Sensor present but no still samples: calibration
@@ -2454,16 +2861,16 @@ namespace arms_controller_common
                             kArmName[s], time.seconds(), arms_[s].zero_cal_samples,
                             old_bias[0], old_bias[1], old_bias[2], old_bias[3], old_bias[4], old_bias[5],
                             bias[0], bias[1], bias[2], bias[3], bias[4], bias[5]);
+                        zero_cal_done_[s] = true;
                         any_calibrated = true;
                     }
                     zero_cal_running_ = false;
-                    zero_cal_done_    = any_calibrated && !any_failed;
                     if (any_failed)
                     {
                         RCLCPP_WARN(node_->get_logger(),
                                     "COMPLIANCE zero_cal incomplete — will retry automatically");
                     }
-                    else
+                    else if (any_calibrated)
                     {
                         RCLCPP_INFO(node_->get_logger(),
                                     "COMPLIANCE zero_cal done (%ld samples). "
@@ -2517,10 +2924,17 @@ namespace arms_controller_common
 
     bool StateCompliance::checkAndHandleSelfCollision()
     {
+        if (!collision_guard_enabled_ && !collision_avoid_enabled_) return false;
+        if (!collision_.ready())
+        {
+            stopForWorkspaceViolation(
+                "collision protection enabled but collision model unavailable");
+            return true;
+        }
         if (!collision_guard_enabled_) return false;
 
         // 用本状态自己算的距离（同一套 collisionLinkPairs、指令构型、50 Hz 刷新）。
-        if (!collision_.ready() || !collision_distance_valid_ ||
+        if (!collision_distance_valid_ ||
             collision_min_distance_ > collision_threshold_)
         {
             return false;
@@ -2572,6 +2986,10 @@ namespace arms_controller_common
             if (!pose.position.allFinite() || !pose.rotationMatrix.allFinite())
                 return stopForWorkspaceViolation(std::string(kArmName[s]) + ": invalid measured TCP pose");
 
+            // 力控/位控轴在固定任务轴系中解释；旋转增量也累计到任务轴系。
+            const Eigen::Matrix3d R_t_b = taskFrameRotation(s).transpose();
+            const Eigen::Vector3d pose_position_task = R_t_b * pose.position;
+
             // 累加实测旋转增量，避免跨 ±π 时行程折返。
             if (a.workspace_rot_prev_valid)
             {
@@ -2579,7 +2997,8 @@ namespace arms_controller_common
                 if (dq.coeffs().w() < 0.0) dq.coeffs() *= -1.0;
                 const Eigen::AngleAxisd delta(dq);
                 if (delta.angle() > 1e-12)
-                    a.workspace_rot_travel += delta.angle() * delta.axis();
+                    a.workspace_rot_travel +=
+                        R_t_b * (delta.angle() * delta.axis());
             }
             a.workspace_rot_prev = pose.rotationMatrix;
             a.workspace_rot_prev_valid = true;
@@ -2594,12 +3013,13 @@ namespace arms_controller_common
                     return stopForWorkspaceViolation("force workspace limits must be finite and positive");
                 if (!a.workspace_axis_active[i])
                 {
-                    // 启用沿：平移记参考点，旋转把该轴自己的行程清零（各轴独立起算）。
-                    if (i < 3) a.workspace_position_reference(i) = pose.position(i);
+                    // 启用沿：平移记任务轴系参考坐标，旋转把该轴自己的行程清零。
+                    if (i < 3) a.workspace_position_reference(i) = pose_position_task(i);
                     else a.workspace_rot_travel(i - 3) = 0.0;
                 }
                 double displacement;
-                if (i < 3) displacement = pose.position(i) - a.workspace_position_reference(i);
+                if (i < 3)
+                    displacement = pose_position_task(i) - a.workspace_position_reference(i);
                 else displacement = a.workspace_rot_travel(i - 3);
                 // Check previously active axes before accepting a disable/retarget request.
                 if (!std::isfinite(displacement) || std::abs(displacement) > limit + 1e-9)
@@ -2621,6 +3041,16 @@ namespace arms_controller_common
     {
         if (safety_fault_) return;
         updateParam();
+        refreshTaskFrame();
+        if (task_frame_changed_[0] || task_frame_changed_[1])
+        {
+            for (int s = 0; s < 2; ++s)
+            {
+                if (!task_frame_changed_[static_cast<size_t>(s)]) continue;
+                task_frame_changed_[static_cast<size_t>(s)] = false;
+                resetTaskFrameState(s);
+            }
+        }
         if (align_control_frame_changed_[0] || align_control_frame_changed_[1])
         {
             align_control_frame_changed_.fill(false);
@@ -2873,6 +3303,16 @@ namespace arms_controller_common
                 msg.header.stamp = time;
                 msg.header.frame_id =
                     teleop_base_frame_.empty() ? "base_link" : teleop_base_frame_;
+                const Eigen::Matrix3d R_t_b_left = taskFrameRotation(0).transpose();
+                const Eigen::Matrix3d R_t_b_right = taskFrameRotation(1).transpose();
+                const Eigen::Matrix<double, 6, 1> measured_left_task =
+                    (Eigen::Matrix<double, 6, 1>() <<
+                        R_t_b_left * arms_[0].wrench_filt.head<3>(),
+                        R_t_b_left * arms_[0].wrench_filt.tail<3>()).finished();
+                const Eigen::Matrix<double, 6, 1> measured_right_task =
+                    (Eigen::Matrix<double, 6, 1>() <<
+                        R_t_b_right * arms_[1].wrench_filt.head<3>(),
+                        R_t_b_right * arms_[1].wrench_filt.tail<3>()).finished();
                 for (int i = 0; i < 6; ++i)
                 {
                     const double left_selection =
@@ -2895,13 +3335,22 @@ namespace arms_controller_common
                     msg.task_selection[i] = std::max(left_selection, right_selection);
                     msg.force_setpoint[i] = left_setpoint;
                     msg.force_measured_left[i] =
-                        force_feedback_sign_ * arms_[0].wrench_filt(i);
+                        force_feedback_sign_ * measured_left_task(i);
                     msg.force_measured_right[i] =
-                        force_feedback_sign_ * arms_[1].wrench_filt(i);
+                        force_feedback_sign_ * measured_right_task(i);
+                }
+                for (int s = 0; s < 2; ++s)
+                    msg.task_frame[static_cast<size_t>(s)] = effectiveTaskFrame(s);
+                for (int k = 0; k < 4; ++k)
+                {
+                    msg.task_quat_left[k] = task_quat_[0][static_cast<size_t>(k)];
+                    msg.task_quat_right[k] = task_quat_[1][static_cast<size_t>(k)];
                 }
                 msg.left_ft_active = ft_active[0];
                 msg.right_ft_active = ft_active[1];
-                msg.zero_cal_done = zero_cal_done_;
+                msg.left_zero_cal_done = zero_cal_done_[0];
+                msg.right_zero_cal_done = zero_cal_done_[1];
+                msg.zero_cal_done = zero_cal_done_[0] || zero_cal_done_[1];
                 msg.force_feedback_sign = force_feedback_sign_;
                 msg.force_setpoint_limit = kForceSetpointLimit;
                 msg.torque_setpoint_limit = kTorqueSetpointLimit;
@@ -2997,21 +3446,50 @@ namespace arms_controller_common
         a.measured_prev = cur;
         a.measured_prev_valid = true;
 
-        // wrench EMA：α 按 500 Hz 标定，按实际 dt 折算保持带宽恒定。
+        // wrench EMA 仍保存在 base 系；各轴控制量再转到当前任务轴系。
         const double alpha_wrench = compliance_detail::servoLpfAlpha(wrench_lpf_alpha_, dt);
         a.wrench_filt = alpha_wrench * contact_wrench +
                         (1.0 - alpha_wrench) * a.wrench_filt;
+
+        const int task_side = is_left ? 0 : 1;
+        if (lowerAscii(trimAscii(task_frame_[static_cast<size_t>(task_side)])) == "surface")
+            updateSurfaceTaskFrame(is_left, cur, tgt, dt);
+
+        // 力控/位控轴在该侧任务轴系中解释；IK/雅可比/碰撞仍在 base 系。
+        const Eigen::Matrix3d R_b_t = taskFrameRotation(task_side);
+        const Eigen::Matrix3d R_t_b = R_b_t.transpose();
+        const auto to_task_frame = [&R_t_b](const Eigen::Matrix<double, 6, 1>& v)
+        {
+            Eigen::Matrix<double, 6, 1> out;
+            out.head<3>() = R_t_b * v.head<3>();
+            out.tail<3>() = R_t_b * v.tail<3>();
+            return out;
+        };
+        const auto to_base_frame = [&R_b_t](const Eigen::Matrix<double, 6, 1>& v)
+        {
+            Eigen::Matrix<double, 6, 1> out;
+            out.head<3>() = R_b_t * v.head<3>();
+            out.tail<3>() = R_b_t * v.tail<3>();
+            return out;
+        };
+        const Eigen::Matrix<double, 6, 1> wrench_task =
+            to_task_frame(a.wrench_filt);
+        const Eigen::Matrix<double, 6, 1> measured_velocity_task =
+            to_task_frame(a.measured_velocity);
+        const Eigen::Matrix<double, 6, 1> target_twist_task =
+            to_task_frame(a.target_twist);
 
         // 贴合外环只偏置目标姿态，由旋转位控轴跟踪。
         const int align_side = is_left ? 0 : 1;
         const Eigen::Matrix3d R_b_a =
             alignFrameRotation(align_side, cur.rotationMatrix);
         const Eigen::Matrix3d R_a_b = R_b_a.transpose();
+        const Eigen::Matrix3d R_a_t = R_a_b * R_b_t;
         Eigen::Vector3d align_cmd = align_cmd_;
         {
             const size_t side = is_left ? 0 : 1;
             std::lock_guard<std::mutex> lk(align_cmd_mutex_);
-            if (align_cmd_stream_valid_[side]) align_cmd = align_cmd_stream_;
+            if (align_cmd_stream_valid_[side]) align_cmd = align_cmd_stream_[side];
         }
         Eigen::Matrix3d R_pose_target = tgt.rotationMatrix;
         if (align_cmd.squaredNorm() > 1e-12)
@@ -3039,37 +3517,39 @@ namespace arms_controller_common
         if (align_enabled_)
         {
             const int normal_axis = compliance_detail::alignmentNormalAxis(Eigen::Vector3d(S(0), S(1), S(2)));
-            // S 轴仍在 base 系（力控固定 base）；换算到贴合坐标系后，偏置/积分
-            // 只需去掉沿该法向的分量（贴合坐标系与 base 不同轴时用向量投影）。
+            // S 轴在固定任务轴系中解释；换算到贴合坐标系后，偏置/积分
+            // 只需去掉沿该法向的分量（两坐标系不同轴时用向量投影）。
             Eigen::Vector3d normal_align = Eigen::Vector3d::Zero();
             if (normal_axis >= 0)
-                normal_align = R_a_b * Eigen::Vector3d::Unit(
+                normal_align = R_a_t * Eigen::Vector3d::Unit(
                     static_cast<Eigen::Index>(normal_axis));
             // Constrain stored state too: switching force axes must not retain
             // a previous bias or integral around the newly selected normal.
             compliance_detail::constrainAlignmentPerpendicular(a.alignment.bias, normal_align);
             compliance_detail::constrainAlignmentPerpendicular(a.alignment.integral, normal_align);
             const double normal_force = normal_axis >= 0
-                ? std::abs(a.wrench_filt(normal_axis)) : 0.0;
-            if (!(zero_cal_done_ && ft_active) || normal_force < kAlignMinForce)
+                ? std::abs(wrench_task(normal_axis)) : 0.0;
+            if (!(zero_cal_done_[static_cast<size_t>(is_left ? 0 : 1)] && ft_active) ||
+                normal_force < kAlignMinForce)
             {
                 // 未标定/无接触：偏置按回中速率衰减（弹簧卸力后自然回位）。
                 a.alignment.release(align_release_, dt);
             }
             else
             {
-                // 力矩误差先在 base 系计算（M_des 是固定 base 系下的力控设定），
+                // 力矩误差在任务轴系中计算（M_des 也是任务轴系设定），
                 // 再转到贴合坐标系积分轴角偏置。
-                Eigen::Vector3d torque_err_base = Eigen::Vector3d::Zero();
+                Eigen::Vector3d torque_err_task = Eigen::Vector3d::Zero();
                 const auto& setpoint = forceSetpointFor(is_left);
                 for (int k = 0; k < 3; ++k)
                 {
                     const int i = k + 3;
                     const double M_des = i < static_cast<int>(setpoint.size())
                                              ? setpoint[i] : 0.0;
-                    torque_err_base(k) = M_des - force_feedback_sign_ * a.wrench_filt(i);
+                    torque_err_task(k) =
+                        M_des - force_feedback_sign_ * wrench_task(i);
                 }
-                const Eigen::Vector3d torque_err_align = R_a_b * torque_err_base;
+                const Eigen::Vector3d torque_err_align = R_a_t * torque_err_task;
                 Eigen::Vector3d w_align = Eigen::Vector3d::Zero();
                 for (int k = 0; k < 3; ++k)
                 {
@@ -3114,21 +3594,23 @@ namespace arms_controller_common
         if (J.rows() < 6 || J.cols() != static_cast<Eigen::Index>(nq) || !J.allFinite())
             return;
 
-        // 用上一拍关节指令速度估计末端速度。
+        // 用上一拍关节指令速度估计末端速度（base 系；控制轴再转任务轴系）。
         Eigen::Matrix<double, 6, 1> v_ee_fb = Eigen::Matrix<double, 6, 1>::Zero();
         if (a.qdot_prev.size() == static_cast<Eigen::Index>(nq) &&
             a.qdot_prev.allFinite())
         {
             v_ee_fb = J * a.qdot_prev;
         }
+        const Eigen::Matrix<double, 6, 1> v_ee_fb_task =
+            to_task_frame(v_ee_fb);
 
 
         Eigen::Matrix<double, 6, 1> v_des = Eigen::Matrix<double, 6, 1>::Zero();
 
-        // Position axes: v = K/(1+D)·Δx + I
+        // Position axes: v = K/(1+D)·Δx + I（全部在固定任务轴系中）
         {
             const double ki_dt = hybrid_pos_ki_ * dt;
-            const Eigen::Vector3d dp = tgt.position - cur.position;
+            const Eigen::Vector3d dp = R_t_b * (tgt.position - cur.position);
             if (diag_due) { diag_err[0]=dp(0); diag_err[1]=dp(1); diag_err[2]=dp(2); }
             for (int i = 0; i < 3; ++i) {
                 if (S(i) > 0.5) continue;
@@ -3143,23 +3625,24 @@ namespace arms_controller_common
                 const double vmax_i = i < static_cast<int>(hybrid_cart_vmax_.size())
                                           ? hybrid_cart_vmax_[i] : 0.05;
                 const double fade = std::clamp(
-                    std::abs(v_ee_fb(i)) / std::max(vmax_i / 3.0, 1e-3), 0.0, 1.0);
+                    std::abs(v_ee_fb_task(i)) / std::max(vmax_i / 3.0, 1e-3), 0.0, 1.0);
                 const double gain = servo_guard_enabled_ ? std::min(K / (1.0 + D), servoOuterRate()) : K / (1.0 + D);
                 // 目标速度前馈：路径回放时由 PathPlan 解析给出（切向 × 弧长速度）。
                 // 开环项，不改变闭环极点；恒速段把 v/K 的跟随滞后直接消掉。
-                const double v_p = a.target_twist(i) + gain * dp(i) + a.pos_integral(i);
-                const double damp = hybrid_pos_vel_damping_ * fade * v_ee_fb(i);
+                const double v_p = target_twist_task(i) + gain * dp(i) + a.pos_integral(i);
+                const double damp = hybrid_pos_vel_damping_ * fade * v_ee_fb_task(i);
                 v_des(i) = (v_p * damp > 0.0)
                     ? v_p - std::clamp(damp, -std::abs(v_p), std::abs(v_p))
                     : v_p;
             }
 
-            // 用 AngleAxis 计算姿态误差。
+            // 用 AngleAxis 计算姿态误差，并转到固定任务轴系。
             Eigen::Quaterniond q_err(tgt.rotationMatrix * R_cur_for_rot.transpose());
             if (q_err.coeffs().w() < 0.0) q_err.coeffs() *= -1.0;
             const Eigen::AngleAxisd aa_err(q_err);
             Eigen::Vector3d rotvec = Eigen::Vector3d::Zero();
             if (aa_err.angle() > 1e-9) rotvec = aa_err.angle() * aa_err.axis();
+            rotvec = R_t_b * rotvec;
             if (diag_due) { diag_err[3]=rotvec(0); diag_err[4]=rotvec(1); diag_err[5]=rotvec(2); }
             for (int i = 0; i < 3; ++i) {
                 if (S(i+3) > 0.5) continue;
@@ -3174,10 +3657,10 @@ namespace arms_controller_common
                 const double vmax_i = i+3 < static_cast<int>(hybrid_cart_vmax_.size())
                                           ? hybrid_cart_vmax_[i+3] : 0.3;
                 const double fade = std::clamp(
-                    std::abs(v_ee_fb(i+3)) / std::max(vmax_i / 6.0, 1e-3), 0.0, 1.0);
+                    std::abs(v_ee_fb_task(i+3)) / std::max(vmax_i / 6.0, 1e-3), 0.0, 1.0);
                 const double gain = servo_guard_enabled_ ? std::min(K / (1.0 + D), servoOuterRate()) : K / (1.0 + D);
-                const double v_p = a.target_twist(i + 3) + gain * rotvec(i) + a.pos_integral(i + 3);
-                const double damp = hybrid_pos_vel_damping_ * fade * v_ee_fb(i+3);
+                const double v_p = target_twist_task(i + 3) + gain * rotvec(i) + a.pos_integral(i + 3);
+                const double damp = hybrid_pos_vel_damping_ * fade * v_ee_fb_task(i+3);
                 v_des(i+3) = (v_p * damp > 0.0)
                     ? v_p - std::clamp(damp, -std::abs(v_p), std::abs(v_p))
                     : v_p;
@@ -3186,7 +3669,8 @@ namespace arms_controller_common
 
         // Force axes: v = (F_err + I) / D
         {
-            const bool ft_ok = zero_cal_done_ && ft_active;
+            const bool ft_ok =
+                zero_cal_done_[static_cast<size_t>(is_left ? 0 : 1)] && ft_active;
             a.force_feedback_valid = ft_ok;
             for (int i = 0; i < 6; ++i) {
                 if (S(i) < 0.5) {
@@ -3205,7 +3689,7 @@ namespace arms_controller_common
                 const auto& setpoint = forceSetpointFor(is_left);
                 const double F_des = i < static_cast<int>(setpoint.size())
                                          ? setpoint[i] : 0.0;
-                const double f_err = F_des - force_feedback_sign_ * a.wrench_filt(i);
+                const double f_err = F_des - force_feedback_sign_ * wrench_task(i);
                 const double configured_D = i < static_cast<int>(hybrid_force_damping_.size())
                                      ? hybrid_force_damping_[i] : (i < 3 ? 2000.0 : 100.0);
                 const double D = servo_guard_enabled_
@@ -3223,7 +3707,7 @@ namespace arms_controller_common
                 bool in_contact = true;
                 if (hybrid_force_contact_eps_ > 0.0)
                 {
-                    const double f_mag = std::abs(a.wrench_filt(i));
+                    const double f_mag = std::abs(wrench_task(i));
                     in_contact = a.force_in_contact[i]
                                      ? f_mag > 0.6 * hybrid_force_contact_eps_
                                      : f_mag > hybrid_force_contact_eps_;
@@ -3278,7 +3762,8 @@ namespace arms_controller_common
                     a.force_integral(i) *= std::max(0.0, 1.0 - hybrid_force_ki_leak_ * dt);
                     // 接触可能阻止瞬时运动，允许累积行程证明响应。
                     const double req = a.v_des_filt(i);
-                    const double achieved = servo_guard_enabled_ ? a.measured_velocity(i) : v_ee_fb(i);
+                    const double achieved = servo_guard_enabled_
+                        ? measured_velocity_task(i) : v_ee_fb_task(i);
                     const bool velocity_realized = std::abs(req) < 1e-6 ||
                         (req * achieved > 0.0 && std::abs(achieved) > 0.3 * std::abs(req));
                     const bool travel_realized =
@@ -3320,8 +3805,8 @@ namespace arms_controller_common
                     const double vmax_i = i < static_cast<int>(force_vmax_.size())
                                               ? force_vmax_[i] : 0.03;
                     const double fade = std::clamp(
-                        std::abs(v_ee_fb(i)) / std::max(vmax_i / 3.0, 1e-3), 0.0, 1.0);
-                    const double damp = hybrid_force_vel_damping_ * fade * v_ee_fb(i);
+                        std::abs(v_ee_fb_task(i)) / std::max(vmax_i / 3.0, 1e-3), 0.0, 1.0);
+                    const double damp = hybrid_force_vel_damping_ * fade * v_ee_fb_task(i);
                     if (v_des(i) * damp > 0.0)
                         v_des(i) -= std::copysign(
                             std::min(std::abs(damp), std::abs(v_des(i))), v_des(i));
@@ -3482,12 +3967,16 @@ namespace arms_controller_common
         // 逆解前逐轴限制力控领先量，减少对位控轴的影响。
         if (servo_guard_enabled_)
         {
+            const Eigen::Matrix<double, 6, 1> command_lead_task =
+                a.command_lead.allFinite()
+                    ? to_task_frame(a.command_lead)
+                    : Eigen::Matrix<double, 6, 1>::Zero();
             for (int i = 0; i < 6; ++i)
             {
                 if (S(i) < 0.5) { a.force_lead_scale[i] = 1.0; continue; }
 
                 const double limit = servo_max_lead_[i];
-                const double lead = a.command_lead.allFinite() ? a.command_lead(i) : 0.0;
+                const double lead = command_lead_task(i);
                 const double step = v_des(i) * dt;
                 const double predicted = lead + step;
 
@@ -3566,6 +4055,9 @@ namespace arms_controller_common
                 }
             }
         }
+
+        // 以上控制律全部在固定任务轴系中完成；送 IK 前旋回 base 系。
+        v_des = to_base_frame(v_des);
 
         // 保存本臂的解算输入：jointWaistSolveActive() 时由 solveJointAndFinalize()
         // 统一求解（腰部与双臂在同一组变量里），否则在这里就地求解。
@@ -3665,6 +4157,14 @@ namespace arms_controller_common
         auto S = [this, is_left](int i) -> double {
             const auto& selection = taskSelectionFor(is_left);
             return i < static_cast<int>(selection.size()) ? selection[i] : 0.0;
+        };
+        const Eigen::Matrix3d R_t_b = taskFrameRotation(is_left ? 0 : 1).transpose();
+        const auto to_task6 = [&R_t_b](const Eigen::Matrix<double, 6, 1>& v)
+        {
+            Eigen::Matrix<double, 6, 1> out;
+            out.head<3>() = R_t_b * v.head<3>();
+            out.tail<3>() = R_t_b * v.tail<3>();
+            return out;
         };
         // 收尾会就地修正 qdot（限位逃逸、盒钳制），所以用副本。
         Eigen::VectorXd qdot = qdot_in;
@@ -3773,13 +4273,15 @@ namespace arms_controller_common
 
         // 不可达时只记录诊断，保留关节指令。
         {
-            const Eigen::Matrix<double, 6, 1> v_res = v_des - J * qdot;
+            const Eigen::Matrix<double, 6, 1> v_des_task = to_task6(v_des);
+            const Eigen::Matrix<double, 6, 1> v_res_task =
+                to_task6(v_des - J * qdot);
             double num = 0.0, den = 0.0;
             for (int i = 0; i < 6; ++i)
             {
                 if (S(i) >= 0.5) continue;
-                num += v_res(i) * v_res(i);
-                den += v_des(i) * v_des(i);
+                num += v_res_task(i) * v_res_task(i);
+                den += v_des_task(i) * v_des_task(i);
             }
             const bool stalled = den > 1e-4 && std::sqrt(num / den) > 0.9;
             if (stalled && node_)
@@ -3832,7 +4334,8 @@ namespace arms_controller_common
                             "%s%.3f", k ? " " : "", uv(k));
                 }
                 const Eigen::Matrix<double, 6, 1> v_ach = J * qdot;
-                RCLCPP_WARN(node_->get_logger(),
+                static rclcpp::Clock kStallSnapshotClock(RCL_STEADY_TIME);
+                RCLCPP_WARN_THROTTLE(node_->get_logger(), kStallSnapshotClock, 5000,
                     "COMPLIANCE stall snapshot %s:\n"
                     "  q_meas/q_cmd=[%s]\n"
                     "  bounds: %s\n"
@@ -3953,23 +4456,29 @@ namespace arms_controller_common
             // 误差/达成速度只对位控轴有意义：力控轴不追踪位置，显示 --。
             const Eigen::Matrix<double, 6, 1> v_ach = J * qdot;
             const Eigen::Matrix<double, 6, 1> v_ach_solved = J * qdot_solved;
-            const double align_solved = v_des.dot(v_ach_solved);
-            const double align_final = v_des.dot(v_ach);
+            const Eigen::Matrix<double, 6, 1> v_des_task = to_task6(v_des);
+            const Eigen::Matrix<double, 6, 1> v_ach_task = to_task6(v_ach);
+            const Eigen::Matrix<double, 6, 1> v_ach_solved_task =
+                to_task6(v_ach_solved);
+            const double align_solved = v_des_task.dot(v_ach_solved_task);
+            const double align_final = v_des_task.dot(v_ach_task);
             double position_align = 0.0;
             for (int i = 0; i < 6; ++i)
-                if (S(i) < 0.5) position_align += v_des(i) * v_ach(i);
+                if (S(i) < 0.5) position_align += v_des_task(i) * v_ach_task(i);
             const double post_clip = (qdot - qdot_solved).lpNorm<Eigen::Infinity>();
             // 不可达残差（位控轴）：v_des 与可达成速度的差，持续大 = 顶在
             // 可达边界、停在最近可达点。
             double diag_res = 0.0;
             for (int i = 0; i < 6; ++i)
-                if (S(i) < 0.5) diag_res += (v_des(i) - v_ach(i)) * (v_des(i) - v_ach(i));
+                if (S(i) < 0.5)
+                    diag_res += (v_des_task(i) - v_ach_task(i)) *
+                                (v_des_task(i) - v_ach_task(i));
             diag_res = std::sqrt(diag_res);
             char e[6][12], va[6][12], fd[6][26];
             for (int i = 0; i < 6; ++i)
             {
-                // vach 包含力控轴的逆解结果。
-                std::snprintf(va[i], sizeof(va[i]), "%+.3f", v_ach(i));
+                // vach 包含力控轴的逆解结果（任务轴系）。
+                std::snprintf(va[i], sizeof(va[i]), "%+.3f", v_ach_task(i));
                 if (S(i) >= 0.5)
                 {
                     std::snprintf(e[i], sizeof(e[i]), "--");
@@ -4026,7 +4535,8 @@ namespace arms_controller_common
                 "fdisp=[%s %s %s %s %s %s] align=[%.4f %.4f %.4f]",
                 kArmName[is_left ? 0 : 1],
                 e[0], e[1], e[2], e[3], e[4], e[5],
-                v_des(0), v_des(1), v_des(2), v_des(3), v_des(4), v_des(5),
+                v_des_task(0), v_des_task(1), v_des_task(2),
+                v_des_task(3), v_des_task(4), v_des_task(5),
                 va[0], va[1], va[2], va[3], va[4], va[5], diag_res, diag_flead, fdbg,
                 qdot.norm(), diag_limit_escape, diag_limit_escape_scale,
                 sigma_min, diag_kkt,
@@ -4451,7 +4961,14 @@ namespace arms_controller_common
         const RobotState measured_state = makeRobotState(true);
         const RobotState before_state = commandRobotState(previous);
         EndEffectorPose measured[2], before[2], after[2];
-        Vec6 lead[2], increment[2];
+        Vec6 lead[2], increment[2], lead_task[2];
+        const auto to_task_frame = [](const Eigen::Matrix3d& R_t_b, const Vec6& v)
+        {
+            Vec6 out;
+            out.head<3>() = R_t_b * v.head<3>();
+            out.tail<3>() = R_t_b * v.tail<3>();
+            return out;
+        };
         double scale = 1.0;
         try
         {
@@ -4463,6 +4980,7 @@ namespace arms_controller_common
                 lead[s] = difference(before[s], measured[s]);
                 if (!lead[s].allFinite())
                     return stopForWorkspaceViolation("invalid servo tracking error");
+                lead_task[s] = to_task_frame(taskFrameRotation(s).transpose(), lead[s]);
             }
             // 腰与手臂共用缩放比例。
             for (int attempt = 0; attempt < 10; ++attempt)
@@ -4479,6 +4997,9 @@ namespace arms_controller_common
                     increment[s] = difference(after[s], before[s]);
                     if (!next_lead.allFinite() || !increment[s].allFinite())
                         return stopForWorkspaceViolation("invalid guarded command FK");
+                    const Eigen::Matrix3d R_t_b = taskFrameRotation(s).transpose();
+                    const Vec6 next_lead_task = to_task_frame(R_t_b, next_lead);
+                    const Vec6 increment_task = to_task_frame(R_t_b, increment[s]);
                     const auto& selection = task_selection_[s];
                     for (int i = 0; i < 6; ++i)
                     {
@@ -4486,16 +5007,16 @@ namespace arms_controller_common
                             selection[i] < 0.5) continue;
                         // 跳过无反馈轴，避免共享缩放冻结另一臂。
                         if (!arms_[s].force_feedback_valid) continue;
-                        const double delta = next_lead(i) - lead[s](i);
+                        const double delta = next_lead_task(i) - lead_task[s](i);
                         const double guard_lead = servo_max_lead_[i] * kFallbackLeadFactor;
-                        const double lo = std::min(-guard_lead, lead[s](i));
-                        const double hi = std::max(guard_lead, lead[s](i));
-                        if (next_lead(i) < lo - 1e-10 || next_lead(i) > hi + 1e-10)
+                        const double lo = std::min(-guard_lead, lead_task[s](i));
+                        const double hi = std::max(guard_lead, lead_task[s](i));
+                        if (next_lead_task(i) < lo - 1e-10 || next_lead_task(i) > hi + 1e-10)
                             reduction = std::min(reduction, compliance_detail::commandLeadScale(
-                                lead[s](i), delta, guard_lead));
+                                lead_task[s](i), delta, guard_lead));
                         const double travel_limit = i < 3 ? hybrid_force_xmax_lin_ : hybrid_force_xmax_ang_;
                         reduction = std::min(reduction, compliance_detail::commandLeadScale(
-                            arms_[s].force_vdisp(i), increment[s](i), travel_limit));
+                            arms_[s].force_vdisp(i), increment_task(i), travel_limit));
                     }
                 }
                 if (reduction >= 1.0 - 1e-9) break;
@@ -4519,15 +5040,17 @@ namespace arms_controller_common
             a.qdot_prev.resize(static_cast<Eigen::Index>(a.joint_count));
             for (size_t j = 0; j < a.joint_count; ++j)
                 a.qdot_prev(static_cast<Eigen::Index>(j)) = (hold_positions_[offset+j] - previous[offset+j]) / dt;
+            const Vec6 increment_task = to_task_frame(
+                taskFrameRotation(s).transpose(), increment[s]);
             const auto& selection = task_selection_[s];
             for (int i = 0; i < 6; ++i)
             {
                 if (i >= static_cast<int>(selection.size()) ||
                     selection[i] < 0.5) continue;
-                a.force_vdisp(i) += increment[s](i);
+                a.force_vdisp(i) += increment_task(i);
                 if (a.servo_limited)
                 {
-                    a.v_des_filt(i) = increment[s](i) / dt;
+                    a.v_des_filt(i) = increment_task(i) / dt;
                     a.force_integral(i) *= std::max(0.0, 1.0 - hybrid_force_ki_leak_ * dt);
                 }
             }
@@ -5090,8 +5613,9 @@ namespace arms_controller_common
                                              1.5 * ramp_lag});
         auto commitTarget = [&](bool guard) -> void {
             ++a.target_updates;
-            // 只统计位控轴的跟踪误差。
-            Eigen::Vector3d delta = a.target.position - current.position;
+            const Eigen::Matrix3d R_t_b = taskFrameRotation(is_left ? 0 : 1).transpose();
+            // 只统计位控轴的跟踪误差（固定任务轴系）。
+            Eigen::Vector3d delta = R_t_b * (a.target.position - current.position);
             int counted = 0;
             const auto& selection = taskSelectionFor(is_left);
             for (int i = 0; i < 3; ++i)
@@ -5122,11 +5646,11 @@ namespace arms_controller_common
             // 手臂**在动**就不算跟不上：超前量不随时间发散，闭环迟早收敛。
             // 这一条专门消掉"我本来就有误差"被误判成"走不到"的情况。
             {
-                const double v_cmd = a.target_twist.head<3>().norm();
+                const double v_cmd = (R_t_b * a.target_twist.head<3>()).norm();
                 double v_act = 0.0;
                 if (a.measured_prev_valid && a.measured_velocity.allFinite())
                 {
-                    Eigen::Vector3d va = a.measured_velocity.head<3>();
+                    Eigen::Vector3d va = R_t_b * a.measured_velocity.head<3>();
                     const auto& selection = taskSelectionFor(is_left);
                     for (int i = 0; i < 3; ++i)
                         if (i < static_cast<int>(selection.size()) &&

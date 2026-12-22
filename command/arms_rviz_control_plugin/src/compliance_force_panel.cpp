@@ -667,7 +667,65 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         auto add_side_table = [&](int side)
         {
             auto* page = new QWidget(force_side_stack_);
-            auto* grid = new QGridLayout(page);
+            auto* page_layout = new QVBoxLayout(page);
+            page_layout->setContentsMargins(0, 0, 0, 0);
+            page_layout->setSpacing(3);
+
+            // 固定任务轴系：力控/位控轴所在坐标系（base / quat / 静态 TF）。
+            auto* task_row = new QHBoxLayout();
+            task_row->setSpacing(6);
+            auto* task_label = new QLabel("力控轴系", page);
+            task_label->setToolTip(
+                "compliance_task_frame_left/right：力控/位控轴所在坐标系。\n"
+                "base = base/teleop 系；ee = 实时 EE；\n"
+                "surface = 接触力去切向摩擦投影得到曲面法向（纯反馈连续曲面控制）；\n"
+                "quat = 下方四元数；其他 = 静态 TF frame（只取旋转，不使用原点）。");
+            task_row->addWidget(task_label);
+            auto* task_combo = new QComboBox(page);
+            task_combo->setEditable(false);
+            task_combo->setInsertPolicy(QComboBox::NoInsert);
+            task_combo->setMaxVisibleItems(20);
+            task_combo->setMinimumWidth(120);
+            task_combo->setToolTip(
+                "compliance_task_frame_left/right：力控/位控轴所在坐标系。\n"
+                "base = base/teleop 系；ee = 实时 EE；\n"
+                "surface = 接触力去掉设定切向移动方向的摩擦分量后估计曲面法向；\n"
+                "quat = 使用下方四元数（相对 base）；或选择静态 TF frame（只取旋转，不使用原点）。\n"
+                "力控轴的 S、F_des、限位与行程都在此坐标系中解释；\n"
+                "需要斜面法向轴控时，把轴系转到斜面法向并勾选对应轴即可。");
+            connect(task_combo, &QComboBox::currentTextChanged, this,
+                    [this](const QString&) { onUserEdited(); });
+            task_frame_combo_[side] = task_combo;
+            task_row->addWidget(task_combo, 1);
+            page_layout->addLayout(task_row);
+
+            auto* quat_row = new QHBoxLayout();
+            quat_row->setSpacing(4);
+            quat_row->addWidget(new QLabel("四元数", page));
+            const char* quat_names[4] = {"x", "y", "z", "w"};
+            for (int k = 0; k < 4; ++k)
+            {
+                auto* spin = new QDoubleSpinBox(page);
+                spin->setDecimals(4);
+                spin->setRange(-1.0, 1.0);
+                spin->setSingleStep(0.05);
+                spin->setPrefix(QString("%1 ").arg(quat_names[k]));
+                spin->setValue(k == 3 ? 1.0 : 0.0);
+                spin->setMinimumWidth(minTextWidth(
+                    monoUiFont(), QString::fromUtf8("x -1.0000"), 44));
+                spin->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+                spin->setToolTip(
+                    "compliance_task_quat_left/right：相对 base 的固定四元数 [x,y,z,w]，\n"
+                    "内部归一化；仅轴系选 quat 时生效。");
+                setMonoFont(spin);
+                connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+                        this, &ComplianceForcePanel::onUserEdited);
+                task_quat_spin_[side][k] = spin;
+                quat_row->addWidget(spin);
+            }
+            page_layout->addLayout(quat_row);
+
+            auto* grid = new QGridLayout();
             grid->setHorizontalSpacing(10);
             grid->setVerticalSpacing(2);
             grid->setContentsMargins(0, 0, 0, 0);
@@ -724,7 +782,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                     label->setToolTip(tip);
                     return label;
                 };
-                meas_label_[side][i] = make_value_label("该臂实测");
+                meas_label_[side][i] = make_value_label("该臂实测（当前任务轴系）");
                 err_label_[side][i] = make_value_label(
                     "该臂 F_des − F_meas；仅力控轴有意义（位控轴或无 FT 时灰显）");
 
@@ -741,6 +799,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                         QOverload<double>::of(&QDoubleSpinBox::valueChanged),
                         this, &ComplianceForcePanel::onUserEdited);
             }
+            page_layout->addLayout(grid);
             force_side_stack_->addWidget(page);
         };
         add_side_table(0);
@@ -1521,9 +1580,14 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         const QString ft = QString("FT L=%1 R=%2")
                                .arg(msg->left_ft_active ? "on" : "off")
                                .arg(msg->right_ft_active ? "on" : "off");
-        QString text = QString("%1  |  zero=%2")
+        const QString zero_left = !msg->left_ft_active ? "n/a"
+            : (msg->left_zero_cal_done ? "done" : "pending");
+        const QString zero_right = !msg->right_ft_active ? "n/a"
+            : (msg->right_zero_cal_done ? "done" : "pending");
+        QString text = QString("%1  |  zero L=%2 R=%3")
                            .arg(ft)
-                           .arg(msg->zero_cal_done ? "done" : "pending");
+                           .arg(zero_left)
+                           .arg(zero_right);
         if (msg->identification_active)
         {
             const QString channel = msg->identification_mode == 1
@@ -1546,8 +1610,12 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         applyStateBadge(state_badge_, true);
         telemetry_label_->setText(text);
         frame_label_->setText(
-            QString("base: %1   frame L/R: %2 / %3   sign=%4")
+            QString("base: %1   axis L/R: %2 / %3   align L/R: %4 / %5   sign=%6")
                 .arg(QString::fromStdString(msg->header.frame_id))
+                .arg(QString::fromStdString(msg->task_frame[0].empty()
+                                                ? "base" : msg->task_frame[0]))
+                .arg(QString::fromStdString(msg->task_frame[1].empty()
+                                                ? "base" : msg->task_frame[1]))
                 .arg(QString::fromStdString(msg->control_frame[0].empty()
                                                 ? "ee" : msg->control_frame[0]))
                 .arg(QString::fromStdString(msg->control_frame[1].empty()
@@ -1773,6 +1841,51 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             update(control_frame_right_combo_);
         }
 
+        // 任务轴系下拉：TF/base 列表 + 专用 "ee"（实时 EE）/ "surface" / "quat"。
+        {
+            std::vector<std::string> task_frames = frames;
+            task_frames.push_back("ee");
+            task_frames.push_back("surface");
+            task_frames.push_back("quat");
+            const auto append_task_current = [&task_frames](QComboBox* combo)
+            {
+                if (!combo) return;
+                const QString current = combo->currentText().trimmed();
+                if (!current.isEmpty()) task_frames.push_back(current.toStdString());
+            };
+            append_task_current(task_frame_combo_[0]);
+            append_task_current(task_frame_combo_[1]);
+            std::sort(task_frames.begin(), task_frames.end());
+            task_frames.erase(std::unique(task_frames.begin(), task_frames.end()),
+                              task_frames.end());
+            if (task_frames != task_frame_options_)
+            {
+                task_frame_options_ = task_frames;
+                const auto update_task = [&](QComboBox* combo)
+                {
+                    if (!combo) return;
+                    const QString current = combo->currentText().trimmed();
+                    {
+                        QSignalBlocker blocker(combo);
+                        QComboBox::SizeAdjustPolicy policy = combo->sizeAdjustPolicy();
+                        combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+                        combo->clear();
+                        for (const auto& frame : task_frames)
+                            combo->addItem(QString::fromStdString(frame));
+                        combo->setSizeAdjustPolicy(policy);
+                    }
+                    if (!current.isEmpty())
+                        selectComboFrame(combo, current);
+                    else
+                        selectComboFrame(combo,
+                            QString::fromStdString(align_base_frame_.empty()
+                                                       ? "base" : align_base_frame_));
+                };
+                update_task(task_frame_combo_[0]);
+                update_task(task_frame_combo_[1]);
+            }
+        }
+
         // 进入 COMPLIANCE 之前还没有 compliance_force_status；先从控制器参数读
         // 左/右模型 EE frame 与当前贴合坐标系配置，把界面默认值显示成实际 EE 名。
         if (align_frame_params_queried_ || !param_client_ ||
@@ -1784,7 +1897,9 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         (void)param_client_->get_parameters(
             {"left_ee_frame", "right_ee_frame", "compliance_teleop_base_frame",
              "compliance_control_frame", "compliance_control_frame_left",
-             "compliance_control_frame_right"},
+             "compliance_control_frame_right",
+             "compliance_task_frame_left", "compliance_task_frame_right",
+             "compliance_task_quat_left", "compliance_task_quat_right"},
             [this](std::shared_future<std::vector<rclcpp::Parameter>> future)
             {
                 std::string left_ee = "ee";
@@ -1793,6 +1908,10 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 std::string legacy = "ee";
                 std::string left_cfg;
                 std::string right_cfg;
+                std::string task_left_cfg;
+                std::string task_right_cfg;
+                std::vector<double> task_quat_left{0.0, 0.0, 0.0, 1.0};
+                std::vector<double> task_quat_right{0.0, 0.0, 0.0, 1.0};
                 try
                 {
                     for (const auto& param : future.get())
@@ -1815,6 +1934,20 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                         else if (param.get_name() == "compliance_control_frame_right" &&
                                  param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
                             right_cfg = param.as_string();
+                        else if (param.get_name() == "compliance_task_frame_left" &&
+                                 param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
+                            task_left_cfg = param.as_string();
+                        else if (param.get_name() == "compliance_task_frame_right" &&
+                                 param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
+                            task_right_cfg = param.as_string();
+                        else if (param.get_name() == "compliance_task_quat_left" &&
+                                 param.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY &&
+                                 param.as_double_array().size() == 4)
+                            task_quat_left = param.as_double_array();
+                        else if (param.get_name() == "compliance_task_quat_right" &&
+                                 param.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY &&
+                                 param.as_double_array().size() == 4)
+                            task_quat_right = param.as_double_array();
                     }
                 }
                 catch (const std::exception&)
@@ -1837,14 +1970,31 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                         return base_frame;
                     return value;
                 };
+                const auto resolve_task = [&](const std::string& configured)
+                {
+                    std::string value = configured.empty() ? "base" : configured;
+                    std::string lower = value;
+                    std::transform(lower.begin(), lower.end(), lower.begin(),
+                                   [](unsigned char ch) {
+                                       return static_cast<char>(std::tolower(ch));
+                                   });
+                    if (lower == "base" || (!base_frame.empty() && value == base_frame))
+                        return base_frame;
+                    if (lower == "quat" || lower == "ee" || lower == "surface")
+                        return lower;
+                    return value;
+                };
                 if (left_ee.empty()) left_ee = "ee";
                 if (right_ee.empty()) right_ee = "ee";
                 if (base_frame.empty()) base_frame = "base";
                 const std::string left_text = resolve(left_cfg, left_ee);
                 const std::string right_text = resolve(right_cfg, right_ee);
+                const std::string task_left_text = resolve_task(task_left_cfg);
+                const std::string task_right_text = resolve_task(task_right_cfg);
                 QMetaObject::invokeMethod(
                     this,
-                    [this, base_frame, left_ee, right_ee, left_text, right_text]()
+                    [this, base_frame, left_ee, right_ee, left_text, right_text,
+                     task_left_text, task_right_text, task_quat_left, task_quat_right]()
                     {
                         align_base_frame_ = base_frame;
                         align_left_ee_frame_ = left_ee;
@@ -1861,6 +2011,26 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                                       QString::fromStdString(left_text));
                         apply_default(control_frame_right_combo_,
                                       QString::fromStdString(right_text));
+                        if (!ui_dirty_)
+                        {
+                            selectComboFrame(task_frame_combo_[0],
+                                             QString::fromStdString(task_left_text));
+                            selectComboFrame(task_frame_combo_[1],
+                                             QString::fromStdString(task_right_text));
+                            const auto set_quat = [](std::array<QDoubleSpinBox*, 4>& spins,
+                                                     const std::vector<double>& quat)
+                            {
+                                for (int k = 0; k < 4; ++k)
+                                {
+                                    if (!spins[static_cast<size_t>(k)]) continue;
+                                    QSignalBlocker blocker(spins[static_cast<size_t>(k)]);
+                                    spins[static_cast<size_t>(k)]->setValue(
+                                        quat[static_cast<size_t>(k)]);
+                                }
+                            };
+                            set_quat(task_quat_spin_[0], task_quat_left);
+                            set_quat(task_quat_spin_[1], task_quat_right);
+                        }
                         refreshAlignFrameOptions();
                     },
                     Qt::QueuedConnection);
@@ -1901,6 +2071,28 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             };
             set_frame_combo(control_frame_left_combo_, msg.control_frame[0]);
             set_frame_combo(control_frame_right_combo_, msg.control_frame[1]);
+
+            for (int s = 0; s < 2; ++s)
+            {
+                if (!task_frame_combo_[static_cast<size_t>(s)]) continue;
+                QSignalBlocker b_frame(task_frame_combo_[static_cast<size_t>(s)]);
+                const std::string& frame = msg.task_frame[static_cast<size_t>(s)];
+                const QString text = QString::fromStdString(
+                    frame.empty()
+                        ? (align_base_frame_.empty() ? std::string("base")
+                                                     : align_base_frame_)
+                        : frame);
+                selectComboFrame(task_frame_combo_[static_cast<size_t>(s)], text);
+                const auto& quat = s == 0 ? msg.task_quat_left : msg.task_quat_right;
+                for (int k = 0; k < 4; ++k)
+                {
+                    auto* spin = task_quat_spin_[static_cast<size_t>(s)]
+                                                [static_cast<size_t>(k)];
+                    if (!spin) continue;
+                    QSignalBlocker b_spin(spin);
+                    spin->setValue(quat[static_cast<size_t>(k)]);
+                }
+            }
         }
         ui_dirty_ = false;
     }
@@ -1944,11 +2136,39 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             normalize_frame(control_frame_left_combo_->currentText());
         const std::string control_frame_right =
             normalize_frame(control_frame_right_combo_->currentText());
+        const auto normalize_task_frame = [](QString text)
+        {
+            text = text.trimmed();
+            return text.isEmpty() ? std::string("base") : text.toStdString();
+        };
+        const std::string task_frame_left =
+            normalize_task_frame(task_frame_combo_[0]
+                                     ? task_frame_combo_[0]->currentText()
+                                     : QString());
+        const std::string task_frame_right =
+            normalize_task_frame(task_frame_combo_[1]
+                                     ? task_frame_combo_[1]->currentText()
+                                     : QString());
+        std::vector<double> task_quat_left{0.0, 0.0, 0.0, 1.0};
+        std::vector<double> task_quat_right{0.0, 0.0, 0.0, 1.0};
+        for (int k = 0; k < 4; ++k)
+        {
+            if (task_quat_spin_[0][static_cast<size_t>(k)])
+                task_quat_left[static_cast<size_t>(k)] =
+                    task_quat_spin_[0][static_cast<size_t>(k)]->value();
+            if (task_quat_spin_[1][static_cast<size_t>(k)])
+                task_quat_right[static_cast<size_t>(k)] =
+                    task_quat_spin_[1][static_cast<size_t>(k)]->value();
+        }
         std::vector<rclcpp::Parameter> params = {
             rclcpp::Parameter("compliance_task_selection_left", selection_left),
             rclcpp::Parameter("compliance_task_selection_right", selection_right),
             rclcpp::Parameter("compliance_force_setpoint_left", setpoint_left),
             rclcpp::Parameter("compliance_force_setpoint_right", setpoint_right),
+            rclcpp::Parameter("compliance_task_frame_left", task_frame_left),
+            rclcpp::Parameter("compliance_task_frame_right", task_frame_right),
+            rclcpp::Parameter("compliance_task_quat_left", task_quat_left),
+            rclcpp::Parameter("compliance_task_quat_right", task_quat_right),
             rclcpp::Parameter("compliance_control_frame_left", control_frame_left),
             rclcpp::Parameter("compliance_control_frame_right", control_frame_right),
             rclcpp::Parameter("compliance_align_enable", align_enabled),
@@ -1960,6 +2180,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         (void)param_client_->set_parameters(
             params,
             [this, selection_left, selection_right, setpoint_left, setpoint_right,
+             task_frame_left, task_frame_right, task_quat_left, task_quat_right,
              control_frame_left, control_frame_right, align_enabled, align_max_deg,
              align_release](std::shared_future<
                 std::vector<rcl_interfaces::msg::SetParametersResult>> future) {
@@ -1983,7 +2204,9 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 QMetaObject::invokeMethod(
                     this,
                     [this, selection_left, selection_right, setpoint_left,
-                     setpoint_right, control_frame_left, control_frame_right,
+                     setpoint_right, task_frame_left, task_frame_right,
+                     task_quat_left, task_quat_right,
+                     control_frame_left, control_frame_right,
                      align_enabled, align_max_deg, align_release, success, reason]() {
                         if (!success)
                         {
@@ -2002,6 +2225,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                             "R=[%.0f %.0f %.0f %.0f %.0f %.0f] "
                             "F_des L=[%.2f %.2f %.2f %.2f %.2f %.2f] "
                             "R=[%.2f %.2f %.2f %.2f %.2f %.2f] "
+                            "task_frame_left=%s task_frame_right=%s "
+                            "task_quat L=[%.4f %.4f %.4f %.4f] R=[%.4f %.4f %.4f %.4f] "
                             "align_frame_left=%s align_frame_right=%s "
                             "align=%s max=%.1fdeg release=%.2f",
                             selection_left[0], selection_left[1], selection_left[2],
@@ -2012,6 +2237,11 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                             setpoint_left[3], setpoint_left[4], setpoint_left[5],
                             setpoint_right[0], setpoint_right[1], setpoint_right[2],
                             setpoint_right[3], setpoint_right[4], setpoint_right[5],
+                            task_frame_left.c_str(), task_frame_right.c_str(),
+                            task_quat_left[0], task_quat_left[1],
+                            task_quat_left[2], task_quat_left[3],
+                            task_quat_right[0], task_quat_right[1],
+                            task_quat_right[2], task_quat_right[3],
                             control_frame_left.c_str(),
                             control_frame_right.c_str(),
                             align_enabled ? "on" : "off", align_max_deg,
