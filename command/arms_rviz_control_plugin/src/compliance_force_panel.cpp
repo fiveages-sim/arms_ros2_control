@@ -678,8 +678,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             task_label->setToolTip(
                 "compliance_task_frame_left/right：力控/位控轴所在坐标系。\n"
                 "base = base/teleop 系；ee = 实时 EE；\n"
-                "surface = 接触力去切向摩擦投影得到曲面法向（纯反馈连续曲面控制）；\n"
-                "quat = 下方四元数；其他 = 静态 TF frame（只取旋转，不使用原点）。");
+                "quat = 下方四元数；其他 = 静态 TF frame（只取旋转，不使用原点）。\n"
+                "surface 不是 frame，请勾选「曲面法向(surface)」启用。");
             task_row->addWidget(task_label);
             auto* task_combo = new QComboBox(page);
             task_combo->setEditable(false);
@@ -689,7 +689,6 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             task_combo->setToolTip(
                 "compliance_task_frame_left/right：力控/位控轴所在坐标系。\n"
                 "base = base/teleop 系；ee = 实时 EE；\n"
-                "surface = 接触力去掉设定切向移动方向的摩擦分量后估计曲面法向；\n"
                 "quat = 使用下方四元数（相对 base）；或选择静态 TF frame（只取旋转，不使用原点）。\n"
                 "力控轴的 S、F_des、限位与行程都在此坐标系中解释；\n"
                 "需要斜面法向轴控时，把轴系转到斜面法向并勾选对应轴即可。");
@@ -697,6 +696,21 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                     [this](const QString&) { onUserEdited(); });
             task_frame_combo_[side] = task_combo;
             task_row->addWidget(task_combo, 1);
+
+            auto* surface_cb = new QCheckBox(
+                QString::fromUtf8("曲面法向(surface)"), page);
+            surface_cb->setToolTip(
+                "勾选后该臂 compliance_task_frame 设为 surface：\n"
+                "用接触力去掉设定切向移动方向的摩擦分量后估计曲面法向。\n"
+                "取消勾选后恢复使用左侧力控轴系下拉框。");
+            connect(surface_cb, &QCheckBox::toggled, this,
+                    [this, task_combo](bool checked)
+                    {
+                        if (task_combo) task_combo->setEnabled(!checked);
+                        onUserEdited();
+                    });
+            task_surface_cb_[side] = surface_cb;
+            task_row->addWidget(surface_cb);
             page_layout->addLayout(task_row);
 
             auto* quat_row = new QHBoxLayout();
@@ -1841,17 +1855,19 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             update(control_frame_right_combo_);
         }
 
-        // 任务轴系下拉：TF/base 列表 + 专用 "ee"（实时 EE）/ "surface" / "quat"。
+        // 任务轴系下拉：TF/base 列表 + 专用 "ee"（实时 EE）/ "quat"。
+        // surface 不是 frame，单独由「曲面法向(surface)」勾选框控制。
         {
             std::vector<std::string> task_frames = frames;
             task_frames.push_back("ee");
-            task_frames.push_back("surface");
             task_frames.push_back("quat");
             const auto append_task_current = [&task_frames](QComboBox* combo)
             {
                 if (!combo) return;
                 const QString current = combo->currentText().trimmed();
-                if (!current.isEmpty()) task_frames.push_back(current.toStdString());
+                if (!current.isEmpty() &&
+                    current.compare(QStringLiteral("surface"), Qt::CaseInsensitive) != 0)
+                    task_frames.push_back(current.toStdString());
             };
             append_task_current(task_frame_combo_[0]);
             append_task_current(task_frame_combo_[1]);
@@ -1874,7 +1890,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                             combo->addItem(QString::fromStdString(frame));
                         combo->setSizeAdjustPolicy(policy);
                     }
-                    if (!current.isEmpty())
+                    if (!current.isEmpty() &&
+                        current.compare(QStringLiteral("surface"), Qt::CaseInsensitive) != 0)
                         selectComboFrame(combo, current);
                     else
                         selectComboFrame(combo,
@@ -1970,17 +1987,26 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                         return base_frame;
                     return value;
                 };
-                const auto resolve_task = [&](const std::string& configured)
+                const auto lower_name = [](std::string value)
                 {
-                    std::string value = configured.empty() ? "base" : configured;
-                    std::string lower = value;
-                    std::transform(lower.begin(), lower.end(), lower.begin(),
+                    std::transform(value.begin(), value.end(), value.begin(),
                                    [](unsigned char ch) {
                                        return static_cast<char>(std::tolower(ch));
                                    });
+                    return value;
+                };
+                const auto is_surface = [&](const std::string& configured)
+                {
+                    return lower_name(configured.empty() ? "base" : configured) ==
+                           "surface";
+                };
+                const auto resolve_task = [&](const std::string& configured)
+                {
+                    std::string value = configured.empty() ? "base" : configured;
+                    const std::string lower = lower_name(value);
                     if (lower == "base" || (!base_frame.empty() && value == base_frame))
                         return base_frame;
-                    if (lower == "quat" || lower == "ee" || lower == "surface")
+                    if (lower == "quat" || lower == "ee")
                         return lower;
                     return value;
                 };
@@ -1989,12 +2015,19 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 if (base_frame.empty()) base_frame = "base";
                 const std::string left_text = resolve(left_cfg, left_ee);
                 const std::string right_text = resolve(right_cfg, right_ee);
-                const std::string task_left_text = resolve_task(task_left_cfg);
-                const std::string task_right_text = resolve_task(task_right_cfg);
+                const bool task_left_surface = is_surface(task_left_cfg);
+                const bool task_right_surface = is_surface(task_right_cfg);
+                const std::string task_left_text = task_left_surface
+                    ? (base_frame.empty() ? std::string("base") : base_frame)
+                    : resolve_task(task_left_cfg);
+                const std::string task_right_text = task_right_surface
+                    ? (base_frame.empty() ? std::string("base") : base_frame)
+                    : resolve_task(task_right_cfg);
                 QMetaObject::invokeMethod(
                     this,
                     [this, base_frame, left_ee, right_ee, left_text, right_text,
-                     task_left_text, task_right_text, task_quat_left, task_quat_right]()
+                     task_left_text, task_right_text, task_left_surface,
+                     task_right_surface, task_quat_left, task_quat_right]()
                     {
                         align_base_frame_ = base_frame;
                         align_left_ee_frame_ = left_ee;
@@ -2013,10 +2046,23 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                                       QString::fromStdString(right_text));
                         if (!ui_dirty_)
                         {
+                            const auto set_surface = [this](int side, bool surface)
+                            {
+                                const auto idx = static_cast<size_t>(side);
+                                if (auto* cb = task_surface_cb_[idx])
+                                {
+                                    QSignalBlocker blocker(cb);
+                                    cb->setChecked(surface);
+                                }
+                                if (auto* combo = task_frame_combo_[idx])
+                                    combo->setEnabled(!surface);
+                            };
                             selectComboFrame(task_frame_combo_[0],
                                              QString::fromStdString(task_left_text));
                             selectComboFrame(task_frame_combo_[1],
                                              QString::fromStdString(task_right_text));
+                            set_surface(0, task_left_surface);
+                            set_surface(1, task_right_surface);
                             const auto set_quat = [](std::array<QDoubleSpinBox*, 4>& spins,
                                                      const std::vector<double>& quat)
                             {
@@ -2074,15 +2120,42 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
 
             for (int s = 0; s < 2; ++s)
             {
-                if (!task_frame_combo_[static_cast<size_t>(s)]) continue;
-                QSignalBlocker b_frame(task_frame_combo_[static_cast<size_t>(s)]);
+                auto* combo = task_frame_combo_[static_cast<size_t>(s)];
+                if (!combo) continue;
+                QSignalBlocker b_frame(combo);
                 const std::string& frame = msg.task_frame[static_cast<size_t>(s)];
-                const QString text = QString::fromStdString(
-                    frame.empty()
-                        ? (align_base_frame_.empty() ? std::string("base")
-                                                     : align_base_frame_)
-                        : frame);
-                selectComboFrame(task_frame_combo_[static_cast<size_t>(s)], text);
+                std::string lower = frame;
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                               [](unsigned char ch) {
+                                   return static_cast<char>(std::tolower(ch));
+                               });
+                const bool surface = (lower == "surface");
+                if (auto* cb = task_surface_cb_[static_cast<size_t>(s)])
+                {
+                    QSignalBlocker b_surface(cb);
+                    cb->setChecked(surface);
+                }
+                combo->setEnabled(!surface);
+                if (surface)
+                {
+                    const QString current = combo->currentText().trimmed();
+                    if (current.isEmpty() ||
+                        current.compare(QStringLiteral("surface"), Qt::CaseInsensitive) == 0)
+                    {
+                        selectComboFrame(combo,
+                            QString::fromStdString(align_base_frame_.empty()
+                                                       ? "base" : align_base_frame_));
+                    }
+                }
+                else
+                {
+                    const QString text = QString::fromStdString(
+                        frame.empty()
+                            ? (align_base_frame_.empty() ? std::string("base")
+                                                         : align_base_frame_)
+                            : frame);
+                    selectComboFrame(combo, text);
+                }
                 const auto& quat = s == 0 ? msg.task_quat_left : msg.task_quat_right;
                 for (int k = 0; k < 4; ++k)
                 {
@@ -2136,19 +2209,16 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             normalize_frame(control_frame_left_combo_->currentText());
         const std::string control_frame_right =
             normalize_frame(control_frame_right_combo_->currentText());
-        const auto normalize_task_frame = [](QString text)
+        const auto task_frame_for = [](QCheckBox* surface_cb, QComboBox* combo)
         {
-            text = text.trimmed();
+            if (surface_cb && surface_cb->isChecked()) return std::string("surface");
+            QString text = combo ? combo->currentText().trimmed() : QString();
             return text.isEmpty() ? std::string("base") : text.toStdString();
         };
         const std::string task_frame_left =
-            normalize_task_frame(task_frame_combo_[0]
-                                     ? task_frame_combo_[0]->currentText()
-                                     : QString());
+            task_frame_for(task_surface_cb_[0], task_frame_combo_[0]);
         const std::string task_frame_right =
-            normalize_task_frame(task_frame_combo_[1]
-                                     ? task_frame_combo_[1]->currentText()
-                                     : QString());
+            task_frame_for(task_surface_cb_[1], task_frame_combo_[1]);
         std::vector<double> task_quat_left{0.0, 0.0, 0.0, 1.0};
         std::vector<double> task_quat_right{0.0, 0.0, 0.0, 1.0};
         for (int k = 0; k < 4; ++k)

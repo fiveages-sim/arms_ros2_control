@@ -203,6 +203,8 @@ private:
 
     // ── 力/位控固定任务轴系（compliance_task_frame_left/right，可选 quat/静态 TF）──
     std::array<QComboBox*, 2> task_frame_combo_{};
+    // surface 不是 TF frame，而是任务轴系选项；单独用勾选框表示（每臂独立）。
+    std::array<QCheckBox*, 2> task_surface_cb_{};
     std::array<std::array<QDoubleSpinBox*, 4>, 2> task_quat_spin_{};
     std::vector<std::string> task_frame_options_;
 
