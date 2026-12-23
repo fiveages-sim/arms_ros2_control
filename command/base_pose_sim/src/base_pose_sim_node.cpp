@@ -195,10 +195,10 @@ namespace base_pose_sim
             yaw_ = wrapToPi(yaw_ + wz * dt);
         }
 
-        publish();
+        publish(vx, vy, wz);
     }
 
-    void BasePoseSimNode::publish()
+    void BasePoseSimNode::publish(double vx, double vy, double wz)
     {
         const rclcpp::Time stamp = now();
 
@@ -230,6 +230,9 @@ namespace base_pose_sim
         odom.pose.pose.position.y = odom_y;
         odom.pose.pose.position.z = base_z_;
         odom.pose.pose.orientation = yawToQuaternion(odom_yaw);
+        odom.twist.twist.linear.x = vx;
+        odom.twist.twist.linear.y = vy;
+        odom.twist.twist.angular.z = wz;
         odom_pub_->publish(odom);
     }
 

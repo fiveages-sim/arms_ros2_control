@@ -53,7 +53,7 @@ namespace base_pose_sim
         void onTick();
 
         /** @brief 按当前模型发布 TF（与可选的 /odom）。 */
-        void publish();
+        void publish(double vx, double vy, double wz);
 
         /** @brief 速度指令是否仍在有效期内；超时视为零速。 */
         [[nodiscard]] bool commandIsFresh() const;
