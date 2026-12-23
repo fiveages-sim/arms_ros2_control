@@ -854,6 +854,99 @@ jobs:
                 --skip-keys "robot_common_launch ocs2_mobile_manipulator ocs2_mobile_manipulator_ros ocs2_ros_interfaces ocs2_wheel_humanoid ocs2_wheel_humanoid_ros lina_planning qt5 eigen3"
             '
 
+      - name: Verify OCS2 deb ABI compatibility with system pinocchio/coal
+        shell: bash
+        env:
+          ROS_DISTRO: ${{ steps.meta.outputs.ros_distro }}
+          OCS2_TAG: ${{ steps.meta.outputs.ocs2_tag }}
+        run: |
+          set -eo pipefail
+          set +u
+          source "/opt/ros/${ROS_DISTRO}/setup.bash"
+          set -u
+
+          echo "Container pinocchio/coal package versions:"
+          for pkg in "ros-${ROS_DISTRO}-pinocchio" "ros-${ROS_DISTRO}-coal" "ros-${ROS_DISTRO}-hpp-fcl"; do
+            ver="$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)"
+            [[ -n "$ver" ]] && echo "  ${pkg}: ${ver}"
+          done
+
+          # 1. Check version constraints declared in OCS2 deb Depends (if pinned).
+          python3 - "$OCS2_DEB_PATH" "$ROS_DISTRO" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          deb_path, distro = sys.argv[1], sys.argv[2]
+          depends = subprocess.check_output(
+              ["dpkg-deb", "-f", deb_path, "Depends"], text=True
+          )
+          watched = {
+              f"ros-{distro}-pinocchio",
+              f"ros-{distro}-coal",
+              f"ros-{distro}-hpp-fcl",
+          }
+          op_map = {">=": "ge", "<<": "lt", "<=": "le", ">>": "gt", "=": "eq"}
+          errors = []
+          for raw in depends.split(","):
+              entry = raw.strip()
+              m = re.match(r"^([a-z0-9.+-]+)\s*\(\s*(>=|<<|<=|>>|=)\s*([^)\s]+)\s*\)$", entry)
+              if not m:
+                  continue
+              pkg, op, req_ver = m.groups()
+              if pkg not in watched:
+                  continue
+              inst = subprocess.run(
+                  ["dpkg-query", "-W", "-f=${Version}", pkg],
+                  capture_output=True,
+                  text=True,
+              )
+              if inst.returncode != 0 or not inst.stdout.strip():
+                  errors.append(f"{pkg} is not installed in build container (required {op} {req_ver})")
+                  continue
+              inst_ver = inst.stdout.strip()
+              cmp = subprocess.run(
+                  ["dpkg", "--compare-versions", inst_ver, op_map[op], req_ver]
+              )
+              if cmp.returncode != 0:
+                  errors.append(
+                      f"{pkg} installed={inst_ver} violates OCS2 deb constraint ({op} {req_ver})"
+                  )
+          if errors:
+              print("::error::OCS2 deb pinocchio/coal version mismatch with current ROS apt:", file=sys.stderr)
+              for e in errors:
+                  print(f"  - {e}", file=sys.stderr)
+              print("Rebuild and publish ocs2_ros2 against the current ROS apt pinocchio/coal first.", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+          # 2. Check ELF linkage of OCS2 binaries/libraries against container pinocchio/coal SONAMEs.
+          missing_abi=0
+          checked_elfs=0
+          while IFS= read -r rel_path; do
+            abs_path="/${rel_path#./}"
+            [[ -f "${abs_path}" && ! -L "${abs_path}" ]] || continue
+            magic="$(head -c 4 "${abs_path}" 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
+            [[ "${magic}" == "7f454c46" ]] || continue
+            checked_elfs=$((checked_elfs + 1))
+            missing="$(LC_ALL=C ldd "${abs_path}" 2>&1 | grep 'not found' | grep -E 'pinocchio|coal|hpp-fcl' || true)"
+            if [[ -n "${missing}" ]]; then
+              echo "::error::Missing pinocchio/coal SONAME in OCS2 binary ${abs_path}:" >&2
+              printf '%s\n' "${missing}" >&2
+              missing_abi=1
+            fi
+          done < <(dpkg-deb -c "$OCS2_DEB_PATH" | awk '$1 ~ /^-/ {print $NF}')
+
+          if [[ "${checked_elfs}" -eq 0 ]]; then
+            echo "::error::No ELF binaries found in ${OCS2_DEB_PATH}." >&2
+            exit 1
+          fi
+          if [[ "${missing_abi}" -ne 0 ]]; then
+            echo "::error::ros-${ROS_DISTRO}-ocs2 (${OCS2_TAG}) was built against a different pinocchio/coal SONAME than current ROS apt. Rebuild and publish ocs2_ros2 first." >&2
+            exit 1
+          fi
+          echo "OCS2 deb pinocchio/coal ABI compatibility verified (${checked_elfs} ELF files checked)."
+
       - name: Build arms install space
         shell: bash
         env:
@@ -878,7 +971,7 @@ jobs:
             --build-base "${build_root}/build" \
             --install-base "${install_root}" \
             --merge-install \
-            --cmake-args -DBUILD_TESTING=OFF
+            --cmake-args -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=ON
 
           python3 -c "import sys; exec('''import os\ninstall_root = sys.argv[1]\nruntime_prefix = sys.argv[2]\nfor dirpath, _, filenames in os.walk(install_root):\n    for filename in filenames:\n        path = os.path.join(dirpath, filename)\n        try:\n            with open(path, 'r', encoding='utf-8') as f:\n                content = f.read()\n        except Exception:\n            continue\n        if install_root not in content:\n            continue\n        with open(path, 'w', encoding='utf-8') as f:\n            f.write(content.replace(install_root, runtime_prefix))''')" "$install_root" "$install_prefix"
 
@@ -973,8 +1066,37 @@ jobs:
           # Keep headless controller/hardware deps hard. Optional GUI / input / meta
           # tooling go to Recommends so --no-install-recommends (and CI verify) skip the
           # rviz2 → Mesa/HIP closure that timed out on amd64.
+          # pinocchio/coal encode full X.Y.Z in ELF SONAME without major-only symlinks,
+          # so pin their upstream [X.Y.Z, X.Y.Z.~) interval to prevent ABI breakage.
+          resolve_upstream_version_pin() {
+            local pkg="$1"
+            local status_ver status full_ver upstream
+            status_ver="$(dpkg-query -W -f='${Status}\t${Version}\n' "${pkg}" 2>/dev/null || true)"
+            status="${status_ver%%$'\t'*}"
+            full_ver="${status_ver#*$'\t'}"
+            if [[ "${status}" != "install ok installed" || -z "${full_ver}" ]]; then
+              return 1
+            fi
+            upstream="${full_ver%-*}"
+            if [[ -z "${upstream}" ]]; then
+              return 1
+            fi
+            printf '%s (>= %s), %s (<< %s.~)\n' "${pkg}" "${upstream}" "${pkg}" "${upstream}"
+          }
+
+          pinocchio_dep="$(resolve_upstream_version_pin "ros-${ROS_DISTRO}-pinocchio")" || {
+            echo "::error::ros-${ROS_DISTRO}-pinocchio is not installed; cannot pin SONAME version in DEBIAN/control." >&2
+            exit 1
+          }
+          collision_dep_clause=""
+          for collision_pkg in "ros-${ROS_DISTRO}-coal" "ros-${ROS_DISTRO}-hpp-fcl"; do
+            if collision_pin="$(resolve_upstream_version_pin "${collision_pkg}")"; then
+              collision_dep_clause+=", ${collision_pin}"
+            fi
+          done
+
           # pinocchio/nav-msgs: hard find_package deps of arms_controller_common.
-          deb_depends="ros-${ROS_DISTRO}-ros-base, ${OCS2_PACKAGE_NAME}, ${COMMON_PACKAGE_NAME}, python3-numpy, python3-yaml, ros-${ROS_DISTRO}-ament-index-cpp, ros-${ROS_DISTRO}-angles, ros-${ROS_DISTRO}-controller-interface, ros-${ROS_DISTRO}-controller-manager, ros-${ROS_DISTRO}-controller-manager-msgs, ros-${ROS_DISTRO}-forward-command-controller, ros-${ROS_DISTRO}-geometry-msgs, ros-${ROS_DISTRO}-hardware-interface, ros-${ROS_DISTRO}-joint-state-broadcaster, ros-${ROS_DISTRO}-nav-msgs, ros-${ROS_DISTRO}-pinocchio, ros-${ROS_DISTRO}-pluginlib, ros-${ROS_DISTRO}-rclcpp-action, ros-${ROS_DISTRO}-rclcpp-lifecycle, ros-${ROS_DISTRO}-rosgraph-msgs, ros-${ROS_DISTRO}-sensor-msgs, ros-${ROS_DISTRO}-std-msgs, ros-${ROS_DISTRO}-tf2, ros-${ROS_DISTRO}-tf2-geometry-msgs, ros-${ROS_DISTRO}-tf2-ros, ros-${ROS_DISTRO}-urdf, ros-${ROS_DISTRO}-visualization-msgs"
+          deb_depends="ros-${ROS_DISTRO}-ros-base, ${OCS2_PACKAGE_NAME}, ${COMMON_PACKAGE_NAME}, python3-numpy, python3-yaml, ros-${ROS_DISTRO}-ament-index-cpp, ros-${ROS_DISTRO}-angles, ros-${ROS_DISTRO}-controller-interface, ros-${ROS_DISTRO}-controller-manager, ros-${ROS_DISTRO}-controller-manager-msgs, ros-${ROS_DISTRO}-forward-command-controller, ros-${ROS_DISTRO}-geometry-msgs, ros-${ROS_DISTRO}-hardware-interface, ros-${ROS_DISTRO}-joint-state-broadcaster, ros-${ROS_DISTRO}-nav-msgs, ${pinocchio_dep}${collision_dep_clause}, ros-${ROS_DISTRO}-pluginlib, ros-${ROS_DISTRO}-rclcpp-action, ros-${ROS_DISTRO}-rclcpp-lifecycle, ros-${ROS_DISTRO}-rosgraph-msgs, ros-${ROS_DISTRO}-sensor-msgs, ros-${ROS_DISTRO}-std-msgs, ros-${ROS_DISTRO}-tf2, ros-${ROS_DISTRO}-tf2-geometry-msgs, ros-${ROS_DISTRO}-tf2-ros, ros-${ROS_DISTRO}-urdf, ros-${ROS_DISTRO}-visualization-msgs"
           deb_recommends="ros-dev-tools, ros-${ROS_DISTRO}-joy, ros-${ROS_DISTRO}-rviz2"
           if [[ "${BUNDLE}" == "full" ]]; then
             deb_depends+=", libacl1, libserialport-dev, libyaml-cpp-dev, ros-${ROS_DISTRO}-ruckig"
@@ -992,6 +1114,9 @@ jobs:
           Installed-Size: ${installed_size}
           Description: ${deb_description}
           EOF
+
+          echo "Generated DEBIAN/control:"
+          cat "$package_root/DEBIAN/control"
 
           if [[ ! -d "${install_root}/share/ocs2_arm_controller" ]]; then
             echo "ocs2_arm_controller was not installed into the package root." >&2
@@ -1609,6 +1734,51 @@ jobs:
           for package_name in packages:
               print(package_name, get_package_share_directory(package_name))
           """))'
+
+          arms_depends="$(dpkg-deb -f "$ARMS_DEB_PATH" Depends 2>/dev/null || true)"
+          echo "Verified arms deb Depends: ${arms_depends}"
+          if [[ "${arms_depends}" != *"ros-${ros_distro}-pinocchio (>="* || "${arms_depends}" != *"ros-${ros_distro}-pinocchio (<<"* ]]; then
+            echo "::error::Expected pinned ros-${ros_distro}-pinocchio version range in ${ARMS_DEB_PATH} Depends." >&2
+            exit 1
+          fi
+
+          missing_linkage=0
+          checked_elfs=0
+          for deb_to_check in "$OCS2_DEB_PATH" "$ARMS_DEB_PATH"; do
+            while IFS= read -r rel_path; do
+              abs_path="/${rel_path#./}"
+              [[ -f "${abs_path}" && ! -L "${abs_path}" ]] || continue
+              magic="$(head -c 4 "${abs_path}" 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
+              [[ "${magic}" == "7f454c46" ]] || continue
+              checked_elfs=$((checked_elfs + 1))
+              ldd_missing="$(LC_ALL=C ldd "${abs_path}" 2>&1 | grep 'not found' || true)"
+              [[ -n "${ldd_missing}" ]] || continue
+
+              # Always fail if any pinocchio/coal/hpp-fcl/ocs2 library is unresolved.
+              critical_missing="$(printf '%s\n' "${ldd_missing}" | grep -E 'pinocchio|coal|hpp-fcl|ocs2' || true)"
+              if [[ -n "${critical_missing}" ]]; then
+                echo "::error::Unresolved critical shared library in ${abs_path}:" >&2
+                printf '%s\n' "${critical_missing}" >&2
+                missing_linkage=1
+                continue
+              fi
+
+              # Core headless controllers/libraries must have zero missing deps (rviz plugin
+              # is allowed to miss librviz_* under --no-install-recommends).
+              case "$(basename "${abs_path}")" in
+                libocs2_pinocchio_interface.so|libocs2_wheel_humanoid.so|libarms_controller_common.so|libocs2_controller_common.so|libocs2_arm_controller.so|libocs2_wbc_controller.so|libbasic_joint_controller.so)
+                  echo "::error::Unresolved shared library in headless core library ${abs_path}:" >&2
+                  printf '%s\n' "${ldd_missing}" >&2
+                  missing_linkage=1
+                  ;;
+              esac
+            done < <(dpkg-deb -c "$deb_to_check" | awk '$1 ~ /^-/ {print $NF}')
+          done
+          if [[ "${checked_elfs}" -eq 0 || "${missing_linkage}" -ne 0 ]]; then
+            echo "::error::Runtime ELF shared library verification failed (checked=${checked_elfs})." >&2
+            exit 1
+          fi
+          echo "Runtime ELF shared library linkage verified (${checked_elfs} ELF files checked)."
 
       - name: Verify downstream CMake discovery
         shell: bash
