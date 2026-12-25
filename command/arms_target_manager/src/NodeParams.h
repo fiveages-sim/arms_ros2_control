@@ -41,7 +41,7 @@ namespace arms_ros2_control::command
         ManagerParams manager;
         VrParams vr;
         bool enable_movej_cartesian_markers{false};
-        std::vector<int32_t> disable_auto_update_states{3};
+        std::vector<int32_t> disable_auto_update_states{3, 5};
     };
 
     /** 编译时是否启用了 lina_planning（用于 MOVEJ 笛卡尔 marker）。 */

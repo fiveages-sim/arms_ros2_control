@@ -1,0 +1,11 @@
+# Configure per-arm force/position task axis frames; does not change FSM state.
+# Frame values: "base" / "ee" / "surface" / "quat" / static TF frame name;
+# empty leaves that arm unchanged.
+string left_frame
+string right_frame
+# Quaternion [x, y, z, w] relative to base, used when the corresponding frame is "quat".
+float64[4] left_quat
+float64[4] right_quat
+---
+bool success
+string message

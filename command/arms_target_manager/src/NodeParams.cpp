@@ -152,7 +152,11 @@ namespace arms_ros2_control::command
                 node->get_logger(),
                 "enable_movej_cartesian_markers is true but lina_planning is not compiled in; MOVEJ markers stay hidden");
         }
-        params.disable_auto_update_states = {3};
+        // 这些状态下 marker 作为"目标"使用（可拖、不跟随实测位姿）。
+        // 必须含 COMPLIANCE(5)：StateCompliance 直接订阅 left_target/right_target
+        // （kTargetTopic），marker 拖拽本就是柔顺态的指令入口；漏掉 5 会让
+        // MarkerBuilder 把 marker 造成 enable_interaction=false。
+        params.disable_auto_update_states = {3, 5};
         if (params.enable_movej_cartesian_markers && kHasLinaPlanning)
         {
             params.disable_auto_update_states.push_back(4);

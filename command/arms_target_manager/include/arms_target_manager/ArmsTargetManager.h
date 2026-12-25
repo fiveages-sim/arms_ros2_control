@@ -38,9 +38,9 @@ namespace arms_ros2_control::command
             double publishRate = 20.0,
             const std::vector<int32_t>& disableAutoUpdateStates =
 #ifdef HAS_LINA_PLANNING
-                {3, 4},
+                {3, 4, 5},
 #else
-                {3},
+                {3, 5},
 #endif
             double markerUpdateInterval = 0.05);
 

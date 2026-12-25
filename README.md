@@ -12,6 +12,7 @@ interfaces for various robotic manipulators in ROS2 environment.
 - [Quick Start](#quick-start)
 - [Components](#components)
 - [Configuration](#configuration)
+- [COMPLIANCE Force/Position Hybrid Control](#compliance-forceposition-hybrid-control)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
 - [License](#license)
@@ -194,6 +195,8 @@ The `ocs2_arm_controller` provides MPC-based control for robotic arms using the 
 - Model Predictive Control (MPC) for trajectory tracking
 - Real-time optimization
 - Support for various robot configurations
+- **COMPLIANCE** FSM state (`fsm_command = 5`): force/position hybrid control for the 14 arm joints
+  (see [COMPLIANCE Force/Position Hybrid Control](#compliance-forceposition-hybrid-control))
 
 #### OCS2 WBC Controller
 
@@ -203,6 +206,8 @@ The `ocs2_wbc_controller` provides whole-body MPC for wheel-based dual-arm platf
 
 - Dual-arm EE tracking with torso constraints and runtime `HumanoidMode` switching
 - Diff-drive and omni / holonomic mobile base (`manipulatorModelType` 1 / 4)
+- **COMPLIANCE** FSM state (`fsm_command = 5`) driving all 20 joints, with waist and both arms
+  coordinated by a single QP (see [COMPLIANCE Force/Position Hybrid Control](#compliance-forceposition-hybrid-control))
 
 #### Adaptive Gripper Controller
 
@@ -305,6 +310,137 @@ Controller configurations are stored in the respective controller packages:
 
 - `ocs2_arm_controller/config/` - OCS2 controller configurations
 - Hardware-specific configurations in hardware interface packages
+
+## COMPLIANCE Force/Position Hybrid Control
+
+[控制逻辑、参数设置和调试效果（中文）](libraries/arms_controller_common/README.md#compliance-力位混合控制与调参)
+
+`COMPLIANCE` is an FSM state (`fsm_command = 5`) that lets an arm hold a commanded force along the
+task-space axes you select while still tracking position on the others. It targets contact tasks —
+surface following, wiping, pushing a door, peg insertion — where pure position control either loses
+contact or fights the environment.
+
+![FSM](.images/ocs2%20dobot.png)
+
+### Why the implementation is shared
+
+The control law, the safety guards and the path replay live in
+`libraries/arms_controller_common/FSM/StateCompliance.{h,cpp}` and are used by **both** controllers
+instead of being duplicated per deployment:
+
+| Controller | Joints driven | Difference |
+|---|---|---|
+| `ocs2_arm_controller` (split) | 14 — `left_joint1..7`, `right_joint1..7` | no waist; the waist channel is inert |
+| `ocs2_wbc_controller` (full body) | 20 — `body_joint1..4` + 14 arms + `head_joint1..2` | waist/head are real joints of the same model |
+
+Duplicating ~5k lines of control law across two joint layouts guarantees that a later fix lands in
+one mode and silently misses the other. So the state is shared and each controller injects its
+layout through `StateCompliance::setJointLayout(joint_names, arm_offset, waist_index)`.
+`ocs2_wbc_controller` additionally hands over a Pinocchio model built over all 20 joints, so FK and
+Jacobians agree with the measured pose; `ocs2_arm_controller` runs the same code with
+`waist_index = -1`.
+
+### State machine integration
+
+- `5` = `COMPLIANCE`. Transitions are validated in
+  `arms_controller_common/utils/FSMStateTransitionValidator.h`.
+- `enter()` resets `force_disp` / `force_vdisp`, latches `hold_positions_`, syncs auxiliary joints
+  and seeds the initial FK target. **Re-enter the state** (`2` then `5`) between experiments —
+  `force_disp` is deliberately *not* reset when `force_setpoint` changes.
+- `run()` refreshes `compliance_*` parameters only when they actually changed, so re-parsing YAML
+  never sits on the RT path.
+- The state publishes its own FT telemetry; the controllers keep the same FT pipeline alive in every
+  other state so the sensor stream never breaks during a transition.
+
+### Interfaces
+
+| Interface | Kind | Name | Use it when |
+|---|---|---|---|
+| Target streaming | Topic | `left_target` / `right_target` (+ `_stamped`) | continuous teleop-style target updates |
+| Path replay | Topic | `<arm>_compliance_path` (`CompliancePath`) | fire-and-forget streaming, no receipt needed |
+| Path settings | Service | `compliance_path_settings` (`SetCompliancePathSettings`) | store controller-side defaults once |
+| Path execution | Action | `compliance_send_path` (`ExecuteCompliancePath`) | you need progress, cancellation, or a distinct outcome |
+| Surface tracking | Service | `set_surface_tracking` (`SetSurfaceTracking`) | follow an unknown surface normal with a bounded bias angle |
+| Task frames | Parameter | `compliance_task_frame_left` / `compliance_task_frame_right` | Force, position and surface alignment share one frame per arm. Select `base` (default), `ee`, `surface`, `quat` or a TF frame. |
+| Alignment hint | Topic | `<arm>_align_cmd` | feed a target normal directly |
+| Status | Topic | `compliance_force_status` (`ComplianceForceStatus`) | per-axis debug telemetry (~20 Hz) |
+| Preview | Topic | `/compliance_path_markers` | preview the planned path in RViz |
+
+Path execution is an **Action**, not a service: a path can run for minutes, must report progress,
+must be cancellable, and has three distinct endings (completed / aborted by a safety layer /
+preempted by a new goal). All three entry points share one planner and one validation path
+(`StateCompliance::onPathMessage`), so they behave identically.
+
+`CompliancePath` accepts straight segments and circular arcs (`kinds` + `via`), an optional corner
+`blend_radius` for tangential transitions, and `speed` / `accel` / `lat_accel` / `duration` /
+`loops` / `closed`. Fields left at `0` fall back to the values stored by `compliance_path_settings`.
+
+### Inverse kinematics: DLS vs QP
+
+`compliance_hybrid_inverse_method` selects `DLS` or `QP`:
+
+- **DLS** — cheap, and adequate when the arm is well conditioned.
+- **QP** — solves the same task while bounding joint and waist motion. Near full extension the
+  Jacobian is ill-conditioned (`σmax/σmin` grows sharply); plain DLS then leaks force-axis velocity
+  into the other task directions, which shows up as the arm sliding sideways while you push. The QP
+  keeps force-axis tracking and lets the waist absorb the residual. Requesting any waist motion
+  forces `QP` regardless of this parameter.
+
+### Safety layers
+
+Each layer exists because of a specific failure mode observed on hardware:
+
+| Layer | Failure it prevents |
+|---|---|
+| Position servo guard (`PositionServoGuard.h`) | a position servo lags; commanding ahead of the measurement overshoots and rings. `K_eff` is bounded by `min(K/(1+D), 2π·bw·ratio, 0.5/(delay+filter_delay))` and per-cycle increments are clamped to a lead budget (`commandLeadScale`) |
+| Contact gate (soft landing) | in free space `f_err` is large but nothing resists motion, so the admittance integrator winds up and overshoots on first contact. The gate only lets it charge once contact is detected |
+| Stall guard | if the arm cannot move (blocked, at a limit) while the error persists, the integrator keeps charging and jumps on release. Detected as "velocity commanded, displacement ≈ 0" → velocity zeroed |
+| Force-axis travel limits | `force_disp` is an integral; a sustained error walks it out of any useful range. Per-cycle displacement is clipped at `±compliance_hybrid_force_xmax_lin` / `_ang` |
+| Command lead guard | task-space lead per force axis is capped, with a joint-space fallback in `guardPositionCommands()` |
+| Workspace guard | `checkMeasuredWorkspace()` compares the measured pose against the reference captured when the axis was enabled and stops the state on violation |
+| `force_setpoint` validation | out-of-range setpoints are rejected before they reach state |
+| Self-collision | the same `collisionLinkPairs` as MOVEJ, applied as an inverse-kinematics constraint via `bindComplianceCollision` |
+| Payload identification | FT gravity/offset residual biases `f_err`; identifying the mounted tool load removes the bias |
+
+> Guard layers are independent. Disabling one (for example the stall guard) does **not** disable the
+> others, so a force axis that refuses to move can still be limited by travel limits or the lead
+> guard.
+
+### RViz UI
+
+- `arms_rviz_control_plugin/ComplianceForcePanel` — force parameters, zero-force calibration and a
+  path-planning tab (line / arc, foot points, corner blending, preview and dispatch).
+- `arms_rviz_control_plugin/PayloadIdentificationPanel` — guided tool-load identification.
+- `OCS2FSMPanel` gains COMPLIANCE handling (state display and transition buttons).
+
+### Tooling
+
+- `controller/ocs2_arm_controller/scripts/identify_payload.py` — plan / validate / execute a
+  payload-identification motion, then fit the tool load from recorded wrenches.
+- `controller/ocs2_arm_controller/scripts/payload_motion.py` — drive the motion only, without fitting.
+- `libraries/arms_controller_common/bench/bench_collision_solve.cpp` — collision-constraint budget
+  benchmark.
+- `controller/ocs2_arm_controller/test/test_force_admittance.cpp` — unit tests for the admittance law.
+
+### Parameters
+
+All tunables are `compliance_*` ROS parameters, loaded from the robot description YAML and declared
+if missing. The ones that matter most in practice:
+
+| Parameter | Meaning |
+|---|---|
+| `compliance_task_selection` | 6 values, `1` = position-controlled axis, `0` = force-controlled. Defaults to `[1,0,0,0,0,0]`, i.e. force along X |
+| `compliance_hybrid_inverse_method` | `DLS` or `QP` |
+| `compliance_servo_bandwidth_hz`, `_ratio` | outer-loop bandwidth and the fraction of it the guard may use |
+| `compliance_hybrid_force_xmax_lin` / `_ang` | force-axis travel budget (m / rad) |
+| `compliance_hybrid_force_ki`, `_ki_max`, `_ki_leak`, `_deadband` | admittance integrator shape |
+| `compliance_waist_mode`, `compliance_waist_cond_max`, `compliance_waist_comfort` | waist engage/release gating (full body only) |
+
+The complete parameter table, the CLI walkthrough, the surface-tracking and payload-identification
+recipes and the diagnostic log format are documented in
+[`controller/ocs2_arm_controller/COMPLIANCE.md`](controller/ocs2_arm_controller/COMPLIANCE.md).
+The RViz panel reference is in
+[`command/arms_rviz_control_plugin/README.md`](command/arms_rviz_control_plugin/README.md).
 
 ## Development
 

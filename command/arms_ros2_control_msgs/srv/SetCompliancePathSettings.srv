@@ -1,0 +1,17 @@
+# ── 轨迹设置（控制器侧默认值）──
+# 这些字段在 CompliancePath 里都有「0 / 空 = 用默认」的语义：
+#   • 先用本服务设一次，之后下发时对应字段留 0 / 空，控制器就套用这里存的值；
+#   • 下发时字段非 0，以消息里的值为准（消息永远优先）。
+# 只在 COMPLIANCE 状态存在（与 /<arm>_compliance_path 同生命周期）。
+
+string arm              # "left" / "right" / "both"；both = 两侧写同一套
+string frame_id         # 角点坐标系；空 = 保持当前值
+
+float64 speed           # [m/s] 轨迹速度上限；0 = 控制器名义值
+float64 accel           # [m/s^2] 切向加减速；0 = 控制器默认
+float64 lat_accel       # [m/s^2] 圆角向心加速度上限；0 = 不限；仅 blend_radius>0 有效
+float64 duration        # [s] 总时长（含全部圈数，不含入段）；0 = 不用，按 speed/accel 规划
+uint32 loops            # 圈数；0 = 1
+---
+bool success
+string message          # 生效值摘要 / 拒绝原因

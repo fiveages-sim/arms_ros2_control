@@ -9,6 +9,7 @@
 #include "ocs2_arm_controller/FSM/StateHold.h"
 #include "ocs2_arm_controller/FSM/StateMoveJ.h"
 #include <arms_controller_common/FSM/JointCategoryParameters.h>
+#include <arms_controller_common/FSM/StateCompliance.h>
 #include <arms_controller_common/utils/GravityCompensation.h>
 #include "arms_controller_common/utils/Kinematics.h"
 #include <ocs2_controller_common/mpc/MpcExecutionParams.hpp>
@@ -89,6 +90,15 @@ namespace ocs2::mobile_manipulator
             (pending_coupling_ && ctrl_comp_->trySetBimanualCoupling(*pending_coupling_)))
         {
             pending_coupling_.reset();
+        }
+
+        // StateCompliance::run() processes FT telemetry and tare itself. Keep the same
+        // FT pipeline alive in every other FSM state without creating a second
+        // publisher or changing the active motion controller.
+        if (state_list_.compliance &&
+            (!current_state_ || current_state_->state_name != FSMStateName::COMPLIANCE))
+        {
+            state_list_.compliance->publishWrenchTelemetry(time, period);
         }
 
         if (mode_ == FSMMode::NORMAL)
@@ -222,6 +232,7 @@ namespace ocs2::mobile_manipulator
             // 从 CtrlComponent 的 OCS2 接口读取末端执行器名称
             std::string left_ee_name_ = "left_tcp";  // 默认值
             std::string right_ee_name_ = "right_tcp"; // 默认值
+            std::string control_base_frame = "base_link";
 
             if (ctrl_comp_->interface_)
             {
@@ -229,6 +240,10 @@ namespace ocs2::mobile_manipulator
                 const auto& model_info = ctrl_comp_->interface_->getManipulatorModelInfo();
                 left_ee_name_ = model_info.eeFrame;    // 从 .info 文件读取（如 "left_eef"）
                 right_ee_name_ = model_info.eeFrame1;  // 从 .info 文件读取（如 "right_eef"）
+                if (!model_info.baseFrame.empty())
+                {
+                    control_base_frame = model_info.baseFrame;
+                }
 
                 RCLCPP_INFO(get_node()->get_logger(),
                             "Using end effector names from OCS2 config: left='%s', right='%s'",
@@ -301,6 +316,17 @@ namespace ocs2::mobile_manipulator
                 ctrl_interfaces_, get_node(), joint_names_, gravity_compensation);
             state_list_.movej->setKinematicsSolver(kinematics_);
 
+            // COMPLIANCE: hybrid force/position control (fsm_command=5).
+            // Every compliance_* parameter is declared with its default by
+            // arms_controller_common::StateCompliance::updateParam(); only the
+            // model-dependent reference frame and the tool payload parameters
+            // are declared here.
+            auto_declare<std::string>("compliance_teleop_base_frame", control_base_frame);
+            auto_declare<std::vector<double>>("left_dyn_param", {});
+            auto_declare<std::vector<double>>("right_dyn_param", {});
+            state_list_.compliance = std::make_shared<arms_controller_common::StateCompliance>(
+                ctrl_interfaces_, get_node(), gravity_compensation, kinematics_);
+
             // ===== Waist lifting parameters copied from BasicJointController =====
             waist_lifting_enabled_ = auto_declare<bool>("waist_lifting_enabled", false);
 
@@ -355,6 +381,7 @@ namespace ocs2::mobile_manipulator
 
                 if (ctrl_comp_->interface_->isSelfCollisionEnabled())
                 {
+                    // MOVEJ：命中即停。
                     state_list_.movej->setCollisionCheckCallback(
                         [ctrl_comp = ctrl_comp_](double /*threshold*/)
                         {
@@ -363,6 +390,11 @@ namespace ocs2::mobile_manipulator
                     state_list_.movej->setCollisionEnabled(true);
                     state_list_.movej->setCollisionThreshold(
                         ctrl_comp_->interface_->getSelfCollisionMinimumDistance());
+                    // COMPLIANCE：同一份 collisionLinkPairs，但用距离梯度做逆解约束
+                    // （不是撞上了才停）。
+                    if (state_list_.compliance)
+                        arms_controller_common::bindComplianceCollision(
+                            *state_list_.compliance, ctrl_comp_, joint_names_);
                 }
             }
 
@@ -660,6 +692,8 @@ namespace ocs2::mobile_manipulator
             return state_list_.hold;
         case FSMStateName::MOVEJ:
             return state_list_.movej;
+        case FSMStateName::COMPLIANCE:
+            return state_list_.compliance;
         default:
             return state_list_.invalid;
         }
@@ -762,6 +796,9 @@ namespace ocs2::mobile_manipulator
             break;
         case FSMStateName::MOVEJ:
             state_code = 4;
+            break;
+        case FSMStateName::COMPLIANCE:
+            state_code = 5;
             break;
         case FSMStateName::INVALID:
         default:
