@@ -45,13 +45,31 @@ inline void constrainAlignment(Eigen::Vector3d& value, int normal_axis)
     else value.setZero();
 }
 
-/// 去除 value 在任意单位法向 normal 方向上的分量（贴合坐标系可与 base 不同轴）。
-inline void constrainAlignmentPerpendicular(Eigen::Vector3d& value,
-                                            const Eigen::Vector3d& normal)
+// Use the measured sliding direction in base, including its slope. Projecting
+// velocity onto the old tangent plane would hide curvature along the path.
+inline Eigen::Matrix3d surfaceCorrection(const Eigen::Vector3d& normal,
+                                         const Eigen::Vector3d& force,
+                                         const Eigen::Vector3d& velocity,
+                                         double min_force, double dt)
 {
-    const double n2 = normal.squaredNorm();
-    if (n2 > 1e-12) value -= normal * (value.dot(normal) / n2);
-    else value.setZero();
+    const Eigen::Matrix3d hold = Eigen::Matrix3d::Identity();
+    if (!velocity.allFinite() || !force.allFinite() ||
+        std::abs(force.dot(normal)) < min_force) return hold;
+    const double vn = normal.dot(velocity);
+    const double vt = (velocity - vn * normal).norm();
+    // Ignore standstill and predominantly normal motion during contact acquisition.
+    if (vt < 0.003 || std::abs(vn) > 0.5 * vt) return hold;
+    const Eigen::Vector3d tangent = velocity.normalized();
+    Eigen::Vector3d measured = force - tangent * force.dot(tangent);
+    if (measured.norm() < min_force) return hold;
+    measured.normalize();
+    if (measured.dot(normal) < 0.0) measured = -measured;
+    const Eigen::Vector3d axis = normal.cross(measured);
+    const double sine = axis.norm();
+    if (sine < 1e-9) return hold;
+    const double angle = std::atan2(sine, normal.dot(measured));
+    const double step = std::min(-std::expm1(-dt / 0.060) * angle, 0.8 * dt);
+    return Eigen::AngleAxisd(step, axis / sine).toRotationMatrix();
 }
 
 // Alignment owns its integral; it must never borrow the force-axis integrator.

@@ -361,7 +361,7 @@ Jacobians agree with the measured pose; `ocs2_arm_controller` runs the same code
 | Path settings | Service | `compliance_path_settings` (`SetCompliancePathSettings`) | store controller-side defaults once |
 | Path execution | Action | `compliance_send_path` (`ExecuteCompliancePath`) | you need progress, cancellation, or a distinct outcome |
 | Surface tracking | Service | `set_surface_tracking` (`SetSurfaceTracking`) | follow an unknown surface normal with a bounded bias angle |
-| Surface-alignment frames | Parameter | `compliance_control_frame_left` / `compliance_control_frame_right` | per-arm alignment frame (default `ee` = each arm's model EE frame), `base`, or a TF frame selectable in the panel; legacy `compliance_control_frame` still acts as fallback; force/position axes stay in the base frame |
+| Task frames | Parameter | `compliance_task_frame_left` / `compliance_task_frame_right` | Force, position and surface alignment share one frame per arm. Select `base` (default), `ee`, `surface`, `quat` or a TF frame. |
 | Alignment hint | Topic | `<arm>_align_cmd` | feed a target normal directly |
 | Status | Topic | `compliance_force_status` (`ComplianceForceStatus`) | per-axis debug telemetry (~20 Hz) |
 | Preview | Topic | `/compliance_path_markers` | preview the planned path in RViz |

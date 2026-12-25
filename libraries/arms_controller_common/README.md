@@ -572,9 +572,9 @@ W2 的软接触配置不能直接套到硬表面。关闭守卫会同时影响�
 
 ### 曲面贴合、逆解与碰撞
 
-- 贴合只修改目标姿态，旋转三轴应设为位控。左右臂分别解析 `control_frame_left/right`，
-  缺省回退到 `control_frame` 和各臂 ee。贴合指令、力矩投影和偏置遥测使用该系，
-  力位轴仍在 `teleop_base_frame`。面板角度用度，参数用 rad。控制器不估算接触点。
+- 贴合只修改目标姿态，旋转三轴应设为位控。每臂的力位轴、贴合指令、力矩和偏置遥测
+  共用 `compliance_task_frame_left/right`（默认 `base`）。面板角度用度，参数用 rad。
+  `surface` 用实测滑动方向去除摩擦分量，法向更新上限为 0.8 rad/s。
   增大 `align_torque_deadband` 忽略小力矩，增大 `align_rotational_damping` 减慢偏转。
   `align_max` 限幅，法向力低于 1 N 或反馈无效时按 `align_release` 回中。
 - QP 在求解中处理关节速度和下一拍位置，DLS 事后截断可能改变末端方向。

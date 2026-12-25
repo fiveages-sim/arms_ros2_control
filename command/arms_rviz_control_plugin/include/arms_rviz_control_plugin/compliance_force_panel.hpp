@@ -141,8 +141,9 @@ private:
     void applyUiScale();
     void updateMeasuredLabels(const StatusMsg& msg);
     void updateAlignLabels(const StatusMsg& msg);
-    /// 用 RViz TF 帧列表刷新左右臂贴合坐标系下拉框（下拉选择，保留当前值）。
-    void refreshAlignFrameOptions();
+    /// 用 RViz TF 帧列表刷新左右臂任务坐标系下拉框（下拉选择，保留当前值）。
+    void refreshTaskFrameOptions();
+    void selectTaskFrame(size_t side, const std::string& frame);
     QWidget* makePayloadWidget();
     void startPayloadIdentification();
     void stopPayloadIdentification();
@@ -201,23 +202,19 @@ private:
     QPushButton* sync_btn_{nullptr};
     QPushButton* zero_wrench_btn_{nullptr};
 
-    // ── 力/位控固定任务轴系（compliance_task_frame_left/right，可选 quat/静态 TF）──
+    // ── 力位与贴合共用任务轴系（compliance_task_frame_left/right，可选 quat/静态 TF）──
     std::array<QComboBox*, 2> task_frame_combo_{};
-    // surface 不是 TF frame，而是任务轴系选项；单独用勾选框表示（每臂独立）。
-    std::array<QCheckBox*, 2> task_surface_cb_{};
+    std::array<QWidget*, 2> task_quat_row_{};
     std::array<std::array<QDoubleSpinBox*, 4>, 2> task_quat_spin_{};
     std::vector<std::string> task_frame_options_;
 
     // ── 曲面贴合（力位混合曲面追踪）：力矩驱动的目标姿态偏置外环 ──
     QCheckBox* align_enable_cb_{nullptr};
-    QComboBox* control_frame_left_combo_{nullptr};   // compliance_control_frame_left
-    QComboBox* control_frame_right_combo_{nullptr};  // compliance_control_frame_right
     QTimer* frame_list_timer_{nullptr};
-    bool align_frame_params_queried_{false};
-    std::string align_base_frame_{"base"};
-    std::string align_left_ee_frame_{"ee"};
-    std::string align_right_ee_frame_{"ee"};
-    std::vector<std::string> align_frame_options_;
+    bool task_frame_params_queried_{false};
+    std::string task_base_frame_{"base"};
+    std::string task_left_ee_frame_{"ee"};
+    std::string task_right_ee_frame_{"ee"};
     QDoubleSpinBox* align_max_spin_{nullptr};       // UI 单位 deg，写 compliance_align_max (rad)
     QDoubleSpinBox* align_release_spin_{nullptr};   // [1/s]
     QLabel* align_left_label_{nullptr};

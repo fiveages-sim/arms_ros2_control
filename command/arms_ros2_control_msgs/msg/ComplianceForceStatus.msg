@@ -30,11 +30,7 @@ float64 force_feedback_sign
 # The loop turns torque error into a bounded axis-angle bias that rotates the
 # TARGET orientation; position axes (S=0) track it.
 # Requires rx/ry/rz to be position axes, otherwise the bias is not tracked.
-# control_frame[0]=left, control_frame[1]=right: effective surface-alignment
-# frame names (per-arm controlled EE frame by default, or "base"/a TF frame).
-# That frame only defines the rotation axes / direction together with the
-# selected force axis; the target position is unchanged and the contact point
-# is not assumed or estimated.
+# control_frame mirrors task_frame for compatibility. Only orientation is biased.
 # align_bias_left/right are axis-angle vectors in that frame; |bias| [rad] is
 # the current compliant re-orientation angle the environment is asking for.
 bool align_enabled

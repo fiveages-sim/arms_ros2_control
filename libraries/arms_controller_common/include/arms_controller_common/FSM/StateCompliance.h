@@ -423,19 +423,7 @@ namespace arms_controller_common
                                                   const std::string& sensor_frame,
                                                   const std::array<double, 6>& wrench_ee) const;
 
-        /** 曲面贴合控制坐标系（按左右臂分别解析）解析与刷新。 */
-        bool alignFrameIsBase(int side) const;
-        bool alignFrameIsEe(int side) const;
-        /** 返回 base ← align 的旋转（仅用于解释贴合旋转轴/方向，不使用原点）。 */
-        Eigen::Matrix3d alignFrameRotation(int side,
-                                           const Eigen::Matrix3d& ee_rotation) const;
-        /** 界面/遥测显示用的有效坐标系名（EE 模式解析成该侧模型 EE frame）。 */
-        std::string effectiveAlignControlFrame(int side) const;
-        void refreshAlignControlFrame();
-        /** 贴合坐标系切换时清空贴合偏置/积分。 */
-        void resetAlignmentFrameState();
-
-        /** 任务轴系（力控/位控轴所在坐标系）：base / ee / quat / 静态 TF。 */
+        /** 任务轴系（力位与贴合共用）：base / ee / surface / quat / 静态 TF。 */
         bool taskFrameIsBase(int side) const;
         /** 返回 base ← task 的旋转；只取旋转，不使用原点。 */
         Eigen::Matrix3d taskFrameRotation(int side) const;
@@ -444,9 +432,8 @@ namespace arms_controller_common
         void refreshTaskFrame();
         /** 连续旋转的任务轴系（ee/surface）把按轴保存的向量状态转换到新轴系。 */
         void rotateTaskFrameState(int side, const Eigen::Matrix3d& old_to_new);
-        /** 纯反馈曲面控制：用接触力和设定切向移动方向估计法向并更新任务轴系。 */
-        void updateSurfaceTaskFrame(bool is_left, const EndEffectorPose& cur,
-                                    const EndEffectorPose& tgt, double dt);
+        /** 纯反馈曲面控制：用接触力和实测滑动方向估计法向并更新任务轴系。 */
+        void updateSurfaceTaskFrame(int side, int normal_axis, double dt);
         /** 任务轴系切换时清空该臂按轴保存的力/位控状态并重捕获目标。 */
         void resetTaskFrameState(int side);
 
@@ -585,7 +572,7 @@ namespace arms_controller_common
         // 跟踪。位控轴永远有增益（K·Δx），所以环境给增益就收敛（贴合成功）；
         // 不给增益也只是有界地"错"（align_max），不会 windup / 越顶越狠。
         bool align_enabled_{false};
-        // 标称偏转（贴合控制坐标系 RPY [rad]，默认 ee = 被控模型 EE frame，开环叠在目标
+        // 标称偏转（任务轴系 RPY [rad]，默认 base，开环叠在目标
         // 姿态上，力矩外环只修残余）。静态默认值来自参数 compliance_align_cmd_rpy；
         // 如果收到过 left/right_align_cmd 话题（逐周期可调），以话题值为准。
         Eigen::Vector3d align_cmd_{Eigen::Vector3d::Zero()};
@@ -599,26 +586,12 @@ namespace arms_controller_common
         double align_release_{1.0};     // 无接触时偏置的回中速率 [1/s]
         double align_torque_deadband_{0.02};  // Nm, independent of force-axis deadband
         double align_rotational_damping_{20.0};  // Nm s/rad
-        // 曲面贴合控制坐标系（compliance_control_frame_left/right，按左右臂分别
-        // 解析）：仅用于确定 align_cmd / 贴合外环偏置的旋转轴与投影坐标系；
-        // 力控/位控的轴仍固定在 compliance_teleop_base_frame，且不使用该 frame 原点
-        // （接触点无法由坐标系定义，控制器不估算接触点、不改位置目标）。每侧取值：
-        //   "ee"（默认）/空/该侧模型 EE frame 名：控制器被控 EE frame 的 FK 实测姿态
-        //     （该 frame 由 left/right_ee_frame 决定，可能是 left_eef/left_tcp/left_tcp_offset）；
-        //   "base"/与 teleop_base_frame 同名：base 系；
-        //   其他：TF frame 名（如 left_tcp/left_eef/工具尖端 frame；查 base <- frame 的
-        //   最新旋转）。
-        std::array<std::string, 2> align_control_frame_{{"ee", "ee"}};
-        std::array<bool, 2> align_control_frame_changed_{{false, false}};
-        Eigen::Matrix3d custom_align_frame_rotation_[2] = {
-            Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
-        bool custom_align_frame_valid_[2] = {false, false};
         // 任务轴系（compliance_task_frame_left/right，配合 compliance_task_quat_*）：
-        // 力控/位控的 S、F_des、限位与行程都在该坐标系里解释；只使用旋转，不使用原点。
+        // 贴合偏置、力控/位控的 S、F_des、限位与行程都在该坐标系里解释；只使用旋转，不使用原点。
         //   "base"/空/与 teleop_base_frame 同名：固定 base 系（默认）；
         //   "quat"：使用 task_quat_[side] 给出的相对 base 固定四元数 [x,y,z,w]；
         //   "ee"：实时被控 EE 姿态（纯反馈曲面连续控制：配合贴合外环跟踪曲面法向）；
-        //   "surface"：接触力去摩擦投影得到法向（利用设定切向移动方向）并动态更新轴系；
+        //   "surface"：接触力去摩擦投影得到法向（利用实测滑动方向）并动态更新轴系；
         //   其他：静态 TF frame 名（查 base <- frame 的 rotation）。
         std::array<std::string, 2> task_frame_{{"base", "base"}};
         std::array<bool, 2> task_frame_changed_{{false, false}};
@@ -720,7 +693,7 @@ namespace arms_controller_common
         /// 连续路径：一条消息带全部角点，控制器本地规划 + 回放 + 速度前馈。
         static constexpr const char* kPathTopic[2] = {
             "left_compliance_path", "right_compliance_path"};
-        /// 逐周期流式标称偏转：Float64MultiArray[3] = 贴合控制坐标系 RPY [rad]。
+        /// 逐周期流式标称偏转：Float64MultiArray[3] = 任务轴系 RPY [rad]。
         static constexpr const char* kAlignCmdTopic[2] = {
             "left_align_cmd", "right_align_cmd"};
         static constexpr const char* kCurrentPoseTopic[2] = {

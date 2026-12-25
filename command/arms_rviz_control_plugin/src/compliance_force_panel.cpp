@@ -40,30 +40,6 @@ namespace arms_rviz_control_plugin
         constexpr double kRadToDeg = 57.29577951308232;
         constexpr double kDegToRad = 1.0 / kRadToDeg;
 
-        /// 选择下拉框中的一项；当前值还不在帧列表里时先补进列表，避免丢失配置。
-        void selectComboFrame(QComboBox* combo, const QString& text)
-        {
-            if (!combo) return;
-            QSignalBlocker blocker(combo);
-            const QString target = text.trimmed();
-            if (target.isEmpty())
-            {
-                combo->setCurrentIndex(-1);
-                return;
-            }
-            int index = combo->findText(target);
-            if (index < 0)
-            {
-                int pos = 0;
-                while (pos < combo->count() &&
-                       QString::compare(combo->itemText(pos), target,
-                                        Qt::CaseInsensitive) < 0)
-                    ++pos;
-                combo->insertItem(pos, target);
-                index = pos;
-            }
-            combo->setCurrentIndex(index);
-        }
 
         // 面板统一外观。边框一律用半透明灰（rgba(128,128,128,a)），
         // 亮色/暗色主题下都成立；只有强调按钮才用实心底色。
@@ -671,49 +647,31 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             page_layout->setContentsMargins(0, 0, 0, 0);
             page_layout->setSpacing(3);
 
-            // 固定任务轴系：力控/位控轴所在坐标系（base / quat / 静态 TF）。
             auto* task_row = new QHBoxLayout();
             task_row->setSpacing(6);
-            auto* task_label = new QLabel("力控轴系", page);
-            task_label->setToolTip(
-                "compliance_task_frame_left/right：力控/位控轴所在坐标系。\n"
-                "base = base/teleop 系；ee = 实时 EE；\n"
-                "quat = 下方四元数；其他 = 静态 TF frame（只取旋转，不使用原点）。\n"
-                "surface 不是 frame，请勾选「曲面法向(surface)」启用。");
-            task_row->addWidget(task_label);
+            task_row->addWidget(new QLabel("力控/贴合轴系", page));
             auto* task_combo = new QComboBox(page);
             task_combo->setEditable(false);
             task_combo->setInsertPolicy(QComboBox::NoInsert);
             task_combo->setMaxVisibleItems(20);
             task_combo->setMinimumWidth(120);
             task_combo->setToolTip(
-                "compliance_task_frame_left/right：力控/位控轴所在坐标系。\n"
-                "base = base/teleop 系；ee = 实时 EE；\n"
-                "quat = 使用下方四元数（相对 base）；或选择静态 TF frame（只取旋转，不使用原点）。\n"
-                "力控轴的 S、F_des、限位与行程都在此坐标系中解释；\n"
-                "需要斜面法向轴控时，把轴系转到斜面法向并勾选对应轴即可。");
-            connect(task_combo, &QComboBox::currentTextChanged, this,
-                    [this](const QString&) { onUserEdited(); });
-            task_frame_combo_[side] = task_combo;
-            task_row->addWidget(task_combo, 1);
-
-            auto* surface_cb = new QCheckBox(
-                QString::fromUtf8("曲面法向(surface)"), page);
-            surface_cb->setToolTip(
-                "勾选后该臂 compliance_task_frame 设为 surface：\n"
-                "用接触力去掉设定切向移动方向的摩擦分量后估计曲面法向。\n"
-                "取消勾选后恢复使用左侧力控轴系下拉框。");
-            connect(surface_cb, &QCheckBox::toggled, this,
-                    [this, task_combo](bool checked)
-                    {
-                        if (task_combo) task_combo->setEnabled(!checked);
+                "力控、位控和贴合共用此轴系。曲面法向根据接触力和实测滑动方向更新，"
+                "需要选中一个平移力控轴。姿态贴合由下方开关控制。");
+            connect(task_combo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                    this, [this, side, task_combo](int) {
+                        task_quat_row_[side]->setVisible(task_combo->currentData().toString() == "quat");
                         onUserEdited();
                     });
-            task_surface_cb_[side] = surface_cb;
-            task_row->addWidget(surface_cb);
+            task_frame_combo_[side] = task_combo;
+            task_row->addWidget(task_combo, 1);
             page_layout->addLayout(task_row);
 
-            auto* quat_row = new QHBoxLayout();
+            auto* quat_widget = new QWidget(page);
+            task_quat_row_[side] = quat_widget;
+            quat_widget->hide();
+            auto* quat_row = new QHBoxLayout(quat_widget);
+            quat_row->setContentsMargins(0, 0, 0, 0);
             quat_row->setSpacing(4);
             quat_row->addWidget(new QLabel("四元数", page));
             const char* quat_names[4] = {"x", "y", "z", "w"};
@@ -737,7 +695,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 task_quat_spin_[side][k] = spin;
                 quat_row->addWidget(spin);
             }
-            page_layout->addLayout(quat_row);
+            page_layout->addWidget(quat_widget);
 
             auto* grid = new QGridLayout();
             grid->setHorizontalSpacing(10);
@@ -832,12 +790,6 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         align_sep->setFrameShape(QFrame::HLine);
         align_sep->setFrameShadow(QFrame::Sunken);
         group_layout->addWidget(align_sep);
-        auto* align_title = new QLabel("<b>曲面贴合</b>（力矩 → 目标姿态偏置）", group);
-        setHintRole(align_title, "hint");
-        group_layout->addWidget(align_title);
-        // 下面这些控件原来都是以 align_group 为父的，这里保留同名别名，
-        // 就不用逐个改父对象；只有布局改成挂到 group_layout 上。
-        auto* align_group = group;
         auto* align_grid = new QGridLayout();
         align_grid->setHorizontalSpacing(10);
         align_grid->setVerticalSpacing(2);
@@ -847,13 +799,13 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         align_grid->setColumnStretch(3, 1);
         align_grid->setColumnStretch(5, 3);
 
-        align_enable_cb_ = new QCheckBox("启用贴合外环", align_group);
+        align_enable_cb_ = new QCheckBox("曲面贴合", group);
         align_enable_cb_->setToolTip(
             "compliance_align_enable：唯一选中的平移力控轴作为贴合法向。\n"
             "选 Z 时只绕 X/Y 修正姿态，由旋转位控轴(S=0)跟踪。\n"
             "未选或选择多个平移力控轴时暂停贴合；失去接触后自动回中。");
 
-        align_max_spin_ = new QDoubleSpinBox(align_group);
+        align_max_spin_ = new QDoubleSpinBox(group);
         align_max_spin_->setDecimals(1);
         align_max_spin_->setRange(0.0, 90.0);
         align_max_spin_->setSingleStep(1.0);
@@ -864,7 +816,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         align_max_spin_->setToolTip(
             "compliance_align_max：姿态偏置上限，决定最大可纠正的倾角（默认 15°）。");
 
-        align_release_spin_ = new QDoubleSpinBox(align_group);
+        align_release_spin_ = new QDoubleSpinBox(group);
         align_release_spin_->setDecimals(2);
         align_release_spin_->setRange(0.0, 10.0);
         align_release_spin_->setSingleStep(0.1);
@@ -875,66 +827,28 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         align_release_spin_->setToolTip(
             "compliance_align_release：失去接触或力矩消失后偏置的回中速率（默认 1.0）。");
 
-        align_left_label_ = new QLabel("—", align_group);
-        align_right_label_ = new QLabel("—", align_group);
+        align_left_label_ = new QLabel("—", group);
+        align_right_label_ = new QLabel("—", group);
         align_left_label_->setMinimumWidth(70);
         align_right_label_->setMinimumWidth(70);
         align_left_label_->setStyleSheet("QLabel { color: #888; }");
         align_right_label_->setStyleSheet("QLabel { color: #888; }");
 
         // 第 0 行复选框 + 两个参数，第 1 行两个实测偏置，
-        // 第 2 行左右臂贴合坐标系选择，第 3 行提示。
         align_grid->addWidget(align_enable_cb_, 0, 0, 1, 2);
-        align_grid->addWidget(new QLabel("最大偏置角", align_group), 0, 2);
+        align_grid->addWidget(new QLabel("最大偏置角", group), 0, 2);
         align_grid->addWidget(align_max_spin_, 0, 3);
-        align_grid->addWidget(new QLabel("回中速率", align_group), 0, 4);
+        align_grid->addWidget(new QLabel("回中速率", group), 0, 4);
         align_grid->addWidget(align_release_spin_, 0, 5);
-        align_grid->addWidget(new QLabel("实测偏置 L", align_group), 1, 0);
+        align_grid->addWidget(new QLabel("左臂偏置", group), 1, 0);
         align_grid->addWidget(align_left_label_, 1, 1);
-        align_grid->addWidget(new QLabel("实测偏置 R", align_group), 1, 2);
+        align_grid->addWidget(new QLabel("右臂偏置", group), 1, 2);
         align_grid->addWidget(align_right_label_, 1, 3);
 
-        const auto make_frame_combo = [&](const QString& tip)
-        {
-            auto* combo = new QComboBox(align_group);
-            // 必须从 TF 帧下拉列表里选，避免手动输入拼错的 frame 名；
-            // 列表每 2 s 从 RViz FrameManager 刷新一次。
-            combo->setEditable(false);
-            combo->setInsertPolicy(QComboBox::NoInsert);
-            combo->setMaxVisibleItems(20);
-            combo->setMinimumWidth(130);
-            combo->setPlaceholderText("选择 TF frame");
-            combo->setToolTip(tip);
-            connect(combo, &QComboBox::currentTextChanged, this,
-                    [this](const QString&) { onUserEdited(); });
-            return combo;
-        };
-        control_frame_left_combo_ = make_frame_combo(
-            "compliance_control_frame_left：左臂曲面贴合控制坐标系（只影响贴合）。\n"
-            "从下拉列表选择（来自 RViz 的 TF 帧列表，加上 base 与模型 EE frame）。\n"
-            "默认是控制器被控的左臂模型 EE frame（left_ee_frame）；"
-            "left_tcp / left_eef / left_tcp_offset / 工具尖端等各自是不同 TF frame，"
-            "选中哪个就取其姿态作为贴合旋转轴/方向（不改目标位置，不定义接触点）。");
-        control_frame_right_combo_ = make_frame_combo(
-            "compliance_control_frame_right：右臂曲面贴合控制坐标系（只影响贴合）。\n"
-            "从下拉列表选择（来自 RViz 的 TF 帧列表，加上 base 与模型 EE frame）。\n"
-            "默认是控制器被控的右臂模型 EE frame（right_ee_frame）；"
-            "right_tcp / right_eef / right_tcp_offset / 工具尖端等各自是不同 TF frame，"
-            "选中哪个就取其姿态作为贴合旋转轴/方向（不改目标位置，不定义接触点）。");
-        align_grid->addWidget(new QLabel("贴合坐标系 L", align_group), 2, 0);
-        align_grid->addWidget(control_frame_left_combo_, 2, 1, 1, 2);
-        align_grid->addWidget(new QLabel("贴合坐标系 R", align_group), 2, 3);
-        align_grid->addWidget(control_frame_right_combo_, 2, 4, 1, 2);
-
-        align_hint_label_ = new QLabel(
-            "外环偏置的是目标姿态，必须由位控轴跟踪：rx/ry/rz 需 S=0。", align_group);
+        align_hint_label_ = new QLabel(group);
         align_hint_label_->setWordWrap(true);
-        align_hint_label_->setStyleSheet("QLabel { color: #666; font-size: 11px; }");
-        align_hint_label_->setToolTip(
-            "外环偏置的是**目标姿态**，不直接改关节位置积分。\n"
-            "rx/ry/rz 必须是位控轴（S=0），否则偏置没有人去跟，贴合不会生效。\n"
-            "偏置达到「最大偏置角」说明环境一直在推，属于贴合不到位。");
-        align_grid->addWidget(align_hint_label_, 3, 0, 1, 6);
+        align_hint_label_->hide();
+        align_grid->addWidget(align_hint_label_, 2, 0, 1, 6);
 
         group_layout->addLayout(align_grid);
 
@@ -946,7 +860,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 this, &ComplianceForcePanel::onUserEdited);
 
         auto* btn_row = new QHBoxLayout();
-        btn_row->setSpacing(10);        apply_btn_ = new QPushButton("应用设定", this);
+        btn_row->setSpacing(10);
+        apply_btn_ = new QPushButton("应用设定", this);
         apply_btn_->setToolTip(
             "将力控轴选择、F_des 与曲面贴合外环参数写入 /ocs2_arm_controller");
         sync_btn_ = new QPushButton("从控制器同步", this);
@@ -964,11 +879,6 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         // ── 第 1 页：力控（表 + 应用/同步/清零 + 说明）──
         force_layout->addWidget(group);
         force_layout->addLayout(btn_row);
-        auto* force_hint = new QLabel(
-            "仅在 COMPLIANCE 模式下有数据。F_meas 已含反馈符号约定。", force_page);
-        force_hint->setWordWrap(true);
-        setHintRole(force_hint, "hint");
-        force_layout->addWidget(force_hint);
         force_layout->addStretch();
         const int t_force = ident_tabs->addTab(wrap_scroll(force_page), "力控");
         ident_tabs->setTabToolTip(
@@ -1126,8 +1036,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             align_right_label_->setText("—");
             align_left_label_->setStyleSheet("QLabel { color: #888; }");
             align_right_label_->setStyleSheet("QLabel { color: #888; }");
-            align_hint_label_->setText("COMPLIANCE 状态不可用：无法读取贴合外环状态。");
-            setHintRole(align_hint_label_, "hint");
+            align_hint_label_->hide();
         });
 
         // ── 瞬时提示浮层看门狗 ──
@@ -1267,13 +1176,13 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             path_widget_->initialize(node_, fixed_frame);
         }
 
-        // 贴合坐标系下拉框：跟随 RViz 的 TF 帧列表刷新（2 s 一次，保留当前文本）。
+        // 任务坐标系下拉框：跟随 RViz 的 TF 帧列表刷新（2 s 一次，保留当前文本）。
         frame_list_timer_ = new QTimer(this);
         frame_list_timer_->setInterval(2000);
         connect(frame_list_timer_, &QTimer::timeout,
-                this, &ComplianceForcePanel::refreshAlignFrameOptions);
+                this, &ComplianceForcePanel::refreshTaskFrameOptions);
         frame_list_timer_->start();
-        refreshAlignFrameOptions();
+        refreshTaskFrameOptions();
     }
 
     void ComplianceForcePanel::load(const rviz_common::Config& config)
@@ -1624,16 +1533,12 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         applyStateBadge(state_badge_, true);
         telemetry_label_->setText(text);
         frame_label_->setText(
-            QString("base: %1   axis L/R: %2 / %3   align L/R: %4 / %5   sign=%6")
+            QString("base: %1   axis L/R: %2 / %3   sign=%4")
                 .arg(QString::fromStdString(msg->header.frame_id))
                 .arg(QString::fromStdString(msg->task_frame[0].empty()
                                                 ? "base" : msg->task_frame[0]))
                 .arg(QString::fromStdString(msg->task_frame[1].empty()
                                                 ? "base" : msg->task_frame[1]))
-                .arg(QString::fromStdString(msg->control_frame[0].empty()
-                                                ? "ee" : msg->control_frame[0]))
-                .arg(QString::fromStdString(msg->control_frame[1].empty()
-                                                ? "ee" : msg->control_frame[1]))
                 .arg(msg->force_feedback_sign, 0, 'f', 0));
 
         updateMeasuredLabels(*msg);
@@ -1782,30 +1687,31 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         append_conflict(QString::fromUtf8("R"), msg.task_selection_right);
         conflict = conflict.trimmed();
 
-        if (!msg.align_enabled)
+        align_hint_label_->setVisible(msg.align_enabled && !conflict.isEmpty());
+        if (msg.align_enabled && !conflict.isEmpty())
         {
-            align_hint_label_->setText("外环未启用（偏置只作用于目标姿态）");
-            setHintRole(align_hint_label_, "hint");
-        }
-        else if (!conflict.isEmpty())
-        {
-            align_hint_label_->setText(QString(
-                "⚠ %1 仍是力控 (S=1) → 贴合不会生效").arg(conflict));
-            align_hint_label_->setToolTip(QString(
-                "%1 仍是力控轴 (S=1)：外环偏置的是目标姿态，需要位控轴 (S=0) 去跟。\n"
-                "请取消这些轴的「力控」后再应用设定。").arg(conflict));
+            align_hint_label_->setText(QString("贴合需要旋转位控，请取消 %1 的力控。").arg(conflict));
             setHintRole(align_hint_label_, "hint-warn");
-        }
-        else
-        {
-            align_hint_label_->setText(QString(
-                "外环正常：rx/ry/rz 均位控，上限 %1°")
-                .arg(msg.align_max * kRadToDeg, 0, 'f', 1));
-            setHintRole(align_hint_label_, "hint-ok");
         }
     }
 
-    void ComplianceForcePanel::refreshAlignFrameOptions()
+    void ComplianceForcePanel::selectTaskFrame(size_t side, const std::string& frame)
+    {
+        auto* combo = task_frame_combo_[side];
+        const QSignalBlocker blocker(combo);
+        QString key = QString::fromStdString(frame).trimmed();
+        const QString lower = key.toLower();
+        if (key.isEmpty() || lower == "base" || key == QString::fromStdString(task_base_frame_))
+            key = "base";
+        else if (lower == "ee" || lower == "surface" || lower == "quat")
+            key = lower;
+        // Preserve a configured TF even before it appears in RViz.
+        if (combo->findData(key) < 0) combo->addItem(key, key);
+        combo->setCurrentIndex(combo->findData(key));
+        task_quat_row_[side]->setVisible(key == "quat");
+    }
+
+    void ComplianceForcePanel::refreshTaskFrameOptions()
     {
         std::vector<std::string> frames;
         if (auto* context = getDisplayContext())
@@ -1815,106 +1721,45 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 frames = frame_manager->getAllFrameNames();
             }
         }
-        // 固定项：teleop base frame + 左/右模型 EE frame。
-        if (!align_base_frame_.empty()) frames.push_back(align_base_frame_);
-        if (!align_left_ee_frame_.empty()) frames.push_back(align_left_ee_frame_);
-        if (!align_right_ee_frame_.empty()) frames.push_back(align_right_ee_frame_);
-        // 当前选中值也保留在列表里：控制器参数里可能配置了尚未出现在 TF 列表中的 frame。
-        const auto append_current = [&frames](QComboBox* combo)
-        {
-            if (!combo) return;
-            const QString current = combo->currentText().trimmed();
-            if (!current.isEmpty()) frames.push_back(current.toStdString());
-        };
-        append_current(control_frame_left_combo_);
-        append_current(control_frame_right_combo_);
+        if (!task_left_ee_frame_.empty()) frames.push_back(task_left_ee_frame_);
+        if (!task_right_ee_frame_.empty()) frames.push_back(task_right_ee_frame_);
         std::sort(frames.begin(), frames.end());
         frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
-
-        if (frames != align_frame_options_)
+        if (frames != task_frame_options_ || task_frame_combo_[0]->count() == 0)
         {
-            align_frame_options_ = frames;
-            const auto update = [&frames](QComboBox* combo)
+            task_frame_options_ = frames;
+            for (size_t side = 0; side < task_frame_combo_.size(); ++side)
             {
-                if (!combo) return;
-                const QString current = combo->currentText().trimmed();
+                auto* combo = task_frame_combo_[side];
+                const auto current = combo->currentData().toString().toStdString();
+                const QSignalBlocker blocker(combo);
+                combo->clear();
+                combo->addItem("基座 (base)", "base");
+                combo->addItem("末端 (ee)", "ee");
+                combo->addItem("曲面法向 (surface)", "surface");
+                combo->addItem("固定四元数 (quat)", "quat");
+                const QStringList reserved{"base", "ee", "surface", "quat"};
+                for (const auto& frame : frames)
                 {
-                    QSignalBlocker blocker(combo);
-                    QComboBox::SizeAdjustPolicy policy = combo->sizeAdjustPolicy();
-                    combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-                    combo->clear();
-                    for (const auto& frame : frames)
-                    {
-                        combo->addItem(QString::fromStdString(frame));
-                    }
-                    combo->setSizeAdjustPolicy(policy);
+                    const auto key = QString::fromStdString(frame);
+                    if (!key.isEmpty() && frame != task_base_frame_ &&
+                        !reserved.contains(key.toLower()))
+                        combo->addItem(key, key);
                 }
-                selectComboFrame(combo, current);
-            };
-            update(control_frame_left_combo_);
-            update(control_frame_right_combo_);
-        }
-
-        // 任务轴系下拉：TF/base 列表 + 专用 "ee"（实时 EE）/ "quat"。
-        // surface 不是 frame，单独由「曲面法向(surface)」勾选框控制。
-        {
-            std::vector<std::string> task_frames = frames;
-            task_frames.push_back("ee");
-            task_frames.push_back("quat");
-            const auto append_task_current = [&task_frames](QComboBox* combo)
-            {
-                if (!combo) return;
-                const QString current = combo->currentText().trimmed();
-                if (!current.isEmpty() &&
-                    current.compare(QStringLiteral("surface"), Qt::CaseInsensitive) != 0)
-                    task_frames.push_back(current.toStdString());
-            };
-            append_task_current(task_frame_combo_[0]);
-            append_task_current(task_frame_combo_[1]);
-            std::sort(task_frames.begin(), task_frames.end());
-            task_frames.erase(std::unique(task_frames.begin(), task_frames.end()),
-                              task_frames.end());
-            if (task_frames != task_frame_options_)
-            {
-                task_frame_options_ = task_frames;
-                const auto update_task = [&](QComboBox* combo)
-                {
-                    if (!combo) return;
-                    const QString current = combo->currentText().trimmed();
-                    {
-                        QSignalBlocker blocker(combo);
-                        QComboBox::SizeAdjustPolicy policy = combo->sizeAdjustPolicy();
-                        combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-                        combo->clear();
-                        for (const auto& frame : task_frames)
-                            combo->addItem(QString::fromStdString(frame));
-                        combo->setSizeAdjustPolicy(policy);
-                    }
-                    if (!current.isEmpty() &&
-                        current.compare(QStringLiteral("surface"), Qt::CaseInsensitive) != 0)
-                        selectComboFrame(combo, current);
-                    else
-                        selectComboFrame(combo,
-                            QString::fromStdString(align_base_frame_.empty()
-                                                       ? "base" : align_base_frame_));
-                };
-                update_task(task_frame_combo_[0]);
-                update_task(task_frame_combo_[1]);
+                selectTaskFrame(side, current);
             }
         }
 
         // 进入 COMPLIANCE 之前还没有 compliance_force_status；先从控制器参数读
-        // 左/右模型 EE frame 与当前贴合坐标系配置，把界面默认值显示成实际 EE 名。
-        if (align_frame_params_queried_ || !param_client_ ||
+        // 左/右模型 EE frame 与当前任务坐标系配置。
+        if (task_frame_params_queried_ || !param_client_ ||
             !param_client_->service_is_ready())
         {
             return;
         }
-        align_frame_params_queried_ = true;
+        task_frame_params_queried_ = true;
         (void)param_client_->get_parameters(
             {"left_ee_frame", "right_ee_frame", "compliance_teleop_base_frame",
-             "compliance_control_frame", "compliance_control_frame_left",
-             "compliance_control_frame_right",
              "compliance_task_frame_left", "compliance_task_frame_right",
              "compliance_task_quat_left", "compliance_task_quat_right"},
             [this](std::shared_future<std::vector<rclcpp::Parameter>> future)
@@ -1922,9 +1767,6 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 std::string left_ee = "ee";
                 std::string right_ee = "ee";
                 std::string base_frame = "base_link";
-                std::string legacy = "ee";
-                std::string left_cfg;
-                std::string right_cfg;
                 std::string task_left_cfg;
                 std::string task_right_cfg;
                 std::vector<double> task_quat_left{0.0, 0.0, 0.0, 1.0};
@@ -1942,15 +1784,6 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                         else if (param.get_name() == "compliance_teleop_base_frame" &&
                                  param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
                             base_frame = param.as_string();
-                        else if (param.get_name() == "compliance_control_frame" &&
-                                 param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
-                            legacy = param.as_string();
-                        else if (param.get_name() == "compliance_control_frame_left" &&
-                                 param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
-                            left_cfg = param.as_string();
-                        else if (param.get_name() == "compliance_control_frame_right" &&
-                                 param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
-                            right_cfg = param.as_string();
                         else if (param.get_name() == "compliance_task_frame_left" &&
                                  param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
                             task_left_cfg = param.as_string();
@@ -1971,98 +1804,20 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 {
                     return;
                 }
-                const auto resolve = [&](const std::string& configured,
-                                         const std::string& ee_frame)
-                {
-                    std::string value = configured.empty() ? legacy : configured;
-                    std::string lower = value;
-                    std::transform(lower.begin(), lower.end(), lower.begin(),
-                                   [](unsigned char ch) {
-                                       return static_cast<char>(std::tolower(ch));
-                                   });
-                    if (value.empty() || lower == "ee" || value == ee_frame)
-                        return ee_frame;
-                    if (lower == "base" ||
-                        (!base_frame.empty() && value == base_frame))
-                        return base_frame;
-                    return value;
-                };
-                const auto lower_name = [](std::string value)
-                {
-                    std::transform(value.begin(), value.end(), value.begin(),
-                                   [](unsigned char ch) {
-                                       return static_cast<char>(std::tolower(ch));
-                                   });
-                    return value;
-                };
-                const auto is_surface = [&](const std::string& configured)
-                {
-                    return lower_name(configured.empty() ? "base" : configured) ==
-                           "surface";
-                };
-                const auto resolve_task = [&](const std::string& configured)
-                {
-                    std::string value = configured.empty() ? "base" : configured;
-                    const std::string lower = lower_name(value);
-                    if (lower == "base" || (!base_frame.empty() && value == base_frame))
-                        return base_frame;
-                    if (lower == "quat" || lower == "ee")
-                        return lower;
-                    return value;
-                };
-                if (left_ee.empty()) left_ee = "ee";
-                if (right_ee.empty()) right_ee = "ee";
                 if (base_frame.empty()) base_frame = "base";
-                const std::string left_text = resolve(left_cfg, left_ee);
-                const std::string right_text = resolve(right_cfg, right_ee);
-                const bool task_left_surface = is_surface(task_left_cfg);
-                const bool task_right_surface = is_surface(task_right_cfg);
-                const std::string task_left_text = task_left_surface
-                    ? (base_frame.empty() ? std::string("base") : base_frame)
-                    : resolve_task(task_left_cfg);
-                const std::string task_right_text = task_right_surface
-                    ? (base_frame.empty() ? std::string("base") : base_frame)
-                    : resolve_task(task_right_cfg);
                 QMetaObject::invokeMethod(
                     this,
-                    [this, base_frame, left_ee, right_ee, left_text, right_text,
-                     task_left_text, task_right_text, task_left_surface,
-                     task_right_surface, task_quat_left, task_quat_right]()
+                    [this, base_frame, left_ee, right_ee,
+                     task_left_cfg, task_right_cfg, task_quat_left, task_quat_right]()
                     {
-                        align_base_frame_ = base_frame;
-                        align_left_ee_frame_ = left_ee;
-                        align_right_ee_frame_ = right_ee;
-                        const auto apply_default = [](QComboBox* combo,
-                                                      const QString& text)
-                        {
-                            if (!combo) return;
-                            const QString current = combo->currentText().trimmed();
-                            if (!current.isEmpty() && current != "ee") return;
-                            selectComboFrame(combo, text);
-                        };
-                        apply_default(control_frame_left_combo_,
-                                      QString::fromStdString(left_text));
-                        apply_default(control_frame_right_combo_,
-                                      QString::fromStdString(right_text));
+                        if (task_base_frame_ != base_frame) task_frame_options_.clear();
+                        task_base_frame_ = base_frame;
+                        task_left_ee_frame_ = left_ee;
+                        task_right_ee_frame_ = right_ee;
                         if (!ui_dirty_)
                         {
-                            const auto set_surface = [this](int side, bool surface)
-                            {
-                                const auto idx = static_cast<size_t>(side);
-                                if (auto* cb = task_surface_cb_[idx])
-                                {
-                                    QSignalBlocker blocker(cb);
-                                    cb->setChecked(surface);
-                                }
-                                if (auto* combo = task_frame_combo_[idx])
-                                    combo->setEnabled(!surface);
-                            };
-                            selectComboFrame(task_frame_combo_[0],
-                                             QString::fromStdString(task_left_text));
-                            selectComboFrame(task_frame_combo_[1],
-                                             QString::fromStdString(task_right_text));
-                            set_surface(0, task_left_surface);
-                            set_surface(1, task_right_surface);
+                            selectTaskFrame(0, task_left_cfg);
+                            selectTaskFrame(1, task_right_cfg);
                             const auto set_quat = [](std::array<QDoubleSpinBox*, 4>& spins,
                                                      const std::vector<double>& quat)
                             {
@@ -2077,7 +1832,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                             set_quat(task_quat_spin_[0], task_quat_left);
                             set_quat(task_quat_spin_[1], task_quat_right);
                         }
-                        refreshAlignFrameOptions();
+                        refreshTaskFrameOptions();
                     },
                     Qt::QueuedConnection);
             });
@@ -2103,59 +1858,12 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             QSignalBlocker b1(align_enable_cb_);
             QSignalBlocker b2(align_max_spin_);
             QSignalBlocker b3(align_release_spin_);
-            QSignalBlocker b4(control_frame_left_combo_);
-            QSignalBlocker b5(control_frame_right_combo_);
             align_enable_cb_->setChecked(msg.align_enabled);
             align_max_spin_->setValue(msg.align_max * kRadToDeg);
             align_release_spin_->setValue(msg.align_release);
-            const auto set_frame_combo = [](QComboBox* combo,
-                                            const std::string& frame)
-            {
-                if (!combo) return;
-                selectComboFrame(combo,
-                    QString::fromStdString(frame.empty() ? "ee" : frame));
-            };
-            set_frame_combo(control_frame_left_combo_, msg.control_frame[0]);
-            set_frame_combo(control_frame_right_combo_, msg.control_frame[1]);
-
             for (int s = 0; s < 2; ++s)
             {
-                auto* combo = task_frame_combo_[static_cast<size_t>(s)];
-                if (!combo) continue;
-                QSignalBlocker b_frame(combo);
-                const std::string& frame = msg.task_frame[static_cast<size_t>(s)];
-                std::string lower = frame;
-                std::transform(lower.begin(), lower.end(), lower.begin(),
-                               [](unsigned char ch) {
-                                   return static_cast<char>(std::tolower(ch));
-                               });
-                const bool surface = (lower == "surface");
-                if (auto* cb = task_surface_cb_[static_cast<size_t>(s)])
-                {
-                    QSignalBlocker b_surface(cb);
-                    cb->setChecked(surface);
-                }
-                combo->setEnabled(!surface);
-                if (surface)
-                {
-                    const QString current = combo->currentText().trimmed();
-                    if (current.isEmpty() ||
-                        current.compare(QStringLiteral("surface"), Qt::CaseInsensitive) == 0)
-                    {
-                        selectComboFrame(combo,
-                            QString::fromStdString(align_base_frame_.empty()
-                                                       ? "base" : align_base_frame_));
-                    }
-                }
-                else
-                {
-                    const QString text = QString::fromStdString(
-                        frame.empty()
-                            ? (align_base_frame_.empty() ? std::string("base")
-                                                         : align_base_frame_)
-                            : frame);
-                    selectComboFrame(combo, text);
-                }
+                selectTaskFrame(s, msg.task_frame[s]);
                 const auto& quat = s == 0 ? msg.task_quat_left : msg.task_quat_right;
                 for (int k = 0; k < 4; ++k)
                 {
@@ -2200,25 +1908,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         const bool align_enabled = align_enable_cb_->isChecked();
         const double align_max_deg = align_max_spin_->value();
         const double align_release = align_release_spin_->value();
-        const auto normalize_frame = [](QString text)
-        {
-            text = text.trimmed();
-            return text.isEmpty() ? std::string("ee") : text.toStdString();
-        };
-        const std::string control_frame_left =
-            normalize_frame(control_frame_left_combo_->currentText());
-        const std::string control_frame_right =
-            normalize_frame(control_frame_right_combo_->currentText());
-        const auto task_frame_for = [](QCheckBox* surface_cb, QComboBox* combo)
-        {
-            if (surface_cb && surface_cb->isChecked()) return std::string("surface");
-            QString text = combo ? combo->currentText().trimmed() : QString();
-            return text.isEmpty() ? std::string("base") : text.toStdString();
-        };
-        const std::string task_frame_left =
-            task_frame_for(task_surface_cb_[0], task_frame_combo_[0]);
-        const std::string task_frame_right =
-            task_frame_for(task_surface_cb_[1], task_frame_combo_[1]);
+        const auto task_frame_left = task_frame_combo_[0]->currentData().toString().toStdString();
+        const auto task_frame_right = task_frame_combo_[1]->currentData().toString().toStdString();
         std::vector<double> task_quat_left{0.0, 0.0, 0.0, 1.0};
         std::vector<double> task_quat_right{0.0, 0.0, 0.0, 1.0};
         for (int k = 0; k < 4; ++k)
@@ -2239,8 +1930,6 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             rclcpp::Parameter("compliance_task_frame_right", task_frame_right),
             rclcpp::Parameter("compliance_task_quat_left", task_quat_left),
             rclcpp::Parameter("compliance_task_quat_right", task_quat_right),
-            rclcpp::Parameter("compliance_control_frame_left", control_frame_left),
-            rclcpp::Parameter("compliance_control_frame_right", control_frame_right),
             rclcpp::Parameter("compliance_align_enable", align_enabled),
             rclcpp::Parameter("compliance_align_max",
                               align_max_deg * kDegToRad),
@@ -2251,7 +1940,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             params,
             [this, selection_left, selection_right, setpoint_left, setpoint_right,
              task_frame_left, task_frame_right, task_quat_left, task_quat_right,
-             control_frame_left, control_frame_right, align_enabled, align_max_deg,
+             align_enabled, align_max_deg,
              align_release](std::shared_future<
                 std::vector<rcl_interfaces::msg::SetParametersResult>> future) {
                 bool success = true;
@@ -2276,7 +1965,6 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                     [this, selection_left, selection_right, setpoint_left,
                      setpoint_right, task_frame_left, task_frame_right,
                      task_quat_left, task_quat_right,
-                     control_frame_left, control_frame_right,
                      align_enabled, align_max_deg, align_release, success, reason]() {
                         if (!success)
                         {
@@ -2297,7 +1985,6 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                             "R=[%.2f %.2f %.2f %.2f %.2f %.2f] "
                             "task_frame_left=%s task_frame_right=%s "
                             "task_quat L=[%.4f %.4f %.4f %.4f] R=[%.4f %.4f %.4f %.4f] "
-                            "align_frame_left=%s align_frame_right=%s "
                             "align=%s max=%.1fdeg release=%.2f",
                             selection_left[0], selection_left[1], selection_left[2],
                             selection_left[3], selection_left[4], selection_left[5],
@@ -2312,8 +1999,6 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                             task_quat_left[2], task_quat_left[3],
                             task_quat_right[0], task_quat_right[1],
                             task_quat_right[2], task_quat_right[3],
-                            control_frame_left.c_str(),
-                            control_frame_right.c_str(),
                             align_enabled ? "on" : "off", align_max_deg,
                             align_release);
                     },

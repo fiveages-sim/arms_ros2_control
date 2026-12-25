@@ -517,28 +517,26 @@ ros2 topic pub /fsm_command std_msgs/msg/Int32 "data: 2" -1
 
 某侧 FT 未启用时，该侧标题与力控轴会标红，F_meas/err 显示 `—`（控制器不计算该侧力控）。
 轴序：`[Fx, Fy, Fz, Mx, My, Mz]`。力控/位控轴默认固定在 `header.frame_id`
-（= `compliance_teleop_base_frame`，默认 `base_link`）；每侧可在手臂页用「力控轴系」下拉框
-和「四元数 x/y/z/w」设为 `base` / `ee` / `surface` / `quat` / 静态 TF frame
+（= `compliance_teleop_base_frame`，默认 `base_link`）；每侧可在手臂页用「力控/贴合轴系」下拉框
+选择 `base` / `ee` / `surface` / `quat` / 静态 TF frame
 （`compliance_task_frame_left/right`、`compliance_task_quat_left/right`），用于斜面法向等
-固定接触系或纯反馈曲面跟随。曲面贴合使用左右臂各自独立的
-`compliance_control_frame_left/right`（默认 `ee` = 各自模型 EE frame，仅影响贴合），与任务轴系独立。
+固定接触系或纯反馈曲面跟随。每臂的力控、位控和贴合使用同一任务轴系。
 
 | 控件 | 含义 | 写 | 读 |
 |------|------|----|----|
-| 力控轴系 L/R | 力/位控轴坐标系：`base` / `ee` / `surface` / `quat` / 静态 TF frame（只用旋转；`ee` 为实时 EE，`surface` 为去摩擦反馈法向） | `compliance_task_frame_left/right` | `task_frame[0/1]` |
-| 四元数 x/y/z/w L/R | 相对 base 的固定四元数 `[x,y,z,w]`（内部归一化）；轴系选 `quat` 时生效 | `compliance_task_quat_left/right` | `task_quat_left/right` |
+| 力控/贴合轴系 L/R | 力/位控轴坐标系：`base` / `ee` / `surface` / `quat` / 静态 TF frame（只用旋转；`ee` 为实时 EE，`surface` 为去摩擦反馈法向） | `compliance_task_frame_left/right` | `task_frame[0/1]` |
+| 四元数 x/y/z/w L/R | 相对 base 的固定四元数 `[x,y,z,w]`（内部归一化）；轴系选 `quat` 时才显示 | `compliance_task_quat_left/right` | `task_quat_left/right` |
 
 面板下方的 **曲面贴合** 分组控制贴合外环（见下节），与力控轴共用同一个 **应用设定** 按钮：
 
 | 控件 | 含义 | 写 | 读 |
 |------|------|----|----|
-| 启用贴合外环 | 力矩驱动的目标姿态偏置 | `compliance_align_enable` | `align_enabled` |
+| 曲面贴合 | 力矩驱动的目标姿态偏置 | `compliance_align_enable` | `align_enabled` |
 | 最大偏置角 | 可纠正的最大倾角 [°]（默认 15） | `compliance_align_max` [rad] | `align_max` |
 | 回中速率 | 失去接触后的回中速率 [1/s] | `compliance_align_release` | `align_release` |
-| 贴合坐标系 L/R | 左右臂曲面贴合控制坐标系（默认各自 EE frame，可从 TF 帧列表选择；只确定旋转轴/方向，不定义接触点） | `compliance_control_frame_left/right` | `control_frame[0/1]` |
-| 实测偏置 L/R | 当前让位角 [°]（绿色正常 / 红色 = 已顶到上限） | — | `align_bias_left/right` |
+| 左臂偏置、右臂偏置 | 当前让位角 [°]（绿色正常 / 红色 = 已顶到上限） | — | `align_bias_left/right` |
 
-悬停「实测偏置」可看到轴角向量；分组下方提示行会在旋转轴仍为力控（S=1）时变红警告。
+悬停偏置读数可看到轴角向量；分组下方提示行会在旋转轴仍为力控（S=1）时变红警告。
 `|偏置|` 显示为红色表示环境一直在推、贴合不到位（同诊断日志的 `align` 字段）。
 
 OCS2FSMPanel 在 COMPLIANCE 下还提供 **软/中/硬** 刚度预设（写 `compliance_hybrid_*` 参数）。
@@ -694,8 +692,8 @@ bool zero_cal_done
 float64 force_feedback_sign       # 默认 -1.0
 bool align_enabled                # 曲面贴合外环开关
 float64 align_max / align_release
-string[2] control_frame           # [0]=左 [1]=右，有效贴合控制坐标系名
-float64[3] align_bias_left        # 左臂当前让位角（轴角向量，贴合控制坐标系）
+string[2] control_frame           # [0]=左 [1]=右，有效任务轴系名
+float64[3] align_bias_left        # 左臂当前让位角（轴角向量，任务轴系）
 float64[3] align_bias_right
 string[2] task_frame              # [0]=左 [1]=右，有效任务轴系名（base / quat / TF frame）
 float64[4] task_quat_left         # 固定任务轴系四元数 [x,y,z,w]（相对 base）
@@ -865,32 +863,28 @@ approach_limit = min(force_vmax,
 
 | 层 | 输入 | 开关 | 用途 |
 |----|------|------|------|
-| ① 标称偏转 | 你给的角度 `compliance_align_cmd_rpy`（贴合控制坐标系 RPY [rad]，默认 `ee` = 被控模型 EE frame） | 恒生效（为 0 时无影响） | 工件倾角已知时**直接命令**工具倾多少 |
+| ① 标称偏转 | 你给的角度 `compliance_align_cmd_rpy`（任务轴系 RPY [rad]，默认 `base`） | 恒生效（为 0 时无影响） | 工件倾角已知时**直接命令**工具倾多少 |
 | ② 力矩外环 | 实测力矩误差 → 导纳 → 轴角偏置 θ_bias（有界） | `compliance_align_enable`（默认 `false`） | 只修 ① 之后的残余贴合误差 |
 
 ```
-目标姿态 R_tgt  ←① R_a·R(cmd)·R_aᵀ·R_tgt        （贴合控制坐标系，绕目标位置旋转）
-                ←② R_a·R(θ_bias)·R_aᵀ·上一步   （贴合控制坐标系，力矩误差驱动，|θ_bias|≤align_max）
+目标姿态 R_tgt  ←① R_a·R(cmd)·R_aᵀ·R_tgt        （任务轴系，绕目标位置旋转）
+                ←② R_a·R(θ_bias)·R_aᵀ·上一步   （任务轴系，力矩误差驱动，|θ_bias|≤align_max）
                 → 位控轴(S=0) 用 K·Δx 跟踪
 ```
 
-`R_a` 是当前臂的贴合控制坐标系到 base 的旋转（见「贴合状态与坐标系」）。
-**力控/位控轴（S、F_des、限位、行程）默认固定在 `compliance_teleop_base_frame`；可用
-`compliance_task_frame_left/right`（`base` / `quat` / 静态 TF frame）为左右臂各配一个
-固定任务轴系，支持斜面法向轴控制。`compliance_control_frame_left/right` 只决定贴合相关
-量的解释方式，与任务轴系相互独立：**
+`R_a` 是该臂任务轴系到 base 的旋转。以下量与力位控制共用 `compliance_task_frame_left/right`，默认 `base`。
 - `compliance_align_cmd_rpy` / `/left|right_align_cmd` 的 RPY 轴；
 - 贴合外环力矩误差、`alignment.bias/integral` 的积分轴与 `align_bias_*` 遥测轴；
-- 贴合法向约束（把任务轴系中的力控轴换算到贴合坐标系后投影）。
+- 贴合法向取唯一选中的平移力控轴。
 
-两层都只偏置**目标姿态**，目标位置保持不变；贴合坐标系与选中的力控轴只决定旋转轴/方向。接触点由实际接触环境决定，控制器不假设也不估算接触点。
+两层都只偏置**目标姿态**，目标位置保持不变；任务轴系与选中的力控轴只决定旋转轴/方向。接触点由实际接触环境决定，控制器不假设也不估算接触点。
 
 标称偏转有两个入口，**按需选一个**：
 
 | 入口 | 速率 | 适用 |
 |------|------|------|
 | 参数 `compliance_align_cmd_rpy` | 变更时生效（`updateParam()` 有 1 s 兜底刷新） | 固定倾角、手调 |
-| 话题 `/left_align_cmd`、`/right_align_cmd`（`std_msgs/Float64MultiArray[3]` = 贴合控制坐标系 RPY [rad]，默认 `ee` = 被控模型 EE frame） | **逐周期**（500 Hz 环路每拍读最新值） | 倾角随路径连续变化（曲面扫掠、锥面、变曲率） |
+| 话题 `/left_align_cmd`、`/right_align_cmd`（`std_msgs/Float64MultiArray[3]` = 任务轴系 RPY [rad]，默认 `base`） | **逐周期**（500 Hz 环路每拍读最新值） | 倾角随路径连续变化（曲面扫掠、锥面、变曲率） |
 
 ```bash
 # 静态：绕工具 y 轴倾 5°
@@ -902,7 +896,7 @@ ros2 topic pub -r 100 /left_align_cmd std_msgs/msg/Float64MultiArray "{data: [0.
 
 话题一旦收到过合法消息（3 个有限值）就**覆盖**参数值，直到重新进入 COMPLIANCE（`enter()` 会清掉，回落到参数默认）。没有超时失效：流停了就保持最后的倾角。
 
-它和 `align_enabled` 无关：只想要固定/流式倾角时不打开力矩环；想让力矩环再自动修残余时打开 `compliance_align_enable`，两者叠加（都在**贴合控制坐标系**下；默认 ee）。
+它和 `align_enabled` 无关：只想要固定/流式倾角时不打开力矩环；想让力矩环再自动修残余时打开 `compliance_align_enable`，两者叠加（都在**任务轴系**下；默认 base）。
 
 为什么这样才鲁棒：
 
@@ -910,8 +904,8 @@ ros2 topic pub -r 100 /left_align_cmd std_msgs/msg/Float64MultiArray "{data: [0.
 - 环境不给增益（刚性/无 $k_\theta$）→ 偏置只是**有界地错**（`align_max`，默认 15°），**不会 windup、不会越顶越狠**；
 - 力矩消失或失去接触后由 `align_release` 自动回中（弹簧卸力后自然回位）；
 - **不加回弹项**：偏置本身就是"该姿态需要的让位量"，加弹簧会跟积分抢权限（可纠正量会被压到 $k_{i,max}/(D\cdot K)$ 量级）；有界 + 无接触回中已经够稳；
-- **只决定旋转方向**：贴合坐标系只提供旋转轴/方向的姿态基准（`align_cmd`、力矩误差和偏置的坐标系）；贴合法向取唯一选中的平移力控轴。接触点通常不由坐标系或控制器确定；控制器不假设接触点落在某个 frame 原点，不做接触点估计，也不改目标位置。默认 `compliance_control_frame_left/right = ee` 指向被控模型 EE frame（由 `left/right_ee_frame` 决定，可能是 `left_eef`、`left_tcp` 或 `left_tcp_offset`，**不等于固定 `left_tcp`**）；若需要换一个姿态基准，选择对应 TF frame 即可，`left_tcp`/`left_eef`/`left_tcp_offset` 等互不等价；旧的在线接触点估计 $\Delta_\perp=(f\times\tau)/|f|^2$ 已移除；
-- 以唯一选中的平移力控轴（在固定任务轴系中解释，默认 base 系）作为贴合法向，与法兰朝向、实测合力方向无关。选择 Z 时沿任务轴系 Z 力控；在贴合控制坐标系下偏置/积分只保留垂直于该法向的分量，切换轴时清除新法向上的历史偏置和积分。
+- 选择 Z 力控时，贴合外环只保留 X、Y 轴偏置和积分。切换力控轴时清除新法向上的历史分量。
+- 接触时，力矩外环对偏置的更新限速为 0.08 rad/s。达到速率或偏置上限时暂停新增积分，保留积分泄漏。该限制不改变路径回放速度。
 - 未选或选择多个平移力控轴时无法确定唯一贴合法向，清除贴合偏置和积分；平移力控仍照常执行。
 - 所选法向上的实测力绝对值小于 `kAlignMinForce`（1 N）或未完成校准时不做对准，偏置按回弹速率回中。
 
@@ -919,13 +913,12 @@ ros2 topic pub -r 100 /left_align_cmd std_msgs/msg/Float64MultiArray "{data: [0.
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
-| `compliance_align_cmd_rpy` | `[0, 0, 0]` | 标称偏转（贴合控制坐标系 RPY [rad]，默认 `ee` = 被控模型 EE frame），开环叠加，力矩环只修残余 |
-| `compliance_control_frame_left/right` | `ee` | 左/右臂各自的贴合控制坐标系：`ee`（默认，控制器被控模型 EE frame）/ `base` / 具体 TF frame 名（`left_tcp`、`left_eef`、`left_tcp_offset` 等互不等价）；只用于确定贴合旋转轴/方向与偏置投影坐标系，不使用原点、不定义接触点。只影响贴合，不改变力控/位控的任务轴系。旧参数 `compliance_control_frame` 仍作为两侧回退 |
+| `compliance_align_cmd_rpy` | `[0, 0, 0]` | 标称偏转（任务轴系 RPY [rad]，默认 `base`），开环叠加，力矩环只修残余 |
 | `compliance_align_enable` | `false` | 启用贴合外环（力矩轴需 `S=0`） |
 | `compliance_align_max` | `0.26` | 姿态偏置上限 [rad]（15°）——决定最大可纠正的倾角 |
 | `compliance_align_release` | `1.0` | 无接触时偏置的回中速率 [1/s]（弹簧卸力后自动回位） |
 
-**操作贴合外环与贴合坐标系，然后点 **应用设定**（与力控轴、F_des 一并下发）。面板同时显示
+在手臂页选择力控/贴合轴系并配置贴合外环，点击 **应用设定**。面板同时显示
 左右臂当前让位角并提示旋转轴是否已改为位控。也可以直接 `ros2 param set`：
 
 ```bash
@@ -934,8 +927,8 @@ ros2 param set /ocs2_arm_controller compliance_align_max 0.26      # 15°
 ros2 param set /ocs2_arm_controller compliance_align_release 1.0
 ```
 
-遥测：`/compliance_force_status` 的 `control_frame[0/1]`（左/右有效贴合坐标系） / `align_enabled` / `align_max` /
-`align_release` / `align_bias_left[3]` / `align_bias_right[3]`（贴合控制坐标系
+遥测：`/compliance_force_status` 的 `control_frame[0/1]`（左/右有效任务轴系） / `align_enabled` / `align_max` /
+`align_release` / `align_bias_left[3]` / `align_bias_right[3]`（任务轴系
 轴角向量，模长即让位角）；`task_frame[0/1]` 与 `task_quat_left/right` 报告固定任务轴系。
 `force_measured_left/right` 与 `force_setpoint_*` 都在各自任务轴系下。
 
@@ -975,7 +968,7 @@ FK；两种方式都失败或结果非有限时转入 HOLD。
 | `base` / 空 / 与 `compliance_teleop_base_frame` 同名 | 固定 base/teleop 系（默认，行为与原版一致） |
 | `quat` | 使用 `compliance_task_quat_left/right` 给出的相对 base 固定四元数 `[x,y,z,w]`（内部归一化） |
 | `ee` | 实时被控 EE 姿态（随末端姿态连续变化）；配合贴合外环做纯反馈曲面连续控制 |
-| `surface` | **去摩擦纯反馈曲面法向**：用接触力减去设定切向移动方向的摩擦分量后估计法向，并动态旋转任务轴系 |
+| `surface` | **去摩擦纯反馈曲面法向**：用接触力减去实测滑动方向的摩擦分量后估计法向，并动态旋转任务轴系 |
 | 其他 TF frame 名（静态 TF，如 `left_plane`） | 查 TF 的 `base ← frame` 旋转；一次解析成功后锁定，不随末端姿态变化 |
 
 - `S`、`F_des`、力/力矩实测、死区、积分、虚拟行程、软件限位、stall 判定全部在任务轴系中
@@ -984,25 +977,23 @@ FK；两种方式都失败或结果非有限时转入 HOLD。
   切向两轴保持位控，即可沿斜面法向力控并在斜面内定位/滑动。法向由固定任务轴系给出，
   不依赖末端朝向；末端姿态仍可由贴合/位控单独控制。
 - **纯反馈曲面连续控制**：`compliance_task_frame_left/right = ee` + `compliance_align_enable =
-  true` + `compliance_control_frame_left/right = ee`，选唯一平移力控轴（如 `Fz`）作为工具
+  true`，选唯一平移力控轴（如 `Fz`）作为工具
   法向，旋转轴 `S=0`。贴合外环用力矩反馈连续调整工具姿态使工具面贴合曲面，任务轴系随
   当前 EE 姿态同步旋转，因此力控轴会跟随工具法向连续变化，不需要预先知道斜面/曲面法向。
   要求工具与曲面有可产生力矩误差的接触（平面/多接触面），且 `compliance_align_max` 足够大
   （曲面倾角大时增大，如 60°~90°）；单点尖端且接触点在 TCP 时力矩近似为零，无法由此
   反馈判断法向，需要改用固定四元数标定或 `surface` 模式。
 - **带移动摩擦的纯反馈曲面法向**：`compliance_task_frame_* = surface` 时，唯一选中的平移
-  力控轴作为法向轴；控制器取设定运动方向（路径前馈速度 `target_twist`，没有路径时用
-  目标位置误差方向）并在当前切平面内投影，得到单位切向 $\hat t$。滑动摩擦沿 $\hat t$，
-  因此从滤波后的接触力 $f$ 中投影掉该分量：
-  $f_\perp=f-(f\cdot\hat t)\hat t$，$f_\perp$ 的方向即法向估计；随后限速率旋转任务轴系
-  使力控轴对准 $\hat n$。要求切向速度 > 5 mm/s、接触力 > 1 N；静止/低速时保持上一次法向，
-  不信任静摩擦方向。法向估计有 2 rad/s 最大旋转速率限制；工具姿态仍可配合贴合外环或位控。
+  力控轴作为法向轴。用滤波后的实测末端线速度方向 $\hat t$ 去除滑动摩擦分量，
+  $f_\perp=f-(f\cdot\hat t)\hat t$。保留速度的坡度分量，才能跟踪沿行进方向变化的法向。
+  法向力和投影后合力均需达到 1 N，切向速度至少 3 mm/s，法向速度绝对值不超过切向速度的一半。
+  不满足条件时暂停修正。初始方向取实测 EE 姿态，接触后法向按 60 ms 时间常数滤波，限速 0.8 rad/s。
+  软材料压陷、打滑或末端旋转导致 TCP 速度偏离接触点速度时，估计会有偏差。
 - 修改 `compliance_task_frame_*` 或 `compliance_task_quat_*` 时，该侧会清空力/位控积分、
   行程与 workspace 参考并重捕获目标（`pending_retarget`），下一次控制周期生效；`ee` 模式
   随姿态连续旋转时只把按轴保存的向量状态做坐标旋转，不重置会话。
 - 自定义 TF 不可用时打节流 WARN 并保留上一次有效旋转。
-- RViz `ComplianceForcePanel` 的每个手臂页都提供「力控轴系」下拉框（base/ee/TF/quat）和
-  「四元数 x/y/z/w」输入；与力控轴、F_des 一并「应用设定」。
+- 在 RViz 的「力控/贴合轴系」中选择基座、末端、曲面法向、固定四元数或 TF 帧。仅选择固定四元数时显示 x/y/z/w。选择曲面法向后，如需力矩反馈修正姿态，再勾选「曲面贴合」，点击「应用设定」。
 - 服务 `/set_task_axis_frame`（`arms_ros2_control_msgs/srv/SetTaskAxisFrame`，与
   `/set_surface_tracking` 同级别、控制器常驻）供 headless 启动/脚本设置任务轴系，
   不切换 FSM：
@@ -1026,30 +1017,11 @@ ros2 service call /set_task_axis_frame arms_ros2_control_msgs/srv/SetTaskAxisFra
 （空 = 该臂不变），`left_quat` / `right_quat` 为 `[x,y,z,w]`；`frame == quat` 时校验并归一化
 四元数，参数原子更新。返回 `success/message`；不改变 FSM 状态，下一次参数刷新/控制周期生效。
 
-#### 曲面贴合控制坐标系（`compliance_control_frame_left/right`）
+#### 旧配置迁移
 
-曲面贴合按左右臂分别维护控制坐标系（只影响贴合，不改变上面的力控/位控任务轴系）：
-
-| 值 | 含义 |
-|----|------|
-| `ee`（默认）/ 空（且无旧参数覆盖）/ 该侧模型 EE frame 名 | 使用该侧 FK 实测 EE 姿态（左臂 `left_ee_frame` = `model_information.eeFrame`，右臂 `right_ee_frame` = `eeFrame1`，可能是 `left_eef`/`left_tcp`/`left_tcp_offset`）；不等于固定的 `left_tcp` |
-| `base` / 与 `compliance_teleop_base_frame` 同名 | 固定 base/teleop 参考系 |
-| 其他字符串（如 `left_tcp`、`left_eef`、`left_tcp_offset`、工具尖端 frame） | 按原名字查 TF 的 `base ← frame` 最新旋转（只用姿态，不用原点），各自是不同 frame；旋转用于贴合轴 |
-
-`compliance_control_frame_left` / `compliance_control_frame_right` 为空时回退到旧
-参数 `compliance_control_frame`（再回退到 `ee`）。面板分别显示左/右有效坐标系名，
-下拉列表来自当前 TF 帧；默认即各自模型 EE frame。
-
-- `compliance_align_cmd_rpy` / `/left|right_align_cmd` 的 RPY 轴、贴合外环力矩误差与
-  bias/integral 的积分轴、`align_bias_left/right` 遥测都在此坐标系下。
-- 动态修改：`ros2 param set /ocs2_arm_controller compliance_control_frame_left <frame>`
-  / `compliance_control_frame_right <frame>`，或在 ComplianceForcePanel 的「贴合
-  坐标系 L/R」下拉框选择 TF frame 后点「应用设定」，下一控制周期生效。
-- 切换时会清零贴合偏置和积分（`alignment.bias/integral`），`target` 保持不变。
-- 自定义 TF frame 不可用时打节流 WARN：保留上一次有效朝向；从未取到过时退回 `ee`。
-- 贴合只偏置目标姿态，目标位置保持不变；控制器不假定接触点在某个 frame 原点，也不做接触点估计或位置补偿。
-- 贴合法向仍取唯一选中的平移力控轴（在固定任务轴系中解释，默认 base 系），在贴合控制
-  坐标系下以向量投影约束偏置不含法向分量。
+原 `compliance_control_frame` 及其左右臂参数已移除。状态消息中的 `control_frame` 保留为
+`task_frame` 的同值字段。原先力控用 base、贴合用 ee 的配置，升级后两者默认都用 base。
+如果改选 ee，力控方向也会随工具旋转。复用旧的 RPY 指令前，请核对坐标系和力控方向。
 
 贴合外环使用独立的力矩积分。失去接触、FT 失效或尚未完成校准时，
 该积分清零，姿态偏置按 `compliance_align_release` 平滑回中。
@@ -1484,7 +1456,6 @@ min  ‖ W (J_arm·x − v_des) ‖² + λ²‖q̇_arm‖² + Σ (λ·w_waist)²
 | `compliance_teleop_base_frame` | `.info` 的 `model_information.baseFrame`（随机型/模式：base_footprint / arm_base / …） | 力/位控与位姿参考系（勿在 yaml 硬编码覆盖） |
 | `compliance_task_frame_left/right` | `base` | 左/右臂任务轴系（力控/位控的 S、F_des、限位、行程所在坐标系）：`base`/空/与 base frame 同名 = base 系；`ee` = 实时 EE 姿态；`surface` = 接触力去切向摩擦投影反馈法向；`quat` = 使用 `compliance_task_quat_left/right`；其他 = 静态 TF frame 名（只用旋转不用原点） |
 | `compliance_task_quat_left/right` | `[0, 0, 0, 1]` | 固定任务轴系相对 base 的四元数 `[x,y,z,w]`；仅 `task_frame` 为 `quat` 时生效 |
-| `compliance_control_frame_left/right` | `ee` | 左/右臂曲面贴合控制坐标系：`ee` = 各自模型 EE 实测姿态（默认，对应 `left/right_ee_frame`，不一定是 `left_tcp`）；`base` = 固定 base 系；其他 = 具体 TF frame 名（`left_tcp`/`left_eef`/`left_tcp_offset` 等，只用姿态不用原点）。只影响贴合，不改变力控/位控的任务轴系 |
 | `compliance_gravity_frame` | `world` | 重力补偿参考系 |
 
 ---

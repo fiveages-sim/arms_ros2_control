@@ -322,13 +322,6 @@ namespace ocs2::mobile_manipulator
             // model-dependent reference frame and the tool payload parameters
             // are declared here.
             auto_declare<std::string>("compliance_teleop_base_frame", control_base_frame);
-            // 曲面贴合控制坐标系（左右臂各自配置）：默认 ee（该臂模型 EE frame）；
-            // base 为固定 base 系；其他值为 TF frame 名。只影响曲面贴合，
-            // 不改变力控/位控的 base 轴。
-            // compliance_control_frame 保留作旧版全局回退参数。
-            auto_declare<std::string>("compliance_control_frame", "ee");
-            auto_declare<std::string>("compliance_control_frame_left", "");
-            auto_declare<std::string>("compliance_control_frame_right", "");
             auto_declare<std::vector<double>>("left_dyn_param", {});
             auto_declare<std::vector<double>>("right_dyn_param", {});
             state_list_.compliance = std::make_shared<arms_controller_common::StateCompliance>(

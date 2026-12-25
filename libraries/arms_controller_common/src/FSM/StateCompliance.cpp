@@ -23,10 +23,6 @@ namespace arms_controller_common
         constexpr double kTorqueSetpointLimit = 5.0;  // Nm, per axis
         // 曲面贴合：力小于此值时不做对准（力方向/接触点估计不可靠）。
         constexpr double kAlignMinForce = 1.0;        // N
-        // 纯反馈曲面法向估计：设定切向速度低于此值时不更新（静摩擦方向不可信）。
-        constexpr double kSurfaceMinTangentialSpeed = 0.005;  // m/s
-        // 法向估计的最大旋转速率 [rad/s]，避免反馈噪声/摩擦抖动直接甩动轴系。
-        constexpr double kSurfaceNormalMaxRate = 2.0;
         // 路径回放守卫：目标超前实测超过该距离并持续该时长 → 判定"跟不上"，
         // 停回放（否则目标会一路跑完而机器人卡在原地）。
         constexpr double kPathTrackErrorLimit = 0.02;  // m
@@ -417,28 +413,6 @@ namespace arms_controller_common
         align_release_   = std::max(0.0, get_double("compliance_align_release", align_release_));
         align_torque_deadband_ = get_double("compliance_align_torque_deadband", align_torque_deadband_);
         align_rotational_damping_ = get_double("compliance_align_rotational_damping", align_rotational_damping_);
-        // 贴合坐标系按臂解析，力位轴仍在遥操作基座系。
-        {
-            std::string legacy;
-            get_string("compliance_control_frame", legacy);
-            legacy = trimAscii(legacy);
-            if (legacy.empty()) legacy = "ee";
-            const char* per_arm_params[2] = {
-                "compliance_control_frame_left",
-                "compliance_control_frame_right"};
-            for (int s = 0; s < 2; ++s)
-            {
-                std::string requested;
-                get_string(per_arm_params[s], requested);
-                requested = trimAscii(requested);
-                if (requested.empty()) requested = legacy;
-                if (requested != align_control_frame_[static_cast<size_t>(s)])
-                {
-                    align_control_frame_[static_cast<size_t>(s)] = requested;
-                    align_control_frame_changed_[static_cast<size_t>(s)] = true;
-                }
-            }
-        }
         {
             // 任务轴系（力控/位控轴）：base / ee / quat / 静态 TF；左右臂独立。
             get_string("compliance_teleop_base_frame", teleop_base_frame_);
@@ -668,136 +642,6 @@ namespace arms_controller_common
         }
     }
 
-    bool StateCompliance::alignFrameIsBase(int side) const
-    {
-        const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
-        const std::string& frame = align_control_frame_[index];
-        if (frame.empty()) return true;
-        if (lowerAscii(frame) == "base") return true;
-        const std::string base =
-            teleop_base_frame_.empty() ? "base_link" : teleop_base_frame_;
-        return frame == base;
-    }
-
-    bool StateCompliance::alignFrameIsEe(int side) const
-    {
-        const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
-        const std::string& frame = align_control_frame_[index];
-        const std::string lower = lowerAscii(frame);
-        // 只有空值、"ee" 或“该侧模型 EE frame 名”才解析为控制器被控 EE frame。
-        // left_tcp / left_eef / left_tcp_offset 等都是不同的 TF frame，必须按原名字
-        // 查 TF，不能合并成同一个 EE 或 TCP。
-        if (lower.empty() || lower == "ee")
-            return true;
-        if (kinematics_)
-        {
-            const std::string& ee_name = index == 0
-                ? kinematics_->leftEndEffectorName()
-                : kinematics_->rightEndEffectorName();
-            if (!ee_name.empty() && frame == ee_name) return true;
-        }
-        return false;
-    }
-
-    std::string StateCompliance::effectiveAlignControlFrame(int side) const
-    {
-        const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
-        if (alignFrameIsEe(side))
-        {
-            if (kinematics_)
-            {
-                const std::string& ee_name = index == 0
-                    ? kinematics_->leftEndEffectorName()
-                    : kinematics_->rightEndEffectorName();
-                if (!ee_name.empty()) return ee_name;
-            }
-            return "ee";
-        }
-        if (alignFrameIsBase(side))
-        {
-            return teleop_base_frame_.empty() ? std::string("base_link")
-                                              : teleop_base_frame_;
-        }
-        return align_control_frame_[index];
-    }
-
-    Eigen::Matrix3d StateCompliance::alignFrameRotation(
-        int side, const Eigen::Matrix3d& ee_rotation) const
-    {
-        if (alignFrameIsBase(side)) return Eigen::Matrix3d::Identity();
-        if (alignFrameIsEe(side)) return ee_rotation;
-        const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
-        if (custom_align_frame_valid_[index])
-            return custom_align_frame_rotation_[index];
-        // 自定义 TF 尚不可用：退回默认的 ee（该侧 EE），不要让单位阵悄悄变 base。
-        return ee_rotation;
-    }
-
-    void StateCompliance::refreshAlignControlFrame()
-    {
-        if (!node_) return;
-        const std::string base =
-            teleop_base_frame_.empty() ? "base_link" : teleop_base_frame_;
-        for (int s = 0; s < 2; ++s)
-        {
-            const auto index = static_cast<size_t>(s);
-            const std::string& requested = align_control_frame_[index];
-            if (alignFrameIsBase(s) || alignFrameIsEe(s))
-            {
-                custom_align_frame_valid_[index] = false;
-                continue;
-            }
-            if (!tf_buffer_)
-            {
-                static rclcpp::Clock kAlignFrameClock(RCL_STEADY_TIME);
-                RCLCPP_WARN_THROTTLE(
-                    node_->get_logger(), kAlignFrameClock, 5000,
-                    "COMPLIANCE: alignment control frame '%s' (%s) requires TF, "
-                    "but TF buffer is unavailable; falling back to EE alignment frame",
-                    requested.c_str(), kArmName[s]);
-                continue;
-            }
-            try
-            {
-                const auto tf = tf_buffer_->lookupTransform(
-                    base, requested, tf2::TimePointZero);
-                const auto& q = tf.transform.rotation;
-                const Eigen::Quaterniond quat(q.w, q.x, q.y, q.z);
-                if (quat.coeffs().allFinite() && quat.norm() > 1e-9)
-                {
-                    custom_align_frame_rotation_[index] =
-                        Eigen::Quaterniond(quat.normalized()).toRotationMatrix();
-                    custom_align_frame_valid_[index] = true;
-                }
-            }
-            catch (const tf2::TransformException& error)
-            {
-                static rclcpp::Clock kAlignFrameClock(RCL_STEADY_TIME);
-                RCLCPP_WARN_THROTTLE(
-                    node_->get_logger(), kAlignFrameClock, 5000,
-                    "COMPLIANCE: %s alignment frame TF %s <- %s unavailable (%s); "
-                    "%s",
-                    kArmName[s], base.c_str(), requested.c_str(), error.what(),
-                    custom_align_frame_valid_[index]
-                        ? "keeping last valid pose"
-                        : "falling back to EE alignment frame");
-            }
-        }
-    }
-
-    void StateCompliance::resetAlignmentFrameState()
-    {
-        for (auto& a : arms_) a.alignment.reset();
-        if (node_)
-        {
-            RCLCPP_INFO(node_->get_logger(),
-                        "COMPLIANCE: alignment control frame changed (L='%s', R='%s'); "
-                        "alignment bias/integral reset",
-                        align_control_frame_[0].c_str(),
-                        align_control_frame_[1].c_str());
-        }
-    }
-
     bool StateCompliance::taskFrameIsBase(int side) const
     {
         const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
@@ -942,6 +786,8 @@ namespace arms_controller_common
             value.tail<3>() = old_to_new * value.tail<3>();
         };
         auto& a = arms_[static_cast<size_t>(side == 0 ? 0 : 1)];
+        a.alignment.bias = old_to_new * a.alignment.bias;
+        a.alignment.integral = old_to_new * a.alignment.integral;
         rotate6(a.pos_integral);
         rotate6(a.force_integral);
         rotate6(a.force_disp);
@@ -954,62 +800,23 @@ namespace arms_controller_common
         a.workspace_rot_travel = old_to_new * a.workspace_rot_travel;
     }
 
-    void StateCompliance::updateSurfaceTaskFrame(
-        bool is_left, const EndEffectorPose& cur, const EndEffectorPose& tgt, double dt)
+    void StateCompliance::updateSurfaceTaskFrame(int side, int normal_axis, double dt)
     {
-        const auto& selection = taskSelectionFor(is_left);
-        const Eigen::Vector3d selection_xyz(
-            selection.size() > 0 ? selection[0] : 0.0,
-            selection.size() > 1 ? selection[1] : 0.0,
-            selection.size() > 2 ? selection[2] : 0.0);
-        const int normal_axis = compliance_detail::alignmentNormalAxis(selection_xyz);
-        if (normal_axis < 0) return;
-
-        const int side = is_left ? 0 : 1;
         const auto index = static_cast<size_t>(side);
-        ArmSide& a = arms_[index];
-        if (!a.force_feedback_valid) return;
-        const Eigen::Vector3d f_eff =
-            force_feedback_sign_ * a.wrench_filt.head<3>();
+        const auto& a = arms_[index];
+        if (normal_axis < 0 || !a.force_feedback_valid) return;
+        const Eigen::Vector3d f_eff = force_feedback_sign_ * a.wrench_filt.head<3>();
         if (!f_eff.allFinite() || f_eff.norm() < kAlignMinForce) return;
 
         const Eigen::Matrix3d old_R = task_frame_rotation_[index];
-        const Eigen::Vector3d old_normal =
-            old_R.col(static_cast<Eigen::Index>(normal_axis)).normalized();
-
-        // 设定运动方向：优先路径前馈速度，否则用目标位置误差方向。
-        Eigen::Vector3d v_cmd = a.target_twist.head<3>();
-        if (!v_cmd.allFinite() || v_cmd.norm() < kSurfaceMinTangentialSpeed)
-            v_cmd = tgt.position - cur.position;
-        if (!v_cmd.allFinite()) return;
-        const Eigen::Vector3d tangent =
-            v_cmd - old_normal * v_cmd.dot(old_normal);
-        if (tangent.norm() < kSurfaceMinTangentialSpeed) return;
-        const Eigen::Vector3d t_hat = tangent.normalized();
-
-        // 滑动摩擦沿设定切向运动方向；投影掉该方向后剩余分量即法向。
-        const Eigen::Vector3d f_perp = f_eff - t_hat * f_eff.dot(t_hat);
-        if (!f_perp.allFinite() || f_perp.norm() < kAlignMinForce) return;
-        Eigen::Vector3d n_meas = f_perp.normalized();
-        if (n_meas.dot(old_normal) < 0.0) n_meas = -n_meas;
-
-        Eigen::Vector3d axis = old_normal.cross(n_meas);
-        const double sin_angle = axis.norm();
-        if (sin_angle < 1e-9)
-        {
-            // 当前法向已与反馈估计一致：结束 EE 初始化阶段，之后保持/继续反馈更新。
-            surface_frame_ready_[index] = true;
-            return;
-        }
-        const double cos_angle = std::clamp(old_normal.dot(n_meas), -1.0, 1.0);
-        const double angle = std::atan2(sin_angle, cos_angle);
-        const double step = std::min(angle, kSurfaceNormalMaxRate * dt);
-        axis /= sin_angle;
-        const Eigen::Matrix3d new_R =
-            Eigen::AngleAxisd(step, axis).toRotationMatrix() * old_R;
+        if (std::abs(old_R.col(normal_axis).dot(f_eff)) < kAlignMinForce) return;
+        surface_frame_ready_[index] = true;
+        const Eigen::Matrix3d correction = compliance_detail::surfaceCorrection(
+            old_R.col(normal_axis), f_eff, a.measured_velocity.head<3>(), kAlignMinForce, dt);
+        if (correction.isIdentity(1e-12)) return;
+        const Eigen::Matrix3d new_R = correction * old_R;
         rotateTaskFrameState(side, new_R.transpose() * old_R);
         task_frame_rotation_[index] = new_R;
-        surface_frame_ready_[index] = true;
     }
 
     void StateCompliance::resetTaskFrameState(int side)
@@ -3051,12 +2858,6 @@ namespace arms_controller_common
                 resetTaskFrameState(s);
             }
         }
-        if (align_control_frame_changed_[0] || align_control_frame_changed_[1])
-        {
-            align_control_frame_changed_.fill(false);
-            resetAlignmentFrameState();
-        }
-        refreshAlignControlFrame();
         if (!checkMeasuredWorkspace()) return;
         const double dt = period.seconds();
         if (!std::isfinite(dt) || dt <= 0.0 || dt > 0.1)
@@ -3355,11 +3156,7 @@ namespace arms_controller_common
                 msg.force_setpoint_limit = kForceSetpointLimit;
                 msg.torque_setpoint_limit = kTorqueSetpointLimit;
                 // 曲面贴合遥测：让面板能在不额外读写参数的情况下显示当前让位角。
-                for (int s = 0; s < 2; ++s)
-                {
-                    msg.control_frame[static_cast<size_t>(s)] =
-                        effectiveAlignControlFrame(s);
-                }
+                msg.control_frame = msg.task_frame;  // 兼容旧版状态订阅者
                 msg.align_enabled = align_enabled_;
                 msg.align_max = align_max_;
                 msg.align_release = align_release_;
@@ -3452,8 +3249,12 @@ namespace arms_controller_common
                         (1.0 - alpha_wrench) * a.wrench_filt;
 
         const int task_side = is_left ? 0 : 1;
-        if (lowerAscii(trimAscii(task_frame_[static_cast<size_t>(task_side)])) == "surface")
-            updateSurfaceTaskFrame(is_left, cur, tgt, dt);
+        const bool ft_ok = zero_cal_done_[task_side] && ft_active;
+        a.force_feedback_valid = ft_ok;
+        const int normal_axis = compliance_detail::alignmentNormalAxis(
+            Eigen::Vector3d(S(0), S(1), S(2)));
+        if (task_frame_[task_side] == "surface")
+            updateSurfaceTaskFrame(task_side, normal_axis, dt);
 
         // 力控/位控轴在该侧任务轴系中解释；IK/雅可比/碰撞仍在 base 系。
         const Eigen::Matrix3d R_b_t = taskFrameRotation(task_side);
@@ -3480,11 +3281,6 @@ namespace arms_controller_common
             to_task_frame(a.target_twist);
 
         // 贴合外环只偏置目标姿态，由旋转位控轴跟踪。
-        const int align_side = is_left ? 0 : 1;
-        const Eigen::Matrix3d R_b_a =
-            alignFrameRotation(align_side, cur.rotationMatrix);
-        const Eigen::Matrix3d R_a_b = R_b_a.transpose();
-        const Eigen::Matrix3d R_a_t = R_a_b * R_b_t;
         Eigen::Vector3d align_cmd = align_cmd_;
         {
             const size_t side = is_left ? 0 : 1;
@@ -3494,14 +3290,14 @@ namespace arms_controller_common
         Eigen::Matrix3d R_pose_target = tgt.rotationMatrix;
         if (align_cmd.squaredNorm() > 1e-12)
         {
-            // 贴合控制坐标系 RPY [rad]：R = Rz·Ry·Rx，换算到 base 轴后左乘到
+            // 任务轴系 RPY [rad]：R = Rz·Ry·Rx，换算到 base 轴后左乘到
             // 目标姿态；ee 系下等价于被控模型 EE frame 的 RPY。
             const Eigen::Matrix3d R_cmd_align =
                 (Eigen::AngleAxisd(align_cmd(2), Eigen::Vector3d::UnitZ()) *
                  Eigen::AngleAxisd(align_cmd(1), Eigen::Vector3d::UnitY()) *
                  Eigen::AngleAxisd(align_cmd(0), Eigen::Vector3d::UnitX()))
                     .toRotationMatrix();
-            R_pose_target = (R_b_a * R_cmd_align * R_a_b) * R_pose_target;
+            R_pose_target = (R_b_t * R_cmd_align * R_t_b) * R_pose_target;
         }
         if (node_ && (align_enabled_ || align_cmd.squaredNorm() > 1e-12) &&
             (S(3) > 0.5 || S(4) > 0.5 || S(5) > 0.5))
@@ -3516,74 +3312,62 @@ namespace arms_controller_common
         }
         if (align_enabled_)
         {
-            const int normal_axis = compliance_detail::alignmentNormalAxis(Eigen::Vector3d(S(0), S(1), S(2)));
-            // S 轴在固定任务轴系中解释；换算到贴合坐标系后，偏置/积分
-            // 只需去掉沿该法向的分量（两坐标系不同轴时用向量投影）。
-            Eigen::Vector3d normal_align = Eigen::Vector3d::Zero();
-            if (normal_axis >= 0)
-                normal_align = R_a_t * Eigen::Vector3d::Unit(
-                    static_cast<Eigen::Index>(normal_axis));
             // Constrain stored state too: switching force axes must not retain
             // a previous bias or integral around the newly selected normal.
-            compliance_detail::constrainAlignmentPerpendicular(a.alignment.bias, normal_align);
-            compliance_detail::constrainAlignmentPerpendicular(a.alignment.integral, normal_align);
+            compliance_detail::constrainAlignment(a.alignment.bias, normal_axis);
+            compliance_detail::constrainAlignment(a.alignment.integral, normal_axis);
             const double normal_force = normal_axis >= 0
                 ? std::abs(wrench_task(normal_axis)) : 0.0;
-            if (!(zero_cal_done_[static_cast<size_t>(is_left ? 0 : 1)] && ft_active) ||
-                normal_force < kAlignMinForce)
+            if (!ft_ok || normal_force < kAlignMinForce)
             {
                 // 未标定/无接触：偏置按回中速率衰减（弹簧卸力后自然回位）。
                 a.alignment.release(align_release_, dt);
             }
             else
             {
-                // 力矩误差在任务轴系中计算（M_des 也是任务轴系设定），
-                // 再转到贴合坐标系积分轴角偏置。
-                Eigen::Vector3d torque_err_task = Eigen::Vector3d::Zero();
+                Eigen::Vector3d w_align = Eigen::Vector3d::Zero();
+                const double leak = std::max(0.0, 1.0 - hybrid_force_ki_leak_ * dt);
+                a.alignment.integral *= leak;
+                const Eigen::Vector3d previous_integral = a.alignment.integral;
                 const auto& setpoint = forceSetpointFor(is_left);
                 for (int k = 0; k < 3; ++k)
                 {
                     const int i = k + 3;
                     const double M_des = i < static_cast<int>(setpoint.size())
                                              ? setpoint[i] : 0.0;
-                    torque_err_task(k) =
-                        M_des - force_feedback_sign_ * wrench_task(i);
-                }
-                const Eigen::Vector3d torque_err_align = R_a_t * torque_err_task;
-                Eigen::Vector3d w_align = Eigen::Vector3d::Zero();
-                for (int k = 0; k < 3; ++k)
-                {
-                    const double t_err = torque_err_align(k);
+                    if (k == normal_axis) continue;
+                    const double t_err = M_des - force_feedback_sign_ * wrench_task(i);
                     const double db = align_torque_deadband_;
                     const double t_eff = std::abs(t_err) > db
                         ? t_err - std::copysign(db, t_err) : 0.0;
                     const double D = align_rotational_damping_;
-                    a.alignment.integral(k) *= std::max(0.0, 1.0 - hybrid_force_ki_leak_ * dt);
                     if (std::abs(t_err) >= db)
                         a.alignment.integral(k) += hybrid_force_ki_ * dt * t_eff;
                     a.alignment.integral(k) = std::clamp(
                         a.alignment.integral(k), -hybrid_force_ki_max_, hybrid_force_ki_max_);
                     w_align(k) = (t_eff + a.alignment.integral(k)) / D;
                 }
-                // The configured force axis, rather than the measured force
-                // direction or flange orientation, defines the alignment normal.
-                compliance_detail::constrainAlignmentPerpendicular(w_align, normal_align);
-                compliance_detail::constrainAlignmentPerpendicular(a.alignment.integral, normal_align);
                 // 接触时保留贴合偏置，失接触后回中。
+                constexpr double max_rate = 0.08;  // rad/s, bound large torque transients
+                const double speed = w_align.norm();
+                if (speed > max_rate) w_align *= max_rate / speed;
                 a.alignment.bias += w_align * dt;
                 const double n = a.alignment.bias.norm();
                 if (n > align_max_) a.alignment.bias *= align_max_ / n;
+                // Avoid accumulating extra torque while rate or bias is saturated.
+                if (speed > max_rate || n > align_max_)
+                    a.alignment.integral = previous_integral;
             }
             const double bias_norm = a.alignment.bias.norm();
             if (bias_norm > 1e-9)
             {
                 const Eigen::Matrix3d R_bias_align =
                     Eigen::AngleAxisd(bias_norm, a.alignment.bias / bias_norm).toRotationMatrix();
-                R_pose_target = (R_b_a * R_bias_align * R_a_b) * R_pose_target;
+                R_pose_target = (R_b_t * R_bias_align * R_t_b) * R_pose_target;
             }
         }
         // 仅偏置目标姿态，目标位置保持不变；接触点由实际接触环境决定，
-        // 控制器只按贴合坐标系与力控轴决定旋转方向。
+        // 控制器只按任务轴系与力控轴决定旋转方向。
         tgt.setRotation(R_pose_target);
 
         // 姿态误差使用实测姿态闭环。
@@ -3669,9 +3453,6 @@ namespace arms_controller_common
 
         // Force axes: v = (F_err + I) / D
         {
-            const bool ft_ok =
-                zero_cal_done_[static_cast<size_t>(is_left ? 0 : 1)] && ft_active;
-            a.force_feedback_valid = ft_ok;
             for (int i = 0; i < 6; ++i) {
                 if (S(i) < 0.5) {
                     a.force_integral(i) = 0.0;
