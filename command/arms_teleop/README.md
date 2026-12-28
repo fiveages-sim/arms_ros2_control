@@ -18,8 +18,8 @@
 
 | 节点 | 输入 | 主要输出 | 说明 |
 |------|------|----------|------|
-| `joystick_teleop` | `sensor_msgs/Joy` | `control_input`、`teleop_mode`、`/cmd_vel`、腰部指令、`/fsm_command` | 经 launch 选 `game_controller_node` 或 `joy_node` |
-| `keyboard_teleop` | 终端 stdin（TTY） | 与手柄相同，**不发布** `/fsm_command` | 独立终端运行；参数可调 |
+| `joystick_teleop` | `sensor_msgs/Joy` | `control_input`、`teleop_mode`、`/cmd_vel`、腰部指令、`/fsm_command`、`/teleop/controller_state` | 经 launch 选 `game_controller_node` 或 `joy_node` |
+| `keyboard_teleop` | 终端 stdin（TTY） | 与手柄相同，**不发布** `/fsm_command` 和 `/teleop/controller_state` | 独立终端运行；参数可调 |
 | `foot_pedal_teleop` | Linux evdev 键盘设备 | `teleop/controller_state`（`std_msgs/Int32`） | **只发修改事件**给 ATM 的 `VrTeleopHandler`；当前模式读 ATM 的 `teleop/mode_state`；须与 ATM 同命名空间；不发 `fsm_command` |
 
 ## 2. 编译
@@ -88,11 +88,46 @@ ros2 launch arms_teleop joystick_teleop.launch.py config:=default joy_driver:=jo
 ### 3.5 常用操作（节点启动日志摘要）
 
 - 默认**禁用**遥操；右摇杆按下启用 / 关闭。
-- `RB`：ARM ↔ CHASSIS；`Back`：镜像；左摇杆按下：高低速。
+- 单按 `RB`，松开时切换 ARM ↔ CHASSIS；`Back`：镜像；左摇杆按下：高低速。
 - 普通模式：`A` 切臂，`X` 夹爪开关，`LT`/`RT` 夹爪开合比例。
 - FSM（按住 `LB`）：`LB+A` HOME，`LB+B` HOLD，`LB+Y` MOVEJ，`LB+START` OCS2。
 
 节点侧还有 `mirror_movement`、`speed.*`、`chassis.*`、`button_mapping.*`、`axes_mapping.*` 等 ROS 参数，一般由映射 YAML 提供。
+
+### 3.6 手柄新增事件码
+
+`joystick_teleop` 复用 VR 数采作业的话题和事件码。正常启动手柄节点即可发送，无需启动 VR。本包只发布事件，数采作业负责执行操作。
+
+| 手柄组合键 | `data` | 数采操作 | 对应 VR 操作 |
+|------------|--------|----------|-------------|
+| `RB+X` | 50 | 开始采集 | 右握把 + A |
+| `RB+Y` | 51 | 结束采集 | 右握把 + B |
+| `RB+A` | 52 | 人工干预 | 右握把 + 按下右摇杆 |
+| `RB+B` | 53 | 删除 | 左握把 + Y |
+
+> **注意**　即使手柄运动控制未使能，也会发送数采事件。`RB+B` 会向数采作业发送删除请求，`LB+B` 才是回到 HOLD。只验证按键时，请使用与实际数采作业隔离的 ROS 域。
+
+- 按住 `RB` 再按面键。每次按下发一条消息，长按不重复，松开和空闲时不发 `0`。连续点按同一面键会产生多个相同的事件，接收端无需等待 `0` 复位。
+- 单按 `RB` 在松开时切换 ARM / CHASSIS。组合键触发后，无论先松哪个键，都不会额外切换模式、切臂或开合夹爪。按住 `LB` 时优先处理原有 FSM 组合键。摇杆、扳机和基础末端控制仍使用原有话题。
+
+| 接口项 | 约定 |
+|--------|------|
+| ROS 2 话题 | `/teleop/controller_state`，与 VR 共用。绝对名称不会随节点命名空间自动变化，多机器人部署时需显式重映射或隔离 ROS 域 |
+| 消息 | `std_msgs/msg/Int32`，事件码在 `data` 字段。仅凭码值无法区分手柄与 VR |
+| 手柄发布端 QoS | Reliable、Volatile、Keep Last 10。接收端应先订阅再按键，晚加入的订阅者不会收到之前的事件 |
+
+#### 联调与已知告警
+
+在隔离的 ROS 域内按 3.1 启动手柄节点。在同一域的另一终端确认只有预期的发布者和订阅者，再过滤出数采事件。
+
+```bash
+ros2 topic info /teleop/controller_state --verbose
+ros2 topic echo /teleop/controller_state std_msgs/msg/Int32 --filter '50 <= m.data <= 53'
+```
+
+未连接实际数采作业时，按住 `RB`，依次点按并松开 `X`、`Y`、`A`、`B`，最后松开 `RB`。预期依次收到 `data: 50`、`data: 51`、`data: 52`、`data: 53`，每个码各一次。若 VR 同时发布，过滤结果也会包含 VR 的数采事件。
+
+> **已知告警**　当 `arms_target_manager` 的 [VrInput](../arms_target_manager/src/vr/VrInput.cpp) 订阅同一话题时，可能看到 `[arms_target_manager]: 🔘 未知按键事件 50`（50–53 均可能出现）。[VrTeleopHandler::onButton](../arms_target_manager/src/VrTeleopHandler.cpp) 没有为这些数采码定义运动控制动作，会记录告警并返回。该日志每 5 秒最多输出一次，不影响数采作业独立接收消息。请用话题输出核对发送次数，用数采作业自身的反馈确认执行结果。
 
 ## 4. 键盘遥操
 
@@ -222,9 +257,10 @@ sudo udevadm control --reload-rules
 | `/body_joint_controller/waist_lifting_command` | `std_msgs/Float64` | 手柄 / 键盘 | 键盘固定发 0 |
 | `/body_joint_controller/waist_turning_command` | `std_msgs/Float64` | 手柄 / 键盘 | 键盘固定发 0 |
 | `/fsm_command` | `std_msgs/Int32` | **仅手柄** | 键盘 / 脚踏板不发 |
-| `teleop/controller_state` | `std_msgs/Int32` | **本包仅脚踏板**（VR 面键由 fa-py 等同话题发布） | **修改链路**：相对名，须与 ATM 同 ns；不表示当前模式 |
+| `/teleop/controller_state` | `std_msgs/Int32` | 手柄（与 VR 共用） | 绝对名，数采事件码 50–53，联调及已知告警见 3.6 |
+| `teleop/controller_state` | `std_msgs/Int32` | 脚踏板（与 VR 共用） | 相对名，与 ATM 同命名空间，用于修改 VR 遥操状态 |
 
-事件总线的**反馈链路**由 ATM `VrSession`（`ModeReporter`）发布同 ns 下的 `teleop/mode_state`（`TeleopModeState`），不在本包节点内发出。脚踏改镜像 / UPDATE / pause 后请在对应命名空间下 `ros2 topic echo /<ns>/teleop/mode_state` 验收。
+VR 和脚踏板事件的**反馈链路**由 ATM `VrSession`（`ModeReporter`）发布同 ns 下的 `teleop/mode_state`（`TeleopModeState`），不在本包节点内发出。脚踏改镜像 / UPDATE / pause 后请在对应命名空间下 `ros2 topic echo /<ns>/teleop/mode_state` 验收。
 
 速度字段：键盘 `speed_level` 为 1–10，`speed_scale = level * 0.1`；手柄 `0`=LOW / `1`=HIGH，比例由配置的 low/high scale 决定。
 
