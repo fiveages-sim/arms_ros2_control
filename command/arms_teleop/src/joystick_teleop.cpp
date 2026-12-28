@@ -14,6 +14,12 @@ namespace {
 
 constexpr float kNoHandCommand = std::numeric_limits<float>::quiet_NaN();
 
+// Same data collection codes as VR's XRTargetNode on /teleop/controller_state.
+constexpr int32_t kCollectionStart = 50;
+constexpr int32_t kCollectionStop = 51;
+constexpr int32_t kCollectionIntervention = 52;
+constexpr int32_t kCollectionDelete = 53;
+
 int param_int(rclcpp::Node * node, const char * name, int default_value)
 {
     node->declare_parameter(name, default_value);
@@ -45,7 +51,7 @@ JoystickTeleop::JoystickTeleop() : Node("joystick_teleop_node") {
     // FSM 话题使用相对名：多机器人部署时靠命名空间隔离（/<ns>/fsm_command）。
     fsm_command_publisher_ = create_publisher<std_msgs::msg::Int32>("fsm_command", 10);
     event_publisher_ = create_publisher<std_msgs::msg::Int32>(
-        "teleop/joystick_event", rclcpp::QoS(10).reliable());
+        "/teleop/controller_state", rclcpp::QoS(10).reliable());
     chassis_publisher_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
     fsm_state_subscription_ = create_subscription<std_msgs::msg::Int32>(
         "fsm_state", rclcpp::QoS(1).reliable().transient_local(),
@@ -120,7 +126,9 @@ JoystickTeleop::JoystickTeleop() : Node("joystick_teleop_node") {
     RCLCPP_INFO(get_logger(), "🎮 Joystick control is DISABLED by default. Press right stick to enable.");
     RCLCPP_INFO(get_logger(), "🎮 Control Mode: release RB alone to switch ARM/CHASSIS (Current: %s)",
                 current_mode_ == ARM_MODE ? "ARM" : "CHASSIS");
-    RCLCPP_INFO(get_logger(), "🎮 teleop/joystick_event: RB+X/Y/A/B = 60/61/62/63");
+    RCLCPP_INFO(get_logger(), "🎮 %s: RB+X=start (%d), RB+Y=stop (%d), RB+A=intervention (%d), RB+B=delete (%d)",
+                event_publisher_->get_topic_name(), kCollectionStart, kCollectionStop,
+                kCollectionIntervention, kCollectionDelete);
     RCLCPP_INFO(get_logger(), "🎮 Normal Mode: A=switch arm, X=toggle gripper, LT/RT=gripper ratio, Left stick=switch speed");
     RCLCPP_INFO(get_logger(), "🎮 FSM Mode (LB pressed): LB+A=HOME, LB+B=HOLD, LB+Y=MOVEJ, LB+START=OCS2");
     RCLCPP_INFO(get_logger(), "🎮 Speed mode: Left stick button=toggle high/low speed (Current: %s)", 
@@ -305,10 +313,10 @@ void JoystickTeleop::updateFaceButtons(const sensor_msgs::msg::Joy::SharedPtr& m
             }
         }
     };
-    update(x_button_, map.x_button, 60);
-    update(y_button_, map.y_button, 61);
-    update(a_button_, map.a_button, 62);
-    update(b_button_, map.b_button, 63);
+    update(x_button_, map.x_button, kCollectionStart);
+    update(y_button_, map.y_button, kCollectionStop);
+    update(a_button_, map.a_button, kCollectionIntervention);
+    update(b_button_, map.b_button, kCollectionDelete);
 
     if (!rb) {
         if (rb_state_ == RbState::Pressed) switchControlMode();
