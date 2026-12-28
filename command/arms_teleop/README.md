@@ -94,7 +94,7 @@ ros2 launch arms_teleop joystick_teleop.launch.py config:=default joy_driver:=jo
 
 节点侧还有 `mirror_movement`、`speed.*`、`chassis.*`、`button_mapping.*`、`axes_mapping.*` 等 ROS 参数，一般由映射 YAML 提供。
 
-### 3.6 手柄数采事件
+### 3.6 手柄新增事件码
 
 `joystick_teleop` 复用 VR 数采作业的话题和事件码。正常启动手柄节点即可发送，无需启动 VR。本包只发布事件，数采作业负责执行操作。
 
