@@ -1187,3 +1187,21 @@ TEST(VrTeleop, GripperPercentFollowsTriggerAfterTakeover)
     ASSERT_TRUE(harness.waitFor([&] { return harness.gripperPercentCount() > 0; }));
     EXPECT_NEAR(harness.gripperPercent(), 0.5, 1e-6);
 }
+
+TEST(VrTeleop, ExternalButtonEventsAreSilentlyIgnored)
+{
+    TeleopHarness harness;
+    harness.enterNormalUpdate();
+
+    const size_t fsm_before = harness.fsmCommands().size();
+    const int gripper_before = harness.gripperPercentCount();
+    for (int32_t code : {50, 51, 52, 53})
+    {
+        harness.sendButton(code);
+    }
+    harness.spin(150);
+
+    EXPECT_EQ(harness.fsmCommands().size(), fsm_before);
+    EXPECT_EQ(harness.gripperPercentCount(), gripper_before);
+    EXPECT_TRUE(harness.modeStateUpdate());
+}

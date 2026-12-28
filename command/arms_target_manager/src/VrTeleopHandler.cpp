@@ -553,6 +553,13 @@ namespace arms_ros2_control::command
         {
             return;
         }
+        // 50–53 为外部订阅方消费的事件码，运动控制侧静默忽略；
+        // 同时标记对应 VR 握把已消费（50/51/52 对应右握把，53 对应左握把），防止松手触发短按。
+        if (code >= 50 && code <= 53)
+        {
+            grips_->markConsumed(code == 53, code != 53);
+            return;
+        }
 
         Action action = decodeAction(code);
         if (action == Action::None)
