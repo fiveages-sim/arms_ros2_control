@@ -22,6 +22,8 @@ public:
 
 private:
     void joy_callback(sensor_msgs::msg::Joy::SharedPtr msg);
+    void updateFaceButtons(const sensor_msgs::msg::Joy::SharedPtr& msg);
+    void switchControlMode();
     void processButtons(const sensor_msgs::msg::Joy::SharedPtr msg);
     void processAxes(const sensor_msgs::msg::Joy::SharedPtr msg);
     void processChassisAxes(const sensor_msgs::msg::Joy::SharedPtr msg);
@@ -45,6 +47,7 @@ private:
     rclcpp::Publisher<arms_ros2_control_msgs::msg::Inputs>::SharedPtr publisher_;
     rclcpp::Publisher<arms_ros2_control_msgs::msg::TeleopMode>::SharedPtr teleop_mode_publisher_;
     rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr fsm_command_publisher_;
+    rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr event_publisher_;
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr chassis_publisher_;
     rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr subscription_;
 
@@ -69,12 +72,22 @@ private:
     ControlMode current_mode_;
     
     // Button state tracking for edge detection
-    bool last_x_pressed_;
-    bool last_a_pressed_;
-    bool last_b_pressed_;
-    bool last_y_pressed_;
+    // Sample each Joy frame. Either an RB event or the normal handler takes the press.
+    struct FaceButton {
+        bool down{false};
+        bool consumed{false};
+        bool seen_with_lb{false};
+
+        bool takePress() {
+            if (!down || consumed) return false;
+            consumed = true;
+            return true;
+        }
+    };
+    FaceButton x_button_, y_button_, a_button_, b_button_;
     bool last_lb_pressed_;
-    bool last_rb_pressed_;
+    enum class RbState { Idle, Pressed, Consumed };
+    RbState rb_state_{RbState::Idle};
     bool last_back_pressed_;
     bool last_start_pressed_;
     bool last_left_stick_pressed_;

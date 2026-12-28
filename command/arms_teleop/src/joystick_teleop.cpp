@@ -14,6 +14,12 @@ namespace {
 
 constexpr float kNoHandCommand = std::numeric_limits<float>::quiet_NaN();
 
+// Same data collection codes as VR's XRTargetNode on /teleop/controller_state.
+constexpr int32_t kCollectionStart = 50;
+constexpr int32_t kCollectionStop = 51;
+constexpr int32_t kCollectionIntervention = 52;
+constexpr int32_t kCollectionDelete = 53;
+
 int param_int(rclcpp::Node * node, const char * name, int default_value)
 {
     node->declare_parameter(name, default_value);
@@ -44,6 +50,8 @@ JoystickTeleop::JoystickTeleop() : Node("joystick_teleop_node") {
     }
     // FSM 话题使用相对名：多机器人部署时靠命名空间隔离（/<ns>/fsm_command）。
     fsm_command_publisher_ = create_publisher<std_msgs::msg::Int32>("fsm_command", 10);
+    event_publisher_ = create_publisher<std_msgs::msg::Int32>(
+        "/teleop/controller_state", rclcpp::QoS(10).reliable());
     chassis_publisher_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
     fsm_state_subscription_ = create_subscription<std_msgs::msg::Int32>(
         "fsm_state", rclcpp::QoS(1).reliable().transient_local(),
@@ -81,12 +89,7 @@ JoystickTeleop::JoystickTeleop() : Node("joystick_teleop_node") {
     current_mode_ = ARM_MODE; // Start with arm control mode
     
     // Initialize button states
-    last_x_pressed_ = false;
-    last_a_pressed_ = false;
-    last_b_pressed_ = false;
-    last_y_pressed_ = false;
     last_lb_pressed_ = false;
-    last_rb_pressed_ = false;
     last_back_pressed_ = false;
     last_start_pressed_ = false;
     last_left_stick_pressed_ = false;
@@ -121,8 +124,11 @@ JoystickTeleop::JoystickTeleop() : Node("joystick_teleop_node") {
     
     RCLCPP_INFO(get_logger(), "🎮 JoystickTeleop created");
     RCLCPP_INFO(get_logger(), "🎮 Joystick control is DISABLED by default. Press right stick to enable.");
-    RCLCPP_INFO(get_logger(), "🎮 Control Mode: RB=switch between ARM and CHASSIS (Current: %s)", 
+    RCLCPP_INFO(get_logger(), "🎮 Control Mode: release RB alone to switch ARM/CHASSIS (Current: %s)",
                 current_mode_ == ARM_MODE ? "ARM" : "CHASSIS");
+    RCLCPP_INFO(get_logger(), "🎮 %s (when enabled): RB+X=start (%d), RB+Y=stop (%d), RB+A=intervention (%d), RB+B=delete (%d)",
+                event_publisher_->get_topic_name(), kCollectionStart, kCollectionStop,
+                kCollectionIntervention, kCollectionDelete);
     RCLCPP_INFO(get_logger(), "🎮 Normal Mode: A=switch arm, X=toggle gripper, LT/RT=gripper ratio, Left stick=switch speed");
     RCLCPP_INFO(get_logger(), "🎮 FSM Mode (LB pressed): LB+A=HOME, LB+B=HOLD, LB+Y=MOVEJ, LB+START=OCS2");
     RCLCPP_INFO(get_logger(), "🎮 Speed mode: Left stick button=toggle high/low speed (Current: %s)", 
@@ -237,6 +243,9 @@ void JoystickTeleop::publishTeleopMode() {
 }
 
 void JoystickTeleop::joy_callback(sensor_msgs::msg::Joy::SharedPtr msg) {
+    // A short chord can start and end between two 20 Hz motion updates.
+    updateFaceButtons(msg);
+
     // Check update frequency
     auto currentTime = now();
     double timeSinceLastUpdate = (currentTime - lastUpdateTime_).seconds();
@@ -273,6 +282,111 @@ void JoystickTeleop::joy_callback(sensor_msgs::msg::Joy::SharedPtr msg) {
     }
 }
 
+void JoystickTeleop::updateFaceButtons(const sensor_msgs::msg::Joy::SharedPtr& msg) {
+    const auto& map = button_map_;
+    const int last = std::max({map.rb_button, map.lb_button, map.x_button,
+                               map.y_button, map.a_button, map.b_button});
+    if (msg->buttons.size() <= static_cast<size_t>(last)) return;
+
+    const bool rb = isButtonPressed(msg, map.rb_button);
+    const bool lb = isButtonPressed(msg, map.lb_button);
+    if (rb && rb_state_ == RbState::Idle) {
+        rb_state_ = RbState::Pressed;
+    }
+    if (rb && lb) {
+        // LB has priority for FSM commands, including HOLD.
+        rb_state_ = RbState::Consumed;
+    }
+
+    struct FaceAction {
+        FaceButton* key;
+        int index;
+        int32_t code;
+        const char* label;
+    };
+    const FaceAction actions[] = {
+        {&x_button_, map.x_button, kCollectionStart, "RB+X (start)"},
+        {&y_button_, map.y_button, kCollectionStop, "RB+Y (stop)"},
+        {&a_button_, map.a_button, kCollectionIntervention, "RB+A (intervention)"},
+        {&b_button_, map.b_button, kCollectionDelete, "RB+B (delete)"},
+    };
+
+    for (const auto& action : actions) {
+        action.key->down = isButtonPressed(msg, action.index);
+        if (!action.key->down) {
+            action.key->consumed = false;
+            action.key->seen_with_lb = false;
+        } else if (lb) {
+            // Face buttons pressed while LB is held belong to FSM combos, never RB events.
+            action.key->seen_with_lb = true;
+        }
+    }
+
+    if (rb && !lb) {
+        const FaceAction* pending_action = nullptr;
+        int pending_count = 0;
+        for (const auto& action : actions) {
+            if (action.key->down && !action.key->consumed && !action.key->seen_with_lb) {
+                // Consume both RB and the face button so releasing either key cannot
+                // trigger mode switch, arm switch, or gripper toggle.
+                action.key->consumed = true;
+                rb_state_ = RbState::Consumed;
+                if (pending_count == 0) {
+                    pending_action = &action;
+                }
+                ++pending_count;
+            }
+        }
+        if (pending_count == 1) {
+            if (!enabled_) {
+                RCLCPP_INFO(get_logger(),
+                            "🎮 Ignored %s (%d): joystick control is DISABLED (press right stick to enable)",
+                            pending_action->label, pending_action->code);
+            } else {
+                std_msgs::msg::Int32 event;
+                event.data = pending_action->code;
+                event_publisher_->publish(event);
+                RCLCPP_INFO(get_logger(), "🎮 Event %s -> %d on %s",
+                            pending_action->label, pending_action->code,
+                            event_publisher_->get_topic_name());
+            }
+        } else if (pending_count > 1) {
+            RCLCPP_WARN(get_logger(),
+                        "🎮 Ignored ambiguous simultaneous RB face-button chord (%d keys)",
+                        pending_count);
+        }
+    }
+
+    if (!rb) {
+        if (rb_state_ == RbState::Pressed) switchControlMode();
+        rb_state_ = RbState::Idle;
+    }
+}
+
+void JoystickTeleop::switchControlMode() {
+    current_mode_ = (current_mode_ == ARM_MODE) ? CHASSIS_MODE : ARM_MODE;
+    RCLCPP_INFO(get_logger(), "🎮 Control mode switched to: %s",
+                current_mode_ == ARM_MODE ? "ARM" : "CHASSIS");
+
+    // Reset commands when switching modes
+    if (current_mode_ == ARM_MODE) {
+        chassis_cmd_.linear.x = 0.0;
+        chassis_cmd_.linear.y = 0.0;
+        chassis_cmd_.angular.z = 0.0;
+        publishChassisCommand();
+    } else {
+        inputs_.hand_command = kNoHandCommand;
+        inputs_.x = 0.0;
+        inputs_.y = 0.0;
+        inputs_.z = 0.0;
+        inputs_.roll = 0.0;
+        inputs_.pitch = 0.0;
+        inputs_.yaw = 0.0;
+        publisher_->publish(inputs_);
+    }
+    publishTeleopMode();
+}
+
 void JoystickTeleop::processButtons(const sensor_msgs::msg::Joy::SharedPtr msg) {
     // Check if we have enough buttons
     size_t max_button_index = std::max({
@@ -287,12 +401,7 @@ void JoystickTeleop::processButtons(const sensor_msgs::msg::Joy::SharedPtr msg) 
     }
 
     // Check button states using configured mapping
-    bool x_pressed = msg->buttons[button_map_.x_button];
-    bool a_pressed = msg->buttons[button_map_.a_button];
-    bool b_pressed = msg->buttons[button_map_.b_button];
-    bool y_pressed = msg->buttons[button_map_.y_button];
     bool lb_pressed = msg->buttons[button_map_.lb_button];
-    bool rb_pressed = msg->buttons[button_map_.rb_button];
     bool back_pressed = msg->buttons[button_map_.back_button];
     bool start_pressed = msg->buttons[button_map_.start_button];
     bool left_stick_pressed = msg->buttons[button_map_.left_stick_button];
@@ -300,13 +409,12 @@ void JoystickTeleop::processButtons(const sensor_msgs::msg::Joy::SharedPtr msg) 
 
     // Detect button press events (rising edge) - BEFORE updating last states
     bool right_stick_just_pressed = right_stick_pressed && !last_right_stick_pressed_;
-    bool a_just_pressed = a_pressed && !last_a_pressed_;
-    bool b_just_pressed = b_pressed && !last_b_pressed_;
-    bool y_just_pressed = y_pressed && !last_y_pressed_;
-    bool x_just_pressed = x_pressed && !last_x_pressed_;
+    const bool a_just_pressed = a_button_.takePress();
+    const bool b_just_pressed = b_button_.takePress();
+    const bool y_just_pressed = y_button_.takePress();
+    const bool x_just_pressed = x_button_.takePress();
     bool start_just_pressed = start_pressed && !last_start_pressed_;
     bool left_stick_just_pressed = left_stick_pressed && !last_left_stick_pressed_;
-    bool rb_just_pressed = rb_pressed && !last_rb_pressed_;
     bool back_just_pressed = back_pressed && !last_back_pressed_;
 
     // Process button events
@@ -332,30 +440,6 @@ void JoystickTeleop::processButtons(const sensor_msgs::msg::Joy::SharedPtr msg) 
                 chassis_cmd_.angular.z = 0.0;
                 publishChassisCommand();
             }
-        }
-        publishTeleopMode();
-    }
-    
-    // RB button: switch between ARM and CHASSIS control modes
-    if (rb_just_pressed) {
-        current_mode_ = (current_mode_ == ARM_MODE) ? CHASSIS_MODE : ARM_MODE;
-        RCLCPP_INFO(get_logger(), "🎮 Control mode switched to: %s", 
-                    current_mode_ == ARM_MODE ? "ARM" : "CHASSIS");
-        
-        // Reset commands when switching modes
-        if (current_mode_ == ARM_MODE) {
-            chassis_cmd_.linear.x = 0.0;
-            chassis_cmd_.linear.y = 0.0;
-            chassis_cmd_.angular.z = 0.0;
-            publishChassisCommand();
-        } else {
-            inputs_.x = 0.0;
-            inputs_.y = 0.0;
-            inputs_.z = 0.0;
-            inputs_.roll = 0.0;
-            inputs_.pitch = 0.0;
-            inputs_.yaw = 0.0;
-            publisher_->publish(inputs_);
         }
         publishTeleopMode();
     }
@@ -448,12 +532,7 @@ void JoystickTeleop::processButtons(const sensor_msgs::msg::Joy::SharedPtr msg) 
     }
 
     // Update last button states AFTER processing
-    last_x_pressed_ = x_pressed;
-    last_a_pressed_ = a_pressed;
-    last_b_pressed_ = b_pressed;
-    last_y_pressed_ = y_pressed;
     last_lb_pressed_ = lb_pressed;
-    last_rb_pressed_ = rb_pressed;
     last_back_pressed_ = back_pressed;
     last_start_pressed_ = start_pressed;
     last_left_stick_pressed_ = left_stick_pressed;
