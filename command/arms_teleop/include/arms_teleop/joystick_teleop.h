@@ -22,6 +22,7 @@ public:
 
 private:
     void joy_callback(sensor_msgs::msg::Joy::SharedPtr msg);
+    void updateDpadEvents(const sensor_msgs::msg::Joy::SharedPtr& msg);
     void processButtons(const sensor_msgs::msg::Joy::SharedPtr msg);
     void processAxes(const sensor_msgs::msg::Joy::SharedPtr msg);
     void processChassisAxes(const sensor_msgs::msg::Joy::SharedPtr msg);
@@ -34,7 +35,15 @@ private:
         double x{0.0};
         double y{0.0};
     };
+    struct DpadButtons {
+        bool up{false};
+        bool down{false};
+        bool left{false};
+        bool right{false};
+    };
     DpadAxes readDpad(const sensor_msgs::msg::Joy::SharedPtr msg) const;
+    DpadButtons readDpadButtons(const sensor_msgs::msg::Joy::SharedPtr& msg) const;
+    DpadAxes readDpadForMotion(const sensor_msgs::msg::Joy::SharedPtr& msg) const;
     void loadParameters();
     void printButtonMapping();
     void publishTeleopMode();
@@ -45,6 +54,7 @@ private:
     rclcpp::Publisher<arms_ros2_control_msgs::msg::Inputs>::SharedPtr publisher_;
     rclcpp::Publisher<arms_ros2_control_msgs::msg::TeleopMode>::SharedPtr teleop_mode_publisher_;
     rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr fsm_command_publisher_;
+    rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr event_publisher_;
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr chassis_publisher_;
     rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr subscription_;
 
@@ -79,6 +89,13 @@ private:
     bool last_start_pressed_;
     bool last_left_stick_pressed_;
     bool last_right_stick_pressed_;
+
+    // Sample D-Pad each Joy frame for LB + D-Pad events and post-chord motion suppression.
+    struct DpadKey {
+        bool down{false};
+        bool consumed_by_event{false};
+    };
+    DpadKey dpad_up_, dpad_down_, dpad_left_, dpad_right_;
     
     // Target arm selection (1=left, 2=right)
     int32_t currentTarget_;

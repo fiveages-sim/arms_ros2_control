@@ -14,6 +14,12 @@ namespace {
 
 constexpr float kNoHandCommand = std::numeric_limits<float>::quiet_NaN();
 
+// Custom button event codes published on /teleop/controller_state.
+constexpr int32_t kEventCodeLbUp = 50;
+constexpr int32_t kEventCodeLbDown = 51;
+constexpr int32_t kEventCodeLbLeft = 52;
+constexpr int32_t kEventCodeLbRight = 53;
+
 int param_int(rclcpp::Node * node, const char * name, int default_value)
 {
     node->declare_parameter(name, default_value);
@@ -44,6 +50,8 @@ JoystickTeleop::JoystickTeleop() : Node("joystick_teleop_node") {
     }
     // FSM 话题使用相对名：多机器人部署时靠命名空间隔离（/<ns>/fsm_command）。
     fsm_command_publisher_ = create_publisher<std_msgs::msg::Int32>("fsm_command", 10);
+    event_publisher_ = create_publisher<std_msgs::msg::Int32>(
+        "/teleop/controller_state", rclcpp::QoS(10).reliable());
     chassis_publisher_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
     fsm_state_subscription_ = create_subscription<std_msgs::msg::Int32>(
         "fsm_state", rclcpp::QoS(1).reliable().transient_local(),
@@ -121,8 +129,11 @@ JoystickTeleop::JoystickTeleop() : Node("joystick_teleop_node") {
     
     RCLCPP_INFO(get_logger(), "🎮 JoystickTeleop created");
     RCLCPP_INFO(get_logger(), "🎮 Joystick control is DISABLED by default. Press right stick to enable.");
-    RCLCPP_INFO(get_logger(), "🎮 Control Mode: RB=switch between ARM and CHASSIS (Current: %s)", 
+    RCLCPP_INFO(get_logger(), "🎮 Control Mode: RB=switch between ARM and CHASSIS (Current: %s)",
                 current_mode_ == ARM_MODE ? "ARM" : "CHASSIS");
+    RCLCPP_INFO(get_logger(), "🎮 %s (when enabled): LB+D-Pad Up=%d, Down=%d, Left=%d, Right=%d",
+                event_publisher_->get_topic_name(), kEventCodeLbUp, kEventCodeLbDown,
+                kEventCodeLbLeft, kEventCodeLbRight);
     RCLCPP_INFO(get_logger(), "🎮 Normal Mode: A=switch arm, X=toggle gripper, LT/RT=gripper ratio, Left stick=switch speed");
     RCLCPP_INFO(get_logger(), "🎮 FSM Mode (LB pressed): LB+A=HOME, LB+B=HOLD, LB+Y=MOVEJ, LB+START=OCS2");
     RCLCPP_INFO(get_logger(), "🎮 Speed mode: Left stick button=toggle high/low speed (Current: %s)", 
@@ -237,6 +248,9 @@ void JoystickTeleop::publishTeleopMode() {
 }
 
 void JoystickTeleop::joy_callback(sensor_msgs::msg::Joy::SharedPtr msg) {
+    // A short LB + D-Pad tap can start and end between two 20 Hz motion updates.
+    updateDpadEvents(msg);
+
     // Check update frequency
     auto currentTime = now();
     double timeSinceLastUpdate = (currentTime - lastUpdateTime_).seconds();
@@ -269,6 +283,62 @@ void JoystickTeleop::joy_callback(sensor_msgs::msg::Joy::SharedPtr msg) {
             // Chassis control mode
             processChassisAxes(msg);
             publishChassisCommand();
+        }
+    }
+}
+
+void JoystickTeleop::updateDpadEvents(const sensor_msgs::msg::Joy::SharedPtr& msg) {
+    const bool lb = isButtonPressed(msg, button_map_.lb_button);
+    const DpadButtons cur = readDpadButtons(msg);
+
+    struct DpadAction {
+        DpadKey* key;
+        bool pressed;
+        int32_t code;
+        const char* label;
+    };
+    const DpadAction actions[] = {
+        {&dpad_up_, cur.up, kEventCodeLbUp, "LB+D-Pad Up"},
+        {&dpad_down_, cur.down, kEventCodeLbDown, "LB+D-Pad Down"},
+        {&dpad_left_, cur.left, kEventCodeLbLeft, "LB+D-Pad Left"},
+        {&dpad_right_, cur.right, kEventCodeLbRight, "LB+D-Pad Right"},
+    };
+
+    int total_down = 0;
+    int newly_pressed_count = 0;
+    const DpadAction* newly_pressed = nullptr;
+
+    for (const auto& action : actions) {
+        const bool was_down = action.key->down;
+        action.key->down = action.pressed;
+        if (!action.key->down) {
+            action.key->consumed_by_event = false;
+            continue;
+        }
+        ++total_down;
+        if (lb && !was_down) {
+            action.key->consumed_by_event = true;
+            if (newly_pressed_count == 0) {
+                newly_pressed = &action;
+            }
+            ++newly_pressed_count;
+        }
+    }
+
+    // Only emit on a clean single-direction press while LB is held; diagonal/multi-direction
+    // presses (total_down > 1) are silently ignored to avoid accidental events on circular D-Pads.
+    if (lb && total_down == 1 && newly_pressed_count == 1) {
+        if (!enabled_) {
+            RCLCPP_INFO(get_logger(),
+                        "🎮 Ignored %s (%d): joystick control is DISABLED (press right stick to enable)",
+                        newly_pressed->label, newly_pressed->code);
+        } else {
+            std_msgs::msg::Int32 event;
+            event.data = newly_pressed->code;
+            event_publisher_->publish(event);
+            RCLCPP_INFO(get_logger(), "🎮 Event %s -> %d on %s",
+                        newly_pressed->label, newly_pressed->code,
+                        event_publisher_->get_topic_name());
         }
     }
 }
@@ -335,13 +405,13 @@ void JoystickTeleop::processButtons(const sensor_msgs::msg::Joy::SharedPtr msg) 
         }
         publishTeleopMode();
     }
-    
+
     // RB button: switch between ARM and CHASSIS control modes
     if (rb_just_pressed) {
         current_mode_ = (current_mode_ == ARM_MODE) ? CHASSIS_MODE : ARM_MODE;
-        RCLCPP_INFO(get_logger(), "🎮 Control mode switched to: %s", 
+        RCLCPP_INFO(get_logger(), "🎮 Control mode switched to: %s",
                     current_mode_ == ARM_MODE ? "ARM" : "CHASSIS");
-        
+
         // Reset commands when switching modes
         if (current_mode_ == ARM_MODE) {
             chassis_cmd_.linear.x = 0.0;
@@ -498,6 +568,41 @@ JoystickTeleop::DpadAxes JoystickTeleop::readDpad(
     return dpad;
 }
 
+JoystickTeleop::DpadButtons JoystickTeleop::readDpadButtons(
+    const sensor_msgs::msg::Joy::SharedPtr& msg) const
+{
+    DpadButtons buttons;
+    if (button_map_.dpad_up >= 0) {
+        buttons.up = isButtonPressed(msg, button_map_.dpad_up);
+        buttons.down = isButtonPressed(msg, button_map_.dpad_down);
+        buttons.left = isButtonPressed(msg, button_map_.dpad_left);
+        buttons.right = isButtonPressed(msg, button_map_.dpad_right);
+        return buttons;
+    }
+
+    const auto dpad = readDpad(msg);
+    buttons.up = dpad.y > 0.5;
+    buttons.down = dpad.y < -0.5;
+    buttons.left = dpad.x > 0.5;
+    buttons.right = dpad.x < -0.5;
+    return buttons;
+}
+
+JoystickTeleop::DpadAxes JoystickTeleop::readDpadForMotion(
+    const sensor_msgs::msg::Joy::SharedPtr& msg) const
+{
+    auto dpad = readDpad(msg);
+    if ((dpad.y > 0.0 && dpad_up_.consumed_by_event) ||
+        (dpad.y < 0.0 && dpad_down_.consumed_by_event)) {
+        dpad.y = 0.0;
+    }
+    if ((dpad.x > 0.0 && dpad_left_.consumed_by_event) ||
+        (dpad.x < 0.0 && dpad_right_.consumed_by_event)) {
+        dpad.x = 0.0;
+    }
+    return dpad;
+}
+
 void JoystickTeleop::processAxes(const sensor_msgs::msg::Joy::SharedPtr msg) {
     size_t max_axis_index = std::max({
         axes_map_.left_stick_x, axes_map_.left_stick_y,
@@ -526,7 +631,7 @@ void JoystickTeleop::processAxes(const sensor_msgs::msg::Joy::SharedPtr msg) {
         right_stick_x = -right_stick_x;
     }
 
-    auto dpad = readDpad(msg);
+    auto dpad = readDpadForMotion(msg);
     double dpad_x = dpad.x;
     double dpad_y = dpad.y;
 
@@ -627,7 +732,8 @@ void JoystickTeleop::processChassisAxes(const sensor_msgs::msg::Joy::SharedPtr m
 
     // Right stick X: chassis rotation (angular.z)
     double right_stick_x = applyDeadzone(msg->axes[axes_map_.right_stick_x], axes_map_.deadzone);
-    const auto dpad = readDpad(msg);
+    const bool lb_pressed = isButtonPressed(msg, button_map_.lb_button);
+    const auto dpad = lb_pressed ? DpadAxes{} : readDpadForMotion(msg);
     const double dpad_x = dpad.x;
     const double dpad_y = dpad.y;
 

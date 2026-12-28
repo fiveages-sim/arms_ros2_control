@@ -18,8 +18,8 @@
 
 | 节点 | 输入 | 主要输出 | 说明 |
 |------|------|----------|------|
-| `joystick_teleop` | `sensor_msgs/Joy` | `control_input`、`teleop_mode`、`/cmd_vel`、腰部指令、`/fsm_command` | 经 launch 选 `game_controller_node` 或 `joy_node` |
-| `keyboard_teleop` | 终端 stdin（TTY） | 与手柄相同，**不发布** `/fsm_command` | 独立终端运行；参数可调 |
+| `joystick_teleop` | `sensor_msgs/Joy` | `control_input`、`teleop_mode`、`/cmd_vel`、腰部指令、`/fsm_command`、`/teleop/controller_state` | 经 launch 选 `game_controller_node` 或 `joy_node` |
+| `keyboard_teleop` | 终端 stdin（TTY） | 与手柄相同，**不发布** `/fsm_command` 和 `/teleop/controller_state` | 独立终端运行；参数可调 |
 | `foot_pedal_teleop` | Linux evdev 键盘设备 | `teleop/controller_state`（`std_msgs/Int32`） | **只发修改事件**给 ATM 的 `VrTeleopHandler`；当前模式读 ATM 的 `teleop/mode_state`；须与 ATM 同命名空间；不发 `fsm_command` |
 
 ## 2. 编译
@@ -93,6 +93,34 @@ ros2 launch arms_teleop joystick_teleop.launch.py config:=default joy_driver:=jo
 - FSM（按住 `LB`）：`LB+A` HOME，`LB+B` HOLD，`LB+Y` MOVEJ，`LB+START` OCS2。
 
 节点侧还有 `mirror_movement`、`speed.*`、`chassis.*`、`button_mapping.*`、`axes_mapping.*` 等 ROS 参数，一般由映射 YAML 提供。
+
+### 3.6 手柄事件码
+
+手柄控制**已使能**（按下右摇杆启用）后，可通过 `LB + 十字键` 向 `/teleop/controller_state` 发布 `std_msgs/msg/Int32` 事件码；本节点仅负责发送事件码，下游如何消费与处理由外部订阅方自行定义。
+
+| 手柄组合键 | `data` |
+|------------|--------|
+| `LB + 十字键上` | 50 |
+| `LB + 十字键下` | 51 |
+| `LB + 十字键左` | 52 |
+| `LB + 十字键右` | 53 |
+
+- **使能条件**：仅在手柄控制已使能时发布；未使能时不发送 `/teleop/controller_state` 消息。
+- **触发方式**：按住 `LB` 后单按十字键方向（同时兼容按键型和轴型十字键）。每次按下发布一条消息，长按不重复，松开和空闲时不发 `0`；持续按住 `LB` 依次点按不同方向会逐个发送对应事件码。同一帧斜按多方向时静默忽略（不发事件、不产生告警）。
+- **运动抑制**：按住 `LB` 期间十字键不驱动手臂姿态或腰部升降/转向；触发事件后若先松开 `LB`，在松开该十字键方向前不会触发姿态或腰部动作。
+- **ATM 兼容**：`arms_target_manager` 的 [VrTeleopHandler::onButton](../arms_target_manager/src/VrTeleopHandler.cpp) 对 `50`–`53` 静默忽略，不影响遥操运动控制。
+
+| 接口项 | 约定 |
+|--------|------|
+| ROS 2 话题 | `/teleop/controller_state`（绝对名，不随节点命名空间变化；多机部署时需显式重映射或隔离 ROS 域） |
+| 消息类型 | `std_msgs/msg/Int32`（事件码在 `data` 字段） |
+| 发布端 QoS | Reliable、Volatile、Keep Last 10（晚加入的订阅者不会收到历史事件） |
+
+```bash
+# 验证事件发布（按下右摇杆启用手柄控制后测试）
+ros2 topic info /teleop/controller_state --verbose
+ros2 topic echo /teleop/controller_state std_msgs/msg/Int32 --filter '50 <= m.data <= 53'
+```
 
 ## 4. 键盘遥操
 
@@ -222,9 +250,10 @@ sudo udevadm control --reload-rules
 | `/body_joint_controller/waist_lifting_command` | `std_msgs/Float64` | 手柄 / 键盘 | 键盘固定发 0 |
 | `/body_joint_controller/waist_turning_command` | `std_msgs/Float64` | 手柄 / 键盘 | 键盘固定发 0 |
 | `/fsm_command` | `std_msgs/Int32` | **仅手柄** | 键盘 / 脚踏板不发 |
-| `teleop/controller_state` | `std_msgs/Int32` | **本包仅脚踏板**（VR 面键由 fa-py 等同话题发布） | **修改链路**：相对名，须与 ATM 同 ns；不表示当前模式 |
+| `/teleop/controller_state` | `std_msgs/Int32` | 手柄 | 绝对名，发布事件码 50–53，见 3.6 |
+| `teleop/controller_state` | `std_msgs/Int32` | 脚踏板（与 VR 共用） | 相对名，与 ATM 同命名空间，用于修改 VR 遥操状态 |
 
-事件总线的**反馈链路**由 ATM `VrSession`（`ModeReporter`）发布同 ns 下的 `teleop/mode_state`（`TeleopModeState`），不在本包节点内发出。脚踏改镜像 / UPDATE / pause 后请在对应命名空间下 `ros2 topic echo /<ns>/teleop/mode_state` 验收。
+VR 和脚踏板事件的**反馈链路**由 ATM `VrSession`（`ModeReporter`）发布同 ns 下的 `teleop/mode_state`（`TeleopModeState`），不在本包节点内发出。脚踏改镜像 / UPDATE / pause 后请在对应命名空间下 `ros2 topic echo /<ns>/teleop/mode_state` 验收。
 
 速度字段：键盘 `speed_level` 为 1–10，`speed_scale = level * 0.1`；手柄 `0`=LOW / `1`=HIGH，比例由配置的 low/high scale 决定。
 
