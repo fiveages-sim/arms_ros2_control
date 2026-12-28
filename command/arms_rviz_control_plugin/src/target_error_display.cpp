@@ -34,10 +34,13 @@ void TargetErrorDisplay::onInitialize() {
         "fsm_state", rclcpp::QoS(1).transient_local(),
         [data = data_](std_msgs::msg::Int32::ConstSharedPtr message) {
             std::lock_guard<std::mutex> lock(data->mutex);
-            // fsm_state: 3 = OCS2
-            const bool active = message->data == 3;
-            if (active != data->ocs2_active) {
-                data->ocs2_active = active;
+            // fsm_state: 3 = OCS2, 5 = COMPLIANCE
+            const bool ocs2 = message->data == 3;
+            const bool compliance = message->data == 5;
+            if (ocs2 != data->ocs2_active ||
+                compliance != data->compliance_active) {
+                data->ocs2_active = ocs2;
+                data->compliance_active = compliance;
                 ++data->fsm_generation;
                 for (auto& row : data->samples) row[0].valid = false;
                 data->mpc = {};
@@ -54,7 +57,7 @@ void TargetErrorDisplay::onInitialize() {
                 topics[row][side], rclcpp::SensorDataQoS().keep_last(1),
                 [data = data_, row, side](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
                     std::lock_guard<std::mutex> lock(data->mutex);
-                    if (side == 0 && !data->ocs2_active) return;
+                    if (side == 0 && !data->ocs2_active && !data->compliance_active) return;
                     Sample sample{*message, std::chrono::steady_clock::now(), true};
                     data->samples[row][side] = std::move(sample);
                 });
@@ -108,10 +111,12 @@ void TargetErrorDisplay::reset() {
 void TargetErrorDisplay::update(float wall_dt, float) {
     if (!isEnabled()) return;
     bool ocs2_active;
+    bool compliance_active;
     uint64_t generation;
     {
         std::lock_guard<std::mutex> lock(data_->mutex);
         ocs2_active = data_->ocs2_active;
+        compliance_active = data_->compliance_active;
         generation = data_->fsm_generation;
     }
     if (generation != fsm_generation_) {
@@ -121,17 +126,19 @@ void TargetErrorDisplay::update(float wall_dt, float) {
         fsm_generation_ = generation;
         elapsed_ = 1;
     }
-    if (!ocs2_active) {
+    if (!ocs2_active && !compliance_active) {
         if (dashboard_) dashboard_->hide();
         return;
     }
     if (!dashboard_) {
         dashboard_ = std::make_unique<ErrorDashboard>();
         dashboard_->setScale(scale_property_->getFloat());
+        dashboard_->setCompactPositionOnly(compliance_active);
         dashboard_->show();
         elapsed_ = 0;
         return;
     }
+    dashboard_->setCompactPositionOnly(compliance_active);
     dashboard_->show();
     elapsed_ += wall_dt;
     if (elapsed_ < 0.1f) return;
@@ -142,13 +149,17 @@ void TargetErrorDisplay::update(float wall_dt, float) {
     MpcSample mpc;
     {
         std::lock_guard<std::mutex> lock(data_->mutex);
-        if (!data_->ocs2_active || data_->fsm_generation != generation) {
+        if ((!data_->ocs2_active && !data_->compliance_active) ||
+            data_->fsm_generation != generation) {
             dashboard_->hide();
             return;
         }
         samples = data_->samples;
         mpc = data_->mpc;
-        if (data_->wbc_state_received) {
+        if (compliance_active) {
+            // COMPLIANCE 只显示左右臂位置误差；无当前/目标时由卡片给出等待提示。
+            active = {true, true, false, false, false};
+        } else if (data_->wbc_state_received) {
             active = data_->active;
         } else {
             active = {true, samples[1][1].valid, samples[2][1].valid, samples[3][1].valid, samples[4][1].valid};

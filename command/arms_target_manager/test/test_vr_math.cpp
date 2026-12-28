@@ -345,3 +345,18 @@ TEST(StickOffset, ClearResetsBothComponents)
     offset.clear();
     EXPECT_TRUE(offset.isZero());
 }
+
+TEST(FsmFlow, ComplianceStateIsKnownAndBackReturnsToHold)
+{
+    using arms_ros2_control::command::FsmIntent;
+    using arms_ros2_control::command::FsmState;
+    using arms_ros2_control::command::fsmStateName;
+    using arms_ros2_control::command::planFsmCommand;
+
+    EXPECT_EQ(static_cast<int32_t>(FsmState::Compliance), 5);
+    EXPECT_STREQ(fsmStateName(FsmState::Compliance), "COMPLIANCE");
+    EXPECT_FALSE(planFsmCommand(FsmState::Compliance, FsmIntent::Next).has_value());
+    const auto back = planFsmCommand(FsmState::Compliance, FsmIntent::Back);
+    ASSERT_TRUE(back.has_value());
+    EXPECT_EQ(*back, 2);
+}

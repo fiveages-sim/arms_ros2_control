@@ -9,14 +9,18 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Find dependencies
 find_package(ament_cmake REQUIRED)
+find_package(ament_index_cpp REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
 find_package(rviz_common REQUIRED)
 find_package(rviz_ogre_vendor REQUIRED)
 find_package(rviz_rendering REQUIRED)
 find_package(arms_controller_common REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(arms_ros2_control_msgs REQUIRED)
 
@@ -40,6 +44,8 @@ cmake_language(CALL qt${QT_VERSION_MAJOR}_wrap_cpp MOC_FILES
         include/arms_rviz_control_plugin/target_error_display.hpp
         include/arms_rviz_control_plugin/teleop_mode_display.hpp
         include/arms_rviz_control_plugin/switch_button.hpp
+        include/arms_rviz_control_plugin/compliance_force_panel.hpp
+        include/arms_rviz_control_plugin/compliance_path_widget.hpp
 )
 
 # 设置源代码文件列表
@@ -51,6 +57,9 @@ set(SRC_FILES
         src/target_error_display.cpp
         src/teleop_mode_display.cpp
         src/switch_button.cpp
+        src/compliance_force_panel.cpp
+        src/compliance_path_widget.cpp
+        src/payload_identification_panel.cpp
 )
 
 # Include directories
@@ -61,14 +70,18 @@ add_library(${PROJECT_NAME} SHARED ${MOC_FILES} ${SRC_FILES})
 
 target_link_libraries(${PROJECT_NAME} PUBLIC
   Qt${QT_VERSION_MAJOR}::Widgets
+  ament_index_cpp::ament_index_cpp
   ${rclcpp_TARGETS}
+  rclcpp_action::rclcpp_action
   rviz_common::rviz_common
   rviz_ogre_vendor::OgreOverlay
   rviz_rendering::rviz_rendering
   arms_controller_common::arms_controller_common
   ${sensor_msgs_TARGETS}
   ${std_msgs_TARGETS}
+  ${std_srvs_TARGETS}
   ${geometry_msgs_TARGETS}
+  ${visualization_msgs_TARGETS}
   tf2::tf2
   ${arms_ros2_control_msgs_TARGETS}
 )

@@ -50,6 +50,9 @@ namespace arms_controller_common
         size_t rightArmJointCount = 7;
         Eigen::VectorXd leftArmJoints;
         Eigen::VectorXd rightArmJoints;
+        // Per-snapshot auxiliary joints (waist/head). Empty retains the legacy
+        // model defaults; explicit snapshots keep measured and commanded FK distinct.
+        std::vector<std::pair<std::string, double>> auxiliaryJoints;
 
         RobotState(size_t left_count = 7, size_t right_count = 7)
             : leftArmJointCount(left_count), rightArmJointCount(right_count),
@@ -215,6 +218,25 @@ namespace arms_controller_common
         Eigen::MatrixXd computeJacobian(const RobotState& state,
                                         const std::string& armType);
 
+        /**
+         * @brief 取指定关节对某臂末端的雅可比列（6×N）。
+         *
+         * 用于全身模式的联合求解：腰部等非手臂关节虽然是"已知量"（不在手臂
+         * 雅可比里），但它们对末端速度有贡献，需要单独的列参与 QP。
+         * 列与 jointNames 一一对应；找不到或非单自由度关节时该列保持 0。
+         */
+        Eigen::MatrixXd computeAuxJacobian(const RobotState& state,
+                                           const std::string& armType,
+                                           const std::vector<std::string>& jointNames);
+
+        /**
+         * @brief 取单个关节的位置/速度限位（来自 Pinocchio 模型，即 URDF）。
+         * @return 找到且为有限值时 true；关节不存在或非单自由度时 false（输出不变）。
+         */
+        bool getJointLimits(const std::string& jointName,
+                            double& lower, double& upper) const;
+        bool getJointVelocityLimit(const std::string& jointName, double& limit) const;
+
         // ==================== 辅助函数 ====================
 
         /**
@@ -249,6 +271,16 @@ namespace arms_controller_common
         std::vector<std::string> getRightArmJointNames() const
         {
             return rightArmJointNames_;
+        }
+
+        const std::string& leftEndEffectorName() const
+        {
+            return leftEndEffectorName_;
+        }
+
+        const std::string& rightEndEffectorName() const
+        {
+            return rightEndEffectorName_;
         }
 
         /**
@@ -297,7 +329,6 @@ namespace arms_controller_common
             rightEndEffectorName_ = right_name;
         }
 
-
         static std::string solverTypeName(SolverType t)
         {
             switch (t) {
@@ -315,6 +346,15 @@ namespace arms_controller_common
         void setJointNames(const std::vector<std::string>& joint_names, bool dual_arm = false);
 
         Eigen::MatrixXd getJacobian(std::string armType);
+
+        /**
+         * @brief 设置非手臂关节（腰部/头部等）在模型里的位置。
+         *
+         * 全身模型（如 ocs2_wbc_controller 的 20 关节模型）里腰部关节排在手
+         * 关节之前，模型配置向量必须带这些值才能算出正确 FK/Jacobian。
+         * 未设置时用零位；只有模型里存在的关节名会被采纳。
+         */
+        void setAuxJointPositions(const std::vector<std::pair<std::string, double>>& values);
 
     private:
         // Pinocchio模型和数据
@@ -338,6 +378,16 @@ namespace arms_controller_common
         size_t leftArmJointCount_ = 7;
         size_t rightArmJointCount_ = 7;
 
+        // 手臂关节在 Pinocchio 模型里的下标。模型顺序不一定与参数顺序一致：
+        // 全身模型里腰/头关节排在手之前，所以 FK 配置与 Jacobian 列都要按
+        // 名字查出来的下标取，不能假设手臂在前 14 维。
+        std::vector<int> leftArmQIndices_;
+        std::vector<int> rightArmQIndices_;
+        std::vector<int> leftArmVIndices_;
+        std::vector<int> rightArmVIndices_;
+        // 非手臂关节的模型配置值（腰部/头部…），缺省零位
+        Eigen::VectorXd aux_positions_;
+
         // 关节限位
         Eigen::VectorXd leftLowerLimits_;
         Eigen::VectorXd leftUpperLimits_;
@@ -352,6 +402,8 @@ namespace arms_controller_common
         void buildMappings();
         void extractJointLimits();
         void updateKinematics(const Eigen::VectorXd& jointPositions);
+        /** RobotState → 模型完整配置向量（尺寸 = model.nq，含腰部/头部等）。 */
+        Eigen::VectorXd stateToModelConfiguration(const RobotState& state) const;
 
         int getFrameId(const std::string& frameName) const;
         int getJointId(const std::string& jointName) const;

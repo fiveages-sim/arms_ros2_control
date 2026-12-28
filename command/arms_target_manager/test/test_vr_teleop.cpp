@@ -43,6 +43,7 @@ namespace
 
     constexpr int32_t kFsmHold = 2;
     constexpr int32_t kFsmOcs2 = 3;
+    constexpr int32_t kFsmCompliance = 5;
 
     /** 事件编号（与 vr/Action.h 的绑定表一致）。 */
     constexpr int32_t kEvArmLeft = 3;
@@ -865,6 +866,22 @@ TEST(VrTeleop, FsmButtonsReachCommandTopic)
     harness.sendButton(kEvFsmBack);
     ASSERT_TRUE(harness.waitFor([&] { return !harness.fsmCommands().empty(); }))
         << "按 12 后 fsm_command 上没有任何命令";
+    EXPECT_EQ(harness.fsmCommands().front(), kFsmHold);
+}
+
+TEST(VrTeleop, ComplianceStateAcceptedAndBackReturnsToHold)
+{
+    TeleopHarness harness;
+    harness.sendHand(Side::Left, 0.0, 0.0, 0.0);
+    harness.publishFsm(kFsmCompliance);
+
+    EXPECT_EQ(harness.manager()->fsmState(),
+              arms_ros2_control::command::FsmState::Compliance);
+
+    harness.clearFsmCommands();
+    harness.sendButton(kEvFsmBack);
+    ASSERT_TRUE(harness.waitFor([&] { return !harness.fsmCommands().empty(); }))
+        << "COMPLIANCE 下按 12 应能回到 HOLD";
     EXPECT_EQ(harness.fsmCommands().front(), kFsmHold);
 }
 

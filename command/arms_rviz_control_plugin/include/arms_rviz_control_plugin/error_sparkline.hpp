@@ -52,6 +52,10 @@ public:
         panel_->setPosition(x, y);
         panel_->setDimensions(width * scale, height * scale);
     }
+    void setVisible(bool visible) {
+        if (visible) panel_->show();
+        else panel_->hide();
+    }
     void clear() {
         samples_.clear();
         last_ = {};

@@ -113,6 +113,13 @@ public:
         scale_ = scale;
         applyLayout();
     }
+    /// COMPLIANCE 模式只显示左右臂 position error：隐藏 MPC 与 ANG 列，缩窄卡片。
+    void setCompactPositionOnly(bool compact) {
+        if (compact == compact_position_only_) return;
+        compact_position_only_ = compact;
+        layout_pending_ = true;
+        applyLayout();
+    }
     void setArmTitle(bool dual) {
         const char* caption = dual ? "LEFT ARM" : "ARM";
         if (titles_[0]->getCaption() == caption) return;
@@ -185,15 +192,20 @@ private:
     }
     void applyLayout() {
         const float s = scale_;
-        const float card_w = 350.f * s;
+        const bool compact = compact_position_only_;
+        const float card_w = (compact ? 194.f : 350.f) * s;
         const float card_h = 136.f * s;
         const float stride = 146.f * s;
         size_t visible = 0;
 
         mpc_card_->setDimensions(card_w, card_h);
         mpc_card_->setBorderSize(std::max(1.f, s));
-        mpc_card_->setPosition(0, stride * visible++);
-        mpc_card_->show();
+        if (compact) {
+            mpc_card_->hide();
+        } else {
+            mpc_card_->setPosition(0, stride * visible++);
+            mpc_card_->show();
+        }
         mpc_title_->setPosition(12.f * s, 8.f * s);
         mpc_title_->setCharHeight(24.f * s);
         mpc_title_->setDimensions(170.f * s, 24.f * s + 2);
@@ -220,19 +232,28 @@ private:
             titles_[row]->setCharHeight(24.f * s);
             titles_[row]->setDimensions(170.f * s, 24.f * s + 2);
             for (size_t col = 0; col < 2; ++col) {
+                const bool col_visible = !(compact && col == 1);
                 const float x = (12.f + col * 174.f) * s;
                 charts_[row][col]->setLayout(x, 38.f * s, s);
+                charts_[row][col]->setVisible(col_visible);
                 values_[row][col]->setPosition(x, 38.f * s);
                 values_[row][col]->setDimensions(170.f * s, 46.f * s + 2);
                 units_[row][col]->setPosition(x, 86.f * s);
                 units_[row][col]->setCharHeight(20.f * s);
                 units_[row][col]->setDimensions(170.f * s, 20.f * s + 2);
+                if (col_visible) {
+                    values_[row][col]->show();
+                    units_[row][col]->show();
+                } else {
+                    values_[row][col]->hide();
+                    units_[row][col]->hide();
+                }
             }
             status_[row]->setPosition(12.f * s, 112.f * s);
             status_[row]->setCharHeight(16.f * s);
             status_[row]->setDimensions(card_w - 24.f * s, 16.f * s + 2);
         }
-        const float height = (visible - 1) * stride + card_h;
+        const float height = visible ? (visible - 1) * stride + card_h : 0.f;
         panel_->setPosition(-(card_w + 16.f * s), 16.f * s);
         panel_->setDimensions(card_w, height);
         layout_pending_ = true;
@@ -269,6 +290,7 @@ private:
     std::unique_ptr<ErrorSparkline> mpc_chart_;
     std::array<bool, kRowCount> active_{};
     float scale_{1};
+    bool compact_position_only_{false};
     bool layout_pending_{true};
     std::string name_;
     Ogre::Overlay* overlay_{};

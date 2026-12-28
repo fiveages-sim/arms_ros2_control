@@ -19,6 +19,7 @@ namespace arms_ros2_control::command
         Hold = 2,
         Ocs2 = 3,
         MoveJ = 4,
+        Compliance = 5,
     };
 
     /** 状态枚举转英文名。 */
@@ -36,6 +37,8 @@ namespace arms_ros2_control::command
                 return "OCS2";
             case FsmState::MoveJ:
                 return "MOVEJ";
+            case FsmState::Compliance:
+                return "COMPLIANCE";
         }
         return "UNKNOWN";
     }

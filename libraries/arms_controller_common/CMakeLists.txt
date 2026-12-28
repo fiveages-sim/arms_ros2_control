@@ -19,9 +19,14 @@ set(dependencies
         ament_index_cpp
         tf2_geometry_msgs
         tf2
+        tf2_ros
         geometry_msgs
+        std_srvs
+        std_msgs
+        sensor_msgs
         trajectory_msgs
         nav_msgs
+        visualization_msgs
         tf2_ros
         arms_ros2_control_msgs
 )
@@ -40,7 +45,10 @@ set(ARMS_CONTROLLER_COMMON_SOURCES
         src/FSM/StateHold.cpp
         src/FSM/StateMoveJ.cpp
         src/FSM/JointCategoryParameters.cpp
+        src/FSM/StateCompliance.cpp
+        src/FSM/CompliancePath.cpp
         src/utils/GravityCompensation.cpp
+        src/utils/CollisionAvoidance.cpp
         src/utils/HeadCouplingLimits.cpp
         src/utils/JointLimitsManager.cpp
         src/utils/JointTrajectoryManager.cpp
@@ -85,8 +93,12 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
         ${tf2_TARGETS}
         ${tf2_ros_TARGETS}
         ${geometry_msgs_TARGETS}
+        ${std_srvs_TARGETS}
+        ${std_msgs_TARGETS}
+        ${sensor_msgs_TARGETS}
         ${trajectory_msgs_TARGETS}
         ${nav_msgs_TARGETS}
+        ${visualization_msgs_TARGETS}
         ${arms_ros2_control_msgs_TARGETS}
         Eigen3::Eigen
 )
@@ -125,5 +137,15 @@ if(lina_planning_FOUND)
     ament_export_dependencies(lina_planning)
 endif()
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
+
+# 求解开销基准（默认不构建；-DARMS_CONTROLLER_COMMON_BUILD_BENCH=ON 打开）
+option(ARMS_CONTROLLER_COMMON_BUILD_BENCH
+       "Build the COLLISION/IK latency benchmark (bench_collision_solve)" OFF)
+if(ARMS_CONTROLLER_COMMON_BUILD_BENCH)
+    add_executable(bench_collision_solve bench/bench_collision_solve.cpp)
+    target_link_libraries(bench_collision_solve ${PROJECT_NAME})
+    target_compile_features(bench_collision_solve PRIVATE cxx_std_17)
+    install(TARGETS bench_collision_solve RUNTIME DESTINATION lib/${PROJECT_NAME})
+endif()
 
 ament_package()

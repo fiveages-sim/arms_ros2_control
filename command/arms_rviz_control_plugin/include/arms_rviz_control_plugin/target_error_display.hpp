@@ -51,6 +51,7 @@ private:
         std::array<bool, kRowCount> active{};
         MpcSample mpc{};
         bool ocs2_active{false};
+        bool compliance_active{false};
         bool wbc_state_received{false};
         uint64_t fsm_generation{0};
     };

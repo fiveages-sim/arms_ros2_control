@@ -6,10 +6,13 @@ find_package(rosidl_default_generators REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
         "msg/Inputs.msg"
         "msg/CircleMessage.msg"
         "srv/ExecuteCircle.srv"
+        "srv/SetSurfaceTracking.srv"
+        "srv/SetTaskAxisFrame.srv"
         "msg/JointWaypoint.msg"
         "srv/ExecutePath.srv"
         "msg/LinearMessage.msg"
@@ -25,6 +28,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
         "msg/MpcTiming.msg"
         "msg/TeleopMode.msg"
         "msg/TeleopModeState.msg"
+        "msg/ComplianceForceStatus.msg"
+        "msg/CompliancePath.msg"
+        "srv/SetCompliancePathSettings.srv"
+        "action/ExecuteCompliancePath.action"
         DEPENDENCIES builtin_interfaces std_msgs geometry_msgs nav_msgs
 )
 # 添加export依赖
