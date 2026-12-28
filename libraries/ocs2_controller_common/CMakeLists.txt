@@ -111,6 +111,7 @@ ament_export_dependencies(
     visualization_msgs
     std_msgs
     tf2_ros
+    tf2_msgs
     tf2_geometry_msgs
     arms_ros2_control_msgs
     arms_controller_common
