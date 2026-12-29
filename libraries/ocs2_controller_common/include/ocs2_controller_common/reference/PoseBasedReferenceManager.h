@@ -1,21 +1,24 @@
 #pragma once
 
+#include <arms_ros2_control_msgs/action/cartesian_trajectory.hpp>
+#include <arms_ros2_control_msgs/msg/cartesian_waypoint.hpp>
 #include <arms_ros2_control_msgs/msg/circle_message.hpp>
 #include <arms_ros2_control_msgs/msg/linear_message.hpp>
 #include <arms_ros2_control_msgs/srv/execute_circle.hpp>
-#include <arms_ros2_control_msgs/srv/execute_path.hpp>
 #include <Eigen/Geometry>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #ifdef HAS_LINA_PLANNING
 #include <lina_planning/planning/path_planner/circular_curve.h>
+#include <lina_planning/planning/path_planner/smooth_curve_of_multi_cartesian_using_blending.h>
 #endif
 #include <memory>
 #include <nav_msgs/msg/path.hpp>
@@ -23,6 +26,7 @@
 #include <ocs2_mpc/SystemObservation.h>
 #include <ocs2_oc/synchronized_module/ReferenceManagerDecorator.h>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <string>
 #include <vector>
@@ -49,6 +53,26 @@ public:
     void setStampedTargetHandlers(PoseStampedHandler left,
                                   PoseStampedHandler right = {},
                                   DualStampedHandler dual = {});
+
+    using CartesianTrajectoryAction = arms_ros2_control_msgs::action::CartesianTrajectory;
+    using CartesianTrajectoryGoalHandle = rclcpp_action::ServerGoalHandle<CartesianTrajectoryAction>;
+
+    struct CartesianTrajectoryDelegate
+    {
+        std::function<rclcpp_action::GoalResponse(
+            const rclcpp_action::GoalUUID&,
+            std::shared_ptr<const CartesianTrajectoryAction::Goal>)> handle_goal;
+        std::function<rclcpp_action::CancelResponse(
+            std::shared_ptr<CartesianTrajectoryGoalHandle>)> handle_cancel;
+        std::function<void(
+            std::shared_ptr<CartesianTrajectoryGoalHandle>)> handle_accepted;
+    };
+
+    /**
+     * Optional delegate invoked for <controller>/cartesian_trajectory when OCS2 is not
+     * accepting targets (e.g. MOVEJ+IK mode in ocs2_arm_controller).
+     */
+    void setCartesianTrajectoryDelegate(CartesianTrajectoryDelegate delegate);
 
     [[nodiscard]] std::shared_ptr<tf2_ros::Buffer> getTfBuffer() const;
 
@@ -161,14 +185,15 @@ private:
     void bodyPoseStampedCallback(geometry_msgs::msg::PoseStamped::SharedPtr msg);
     void headPoseStampedCallback(geometry_msgs::msg::PoseStamped::SharedPtr msg);
     void basePoseStampedCallback(geometry_msgs::msg::PoseStamped::SharedPtr msg);
-    void pathCallback(nav_msgs::msg::Path::SharedPtr msg);
-    void runInterpolatedPathTrajectory(
-        const std::vector<vector_t>& left_arm_waypoints,
-        const std::vector<vector_t>& right_arm_waypoints,
-        double trajectory_duration_sec);
-    void handleExecutePathService(
-        const std::shared_ptr<arms_ros2_control_msgs::srv::ExecutePath::Request> request,
-        std::shared_ptr<arms_ros2_control_msgs::srv::ExecutePath::Response> response);
+    rclcpp_action::GoalResponse handleCartesianTrajectoryGoal(
+        const rclcpp_action::GoalUUID& uuid,
+        std::shared_ptr<const CartesianTrajectoryAction::Goal> goal);
+    rclcpp_action::CancelResponse handleCartesianTrajectoryCancel(
+        const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle);
+    void handleCartesianTrajectoryAccepted(
+        const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle);
+    void updateActiveCartesianGoals();
+    void abortAllActiveCartesianGoals(const std::string& reason);
     void updateTargetTrajectory();
     void updateTrajectory(const vector_t& previous_left_target_state, const vector_t& previous_right_target_state);
     void updateTrajectoryWithBody(const vector_t& previous_left_target_state, const vector_t& previous_right_target_state,
@@ -263,9 +288,24 @@ private:
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr body_pose_stamped_subscriber_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr head_pose_stamped_subscriber_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr base_pose_stamped_subscriber_;
-    rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_subscriber_;
 
-    rclcpp::Service<arms_ros2_control_msgs::srv::ExecutePath>::SharedPtr execute_path_service_;
+    rclcpp_action::Server<CartesianTrajectoryAction>::SharedPtr cartesian_trajectory_action_server_;
+    CartesianTrajectoryDelegate cartesian_trajectory_delegate_;
+    std::mutex cartesian_delegate_mutex_;
+    std::set<rclcpp_action::GoalUUID> delegated_cartesian_goals_;
+
+    struct ActiveCartesianGoal
+    {
+        std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle;
+        double start_sim_time{0.0};
+        double end_sim_time{0.0};
+        double planned_duration{0.0};
+        std::chrono::steady_clock::time_point start_wall_time{};
+        std::chrono::steady_clock::time_point last_feedback_wall_time{};
+        bool owns_left{false};
+        bool owns_right{false};
+    };
+    std::vector<ActiveCartesianGoal> active_cartesian_goals_;
 
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr left_target_publisher_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr right_target_publisher_;
@@ -287,6 +327,10 @@ private:
         double duration{0.0};
         std::vector<vector_t> path;
         std::vector<double> segmentDurations;
+        bool linearInterpolation{false};
+#ifdef HAS_LINA_PLANNING
+        std::shared_ptr<planning::SmoothCurveOfMultiCartesianUsingBlending> smoothPlanner;
+#endif
     };
 
     ArmReferenceBuffer left_arm_reference_buffer_;
@@ -299,7 +343,6 @@ private:
     [[nodiscard]] bool anyReferenceBufferActive(double time) const;
 
     static vector_t interpolatePose7(const vector_t& start, const vector_t& goal, double alpha);
-    static vector_t samplePose7Path(const std::vector<vector_t>& path, double alpha);
     [[nodiscard]] double minimumPoseDuration(const vector_t& start, const vector_t& goal) const;
     [[nodiscard]] double samplePoseProgress(const vector_t& start, const vector_t& goal,
                                             double elapsed, double duration) const;
@@ -310,6 +353,16 @@ private:
                                             const std::vector<vector_t>& waypoints,
                                             double start_time,
                                             double duration);
+    bool setArmReferenceBufferFromCartesianWaypoints(
+        ArmReferenceBuffer& buffer,
+        const vector_t& fallback_start_pose,
+        const std::vector<vector_t>& waypoint_poses,
+        const std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint>& waypoints,
+        bool use_waypoint_blend_ratio,
+        bool time_mode,
+        double trajectory_duration,
+        double start_time,
+        std::string& error_message);
     [[nodiscard]] vector_t sampleArmReferenceBuffer(const ArmReferenceBuffer& buffer,
                                                     const vector_t& fallback_pose,
                                                     double time) const;
@@ -345,6 +398,7 @@ private:
 
     double trajectory_duration_{2.0};
     double moveL_duration_{2.0};
+    double moveL_trajectory_blend_ratio_{0.1};
     double moveL_sample_interval_{0.04};
     double moveL_max_linear_velocity_{0.3};
     double moveL_max_linear_acceleration_{1.0};

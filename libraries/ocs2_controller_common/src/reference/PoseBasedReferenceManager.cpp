@@ -189,6 +189,7 @@ namespace ocs2::controller_common
             right_twist_active_ = false;
             body_twist_active_ = false;
             head_twist_active_ = false;
+            abortAllActiveCartesianGoals("OCS2 state exited before Cartesian trajectory completed");
         }
     }
 
@@ -200,6 +201,13 @@ namespace ocs2::controller_common
         stamped_left_handler_ = std::move(left);
         stamped_right_handler_ = std::move(right);
         stamped_dual_handler_ = std::move(dual);
+    }
+
+    void PoseBasedReferenceManager::setCartesianTrajectoryDelegate(
+        CartesianTrajectoryDelegate delegate)
+    {
+        std::lock_guard lock(cartesian_delegate_mutex_);
+        cartesian_trajectory_delegate_ = std::move(delegate);
     }
 
     std::shared_ptr<tf2_ros::Buffer> PoseBasedReferenceManager::getTfBuffer() const
@@ -405,23 +413,25 @@ namespace ocs2::controller_common
                     "dual_target/stamped", 1, dualTargetStampedCallback);
         }
 
-        auto pathCallback = [this](const nav_msgs::msg::Path::SharedPtr msg)
-        {
-            this->pathCallback(msg);
-        };
-        path_subscriber_ = node->create_subscription<nav_msgs::msg::Path>(
-            "target_path", 1, pathCallback);
-
-        auto executePathCallback =
-            [this](const std::shared_ptr<rmw_request_id_t> request_header,
-                   const std::shared_ptr<arms_ros2_control_msgs::srv::ExecutePath::Request> request,
-                   std::shared_ptr<arms_ros2_control_msgs::srv::ExecutePath::Response> response)
-        {
-            (void)request_header;
-            this->handleExecutePathService(request, response);
-        };
-        execute_path_service_ = node->create_service<arms_ros2_control_msgs::srv::ExecutePath>(
-            "execute_path", executePathCallback);
+        const std::string cartesian_action_name =
+            std::string(node->get_name()) + "/cartesian_trajectory";
+        cartesian_trajectory_action_server_ =
+            rclcpp_action::create_server<CartesianTrajectoryAction>(
+                node,
+                cartesian_action_name,
+                [this](const rclcpp_action::GoalUUID& uuid,
+                       std::shared_ptr<const CartesianTrajectoryAction::Goal> goal)
+                {
+                    return this->handleCartesianTrajectoryGoal(uuid, std::move(goal));
+                },
+                [this](const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle)
+                {
+                    return this->handleCartesianTrajectoryCancel(goal_handle);
+                },
+                [this](const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle)
+                {
+                    this->handleCartesianTrajectoryAccepted(goal_handle);
+                });
 
         left_target_publisher_ =
             node->create_publisher<geometry_msgs::msg::PoseStamped>(
@@ -605,29 +615,6 @@ namespace ocs2::controller_common
         return out;
     }
 
-    vector_t PoseBasedReferenceManager::samplePose7Path(const std::vector<vector_t>& path,
-                                                        double alpha)
-    {
-        if (path.empty())
-        {
-            vector_t identity = vector_t::Zero(7);
-            identity(6) = 1.0;
-            return identity;
-        }
-        if (path.size() == 1)
-        {
-            return path.front();
-        }
-        const double global_alpha = std::clamp(alpha, 0.0, 1.0);
-        const size_t num_segments = path.size() - 1;
-        const double segment_size = 1.0 / static_cast<double>(num_segments);
-        size_t segment_idx = static_cast<size_t>(global_alpha / segment_size);
-        segment_idx = std::min(segment_idx, num_segments - 1);
-        const double segment_start = static_cast<double>(segment_idx) * segment_size;
-        const double local_alpha = std::clamp((global_alpha - segment_start) / segment_size, 0.0, 1.0);
-        return interpolatePose7(path[segment_idx], path[segment_idx + 1], local_alpha);
-    }
-
     double PoseBasedReferenceManager::minimumPoseDuration(const vector_t& start, const vector_t& goal) const
     {
         constexpr double kEps = 1e-9;
@@ -687,6 +674,10 @@ namespace ocs2::controller_common
         buffer.duration = 0.0;
         buffer.path = {pose};
         buffer.segmentDurations.clear();
+        buffer.linearInterpolation = false;
+#ifdef HAS_LINA_PLANNING
+        buffer.smoothPlanner.reset();
+#endif
     }
 
     void PoseBasedReferenceManager::setArmReferenceBufferFromWaypoints(
@@ -701,6 +692,10 @@ namespace ocs2::controller_common
             has_active_old_path ? sampleArmReferenceBuffer(buffer, fallback_start_pose, start_time) : fallback_start_pose;
 
         buffer.startTime = start_time;
+        buffer.linearInterpolation = false;
+#ifdef HAS_LINA_PLANNING
+        buffer.smoothPlanner.reset();
+#endif
         buffer.path.clear();
         buffer.path.reserve(waypoints.size() + 1);
         buffer.path.push_back(start_pose);
@@ -736,6 +731,273 @@ namespace ocs2::controller_common
         }
     }
 
+    bool PoseBasedReferenceManager::setArmReferenceBufferFromCartesianWaypoints(
+        ArmReferenceBuffer& buffer,
+        const vector_t& fallback_start_pose,
+        const std::vector<vector_t>& waypoint_poses,
+        const std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint>& waypoints,
+        bool use_waypoint_blend_ratio,
+        bool time_mode,
+        double trajectory_duration,
+        double start_time,
+        std::string& error_message)
+    {
+        if (waypoint_poses.empty() || waypoint_poses.size() != waypoints.size())
+        {
+            error_message = "Invalid waypoint list";
+            return false;
+        }
+        if (!std::isfinite(trajectory_duration) || trajectory_duration < 0.0)
+        {
+            error_message = "trajectory_duration must be finite and nonnegative";
+            return false;
+        }
+        if (!time_mode && trajectory_duration > 0.0)
+        {
+            error_message = "Constraint mode does not accept trajectory_duration";
+            return false;
+        }
+
+        bool has_time_from_start = false;
+        bool has_custom_limits = false;
+        std::vector<double> stamps(waypoints.size(), 0.0);
+        for (size_t i = 0; i < waypoints.size(); ++i)
+        {
+            const auto& wp = waypoints[i];
+            if (use_waypoint_blend_ratio &&
+                (!std::isfinite(wp.blend_ratio_percent) ||
+                 wp.blend_ratio_percent < 0.0 || wp.blend_ratio_percent > 1.0))
+            {
+                error_message = "blend_ratio_percent must be finite and within [0, 1]";
+                return false;
+            }
+
+            const double t_sec = static_cast<double>(wp.time_from_start.sec) +
+                                 static_cast<double>(wp.time_from_start.nanosec) * 1.0e-9;
+            if (!std::isfinite(t_sec) || t_sec < 0.0)
+            {
+                error_message = "time_from_start must be finite and nonnegative";
+                return false;
+            }
+            if (t_sec > 0.0)
+            {
+                has_time_from_start = true;
+            }
+            if (i > 0 && has_time_from_start && t_sec + 1.0e-9 < stamps[i - 1])
+            {
+                error_message = "time_from_start must be nondecreasing";
+                return false;
+            }
+            stamps[i] = t_sec;
+
+            if (wp.max_linear_velocity > 0.0 || wp.max_linear_acceleration > 0.0 ||
+                wp.max_linear_jerk > 0.0 || wp.max_angular_velocity > 0.0 ||
+                wp.max_angular_acceleration > 0.0 || wp.max_angular_jerk > 0.0)
+            {
+                has_custom_limits = true;
+            }
+        }
+        if (has_time_from_start && trajectory_duration > 0.0)
+        {
+            error_message = "trajectory_duration and time_from_start are mutually exclusive";
+            return false;
+        }
+        if (!time_mode && has_time_from_start)
+        {
+            error_message = "Constraint mode does not accept time_from_start";
+            return false;
+        }
+
+        const bool has_active_old_path = isArmReferenceBufferActive(buffer, start_time);
+        const vector_t start_pose =
+            has_active_old_path ? sampleArmReferenceBuffer(buffer, fallback_start_pose, start_time) : fallback_start_pose;
+
+#ifdef HAS_LINA_PLANNING
+        auto vec7ToTrajectPoint = [](const vector_t& pose7, double blend_ratio) -> planning::TrajectPoint
+        {
+            planning::QuaternionPoint qp;
+            qp.q = planning::Quaternion(pose7(6), pose7(3), pose7(4), pose7(5));
+            qp.q.normalized();
+            if (qp.q.norm() < 1.0e-9)
+            {
+                qp.q = planning::Quaternion(1.0, 0.0, 0.0, 0.0);
+            }
+            return planning::TrajectPoint(
+                Eigen::Vector3d(pose7(0), pose7(1), pose7(2)), qp,
+                Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(),
+                blend_ratio);
+        };
+
+        std::vector<planning::TrajectPoint> pts;
+        pts.reserve(waypoint_poses.size() + 1);
+        pts.push_back(vec7ToTrajectPoint(start_pose, 0.0));
+        for (size_t i = 0; i < waypoint_poses.size(); ++i)
+        {
+            const double ratio = use_waypoint_blend_ratio
+                ? waypoints[i].blend_ratio_percent
+                : moveL_trajectory_blend_ratio_;
+            const double clamped = (i + 1 == waypoint_poses.size()) ? 0.0 : std::clamp(ratio, 0.0, 1.0);
+            pts.push_back(vec7ToTrajectPoint(waypoint_poses[i], clamped));
+        }
+
+        auto planner = std::make_shared<planning::SmoothCurveOfMultiCartesianUsingBlending>();
+        const double requested_total = (time_mode && !has_time_from_start)
+            ? (trajectory_duration > 0.0 ? trajectory_duration : trajectory_duration_)
+            : (has_time_from_start ? stamps.back() : 0.0);
+
+        bool init_ok = false;
+        if (has_time_from_start || has_custom_limits)
+        {
+            std::vector<planning::TrajectoryParameter> seg_params;
+            seg_params.reserve(waypoints.size());
+            double prev_stamp = 0.0;
+            for (size_t i = 0; i < waypoints.size(); ++i)
+            {
+                const auto& wp = waypoints[i];
+                const double lv = wp.max_linear_velocity > 0.0 ? wp.max_linear_velocity : moveL_max_linear_velocity_;
+                const double la = wp.max_linear_acceleration > 0.0 ? wp.max_linear_acceleration : moveL_max_linear_acceleration_;
+                const double lj = wp.max_linear_jerk > 0.0 ? wp.max_linear_jerk : moveL_max_linear_jerk_;
+                const double av = wp.max_angular_velocity > 0.0 ? wp.max_angular_velocity : moveL_max_angular_velocity_;
+                const double aa = wp.max_angular_acceleration > 0.0 ? wp.max_angular_acceleration : moveL_max_angular_acceleration_;
+                const double aj = wp.max_angular_jerk > 0.0 ? wp.max_angular_jerk : moveL_max_angular_jerk_;
+
+                planning::TrajectoryParameter sp(lv, la, lj, av, aa, aj, true);
+                sp.auto_extend_duration = moveL_auto_extend_duration_;
+                if (has_time_from_start)
+                {
+                    sp.time_mode = true;
+                    sp.total_time = std::max(0.0, stamps[i] - prev_stamp);
+                    prev_stamp = stamps[i];
+                }
+                else if (time_mode)
+                {
+                    sp.time_mode = true;
+                    sp.total_time = requested_total / static_cast<double>(waypoints.size());
+                }
+                else
+                {
+                    sp.time_mode = false;
+                }
+                seg_params.push_back(sp);
+            }
+            planning::TrajectoryInitParameters init_para(pts, seg_params, moveL_sample_interval_);
+            init_ok = planner->init(init_para);
+        }
+        else
+        {
+            planning::TrajectoryParameter common_para(
+                moveL_max_linear_velocity_, moveL_max_linear_acceleration_, moveL_max_linear_jerk_,
+                moveL_max_angular_velocity_, moveL_max_angular_acceleration_, moveL_max_angular_jerk_,
+                true);
+            common_para.time_mode = time_mode;
+            common_para.auto_extend_duration = moveL_auto_extend_duration_;
+            if (time_mode)
+            {
+                common_para.total_time = requested_total;
+            }
+            planning::TrajectoryInitParameters init_para(pts, common_para, moveL_sample_interval_);
+            init_ok = planner->init(init_para);
+        }
+
+        if (!init_ok)
+        {
+            error_message = "Failed to initialize SE(3) smooth multi-point Cartesian planner";
+            return false;
+        }
+
+        buffer.startTime = start_time;
+        buffer.path.clear();
+        buffer.path.reserve(waypoint_poses.size() + 1);
+        buffer.path.push_back(start_pose);
+        buffer.path.insert(buffer.path.end(), waypoint_poses.begin(), waypoint_poses.end());
+        buffer.segmentDurations.clear();
+        buffer.linearInterpolation = false;
+        buffer.smoothPlanner = std::move(planner);
+        buffer.duration = buffer.smoothPlanner->getTotalTime();
+
+        if (time_mode && moveL_auto_extend_duration_ && requested_total > 0.0 &&
+            buffer.duration > requested_total + 1e-6)
+        {
+            RCLCPP_INFO(logger_,
+                        "CartesianTrajectory duration extended from %.3fs to %.3fs to satisfy limits",
+                        requested_total, buffer.duration);
+        }
+        return true;
+#else
+        (void)has_custom_limits;
+        if (!time_mode)
+        {
+            error_message = "Constraint mode requires lina_planning";
+            return false;
+        }
+        RCLCPP_WARN_ONCE(
+            logger_,
+            "lina_planning is not available; CartesianTrajectory falling back to LINEAR interpolation.");
+
+        buffer.startTime = start_time;
+        buffer.linearInterpolation = true;
+        buffer.path.clear();
+        buffer.path.reserve(waypoint_poses.size() + 1);
+        buffer.path.push_back(start_pose);
+        buffer.path.insert(buffer.path.end(), waypoint_poses.begin(), waypoint_poses.end());
+
+        const size_t num_segments = waypoint_poses.size();
+        buffer.segmentDurations.clear();
+        buffer.segmentDurations.reserve(num_segments);
+
+        double total_duration = 0.0;
+        if (has_time_from_start)
+        {
+            double prev_stamp = 0.0;
+            for (size_t i = 0; i < num_segments; ++i)
+            {
+                const double dt = std::max(0.0, stamps[i] - prev_stamp);
+                buffer.segmentDurations.push_back(dt);
+                total_duration += dt;
+                prev_stamp = stamps[i];
+            }
+        }
+        else
+        {
+            const double requested_total =
+                trajectory_duration > 0.0 ? trajectory_duration : trajectory_duration_;
+            if (!std::isfinite(requested_total) || requested_total <= 0.0)
+            {
+                error_message = "Default trajectory duration must be finite and positive";
+                return false;
+            }
+
+            // Allocate segment durations proportionally to combined pose distance so linear
+            // speed stays consistent across long and short segments without stopping at waypoints.
+            const double rho = moveL_max_linear_velocity_ / std::max(moveL_max_angular_velocity_, 1e-6);
+            std::vector<double> lengths(num_segments, 0.0);
+            double total_length = 0.0;
+            for (size_t i = 0; i < num_segments; ++i)
+            {
+                const double dist = (buffer.path[i + 1].head<3>() - buffer.path[i].head<3>()).norm();
+                const double ang = quaternionDistance(buffer.path[i], buffer.path[i + 1]);
+                lengths[i] = std::max(dist, rho * ang);
+                total_length += lengths[i];
+            }
+            if (total_length > 1.0e-9)
+            {
+                for (size_t i = 0; i < num_segments; ++i)
+                {
+                    buffer.segmentDurations.push_back(requested_total * (lengths[i] / total_length));
+                }
+            }
+            else
+            {
+                const double eq = requested_total / static_cast<double>(num_segments);
+                buffer.segmentDurations.assign(num_segments, eq);
+            }
+            total_duration = requested_total;
+        }
+        buffer.duration = total_duration;
+        return true;
+#endif
+    }
+
     vector_t PoseBasedReferenceManager::sampleArmReferenceBuffer(const ArmReferenceBuffer& buffer,
                                                                  const vector_t& fallback_pose,
                                                                  double time) const
@@ -754,13 +1016,30 @@ namespace ocs2::controller_common
             return fallback_pose;
         }
         double elapsed = std::max(0.0, time - buffer.startTime);
+#ifdef HAS_LINA_PLANNING
+        if (buffer.smoothPlanner)
+        {
+            const planning::TrajectPoint pt =
+                buffer.smoothPlanner->calculatePointAtTInCurve(elapsed);
+            vector_t out = vector_t::Zero(7);
+            out(0) = pt.cart_pos(0);
+            out(1) = pt.cart_pos(1);
+            out(2) = pt.cart_pos(2);
+            out(3) = pt.quaternion_point.q.x;
+            out(4) = pt.quaternion_point.q.y;
+            out(5) = pt.quaternion_point.q.z;
+            out(6) = pt.quaternion_point.q.w;
+            return out;
+        }
+#endif
         for (size_t i = 0; i < buffer.segmentDurations.size(); ++i)
         {
             const double segment_duration = buffer.segmentDurations[i];
             if (elapsed <= segment_duration || i + 1 == buffer.segmentDurations.size())
             {
-                const double progress = samplePoseProgress(
-                    buffer.path[i], buffer.path[i + 1], elapsed, segment_duration);
+                const double progress = buffer.linearInterpolation
+                    ? ((segment_duration > 1.0e-9) ? std::clamp(elapsed / segment_duration, 0.0, 1.0) : 1.0)
+                    : samplePoseProgress(buffer.path[i], buffer.path[i + 1], elapsed, segment_duration);
                 return interpolatePose7(buffer.path[i], buffer.path[i + 1], progress);
             }
             elapsed -= segment_duration;
@@ -1050,26 +1329,29 @@ namespace ocs2::controller_common
     void PoseBasedReferenceManager::setCurrentObservation(
         const SystemObservation& observation)
     {
-        std::unique_lock lock(arm_target_mutex_, std::try_to_lock);
-        if (!lock.owns_lock())
         {
-            return;
-        }
-        clearTwistLatchIfTimedOut();
+            std::unique_lock lock(arm_target_mutex_, std::try_to_lock);
+            if (!lock.owns_lock())
+            {
+                return;
+            }
+            clearTwistLatchIfTimedOut();
 
-        double dt = 0.0;
-        if (has_observation_time_)
-        {
-            dt = observation.time - last_observation_time_;
-        }
-        current_observation_ = observation;
-        last_observation_time_ = observation.time;
-        has_observation_time_ = true;
+            double dt = 0.0;
+            if (has_observation_time_)
+            {
+                dt = observation.time - last_observation_time_;
+            }
+            current_observation_ = observation;
+            last_observation_time_ = observation.time;
+            has_observation_time_ = true;
 
-        if (dt > 0.0 && dt < 1.0)
-        {
-            integrateLatchedTwists(dt);
+            if (dt > 0.0 && dt < 1.0)
+            {
+                integrateLatchedTwists(dt);
+            }
         }
+        updateActiveCartesianGoals();
     }
 
     void PoseBasedReferenceManager::updateTargetTrajectory()
@@ -1202,6 +1484,11 @@ namespace ocs2::controller_common
         trajectory_duration_ = std::max(0.0,
             node_->get_parameter("movel_trajectory_duration").as_double());
         moveL_duration_ = std::max(0.0, node_->get_parameter("movel_duration").as_double());
+        if (node_->has_parameter("movel_trajectory_blend_ratio"))
+        {
+            const double blend = node_->get_parameter("movel_trajectory_blend_ratio").as_double();
+            moveL_trajectory_blend_ratio_ = std::isfinite(blend) ? std::clamp(blend, 0.0, 1.0) : 0.1;
+        }
         moveL_sample_interval_ = std::max(1e-3, node_->get_parameter("movel_sample_interval").as_double());
         moveL_max_linear_velocity_ = std::max(1e-6, node_->get_parameter("movel_max_linear_velocity").as_double());
         moveL_max_linear_acceleration_ = std::max(1e-6, node_->get_parameter("movel_max_linear_acceleration").as_double());
@@ -2576,271 +2863,520 @@ namespace ocs2::controller_common
         publishCurrentTargets();
     }
 
-    void PoseBasedReferenceManager::pathCallback(
-        const nav_msgs::msg::Path::SharedPtr msg)
+    rclcpp_action::GoalResponse PoseBasedReferenceManager::handleCartesianTrajectoryGoal(
+        const rclcpp_action::GoalUUID& uuid,
+        std::shared_ptr<const CartesianTrajectoryAction::Goal> goal)
     {
-        std::lock_guard lock(arm_target_mutex_);
-        if (!shouldAcceptExternalTargets())
+        if (shouldAcceptExternalTargets())
         {
-            return;
-        }
-        updateParam();
-
-        if (msg->poses.empty())
-        {
-            RCLCPP_WARN(logger_, "Received empty path");
-            return;
-        }
-
-        const size_t total_points = msg->poses.size();
-
-        auto poseToState =
-            [](const geometry_msgs::msg::PoseStamped& pose_stamped) -> vector_t
-        {
-            vector_t state = vector_t::Zero(7);
-            state(0) = pose_stamped.pose.position.x;
-            state(1) = pose_stamped.pose.position.y;
-            state(2) = pose_stamped.pose.position.z;
-            state(3) = pose_stamped.pose.orientation.x;
-            state(4) = pose_stamped.pose.orientation.y;
-            state(5) = pose_stamped.pose.orientation.z;
-            state(6) = pose_stamped.pose.orientation.w;
-            return state;
-        };
-
-        // 处理路径点：默认所有点都在base frame下，不做TF转换
-        std::vector<vector_t> left_arm_waypoints;
-        std::vector<vector_t> right_arm_waypoints;
-
-        for (size_t i = 0; i < total_points; ++i)
-        {
-            const auto& pose_stamped = msg->poses[i];
-            vector_t state = poseToState(pose_stamped);
-
-            if (dual_arm_mode_)
+            if (!goal || (goal->left_waypoints.empty() && goal->right_waypoints.empty()))
             {
-                // 双臂模式：将路径点分成两半，前半段给左臂，后半段给右臂
-                const size_t left_points = (total_points + 1) / 2; // 前半段（向上取整）
-                if (i < left_points)
-                {
-                    left_arm_waypoints.push_back(state);
-                }
-                else
-                {
-                    right_arm_waypoints.push_back(state);
-                }
+                RCLCPP_WARN(logger_,
+                            "Rejecting CartesianTrajectory goal: both left_waypoints and right_waypoints are empty");
+                return rclcpp_action::GoalResponse::REJECT;
+            }
+            if (!dual_arm_mode_ && goal->left_waypoints.empty())
+            {
+                RCLCPP_WARN(logger_,
+                            "Rejecting CartesianTrajectory goal in single-arm mode: left_waypoints is empty");
+                return rclcpp_action::GoalResponse::REJECT;
+            }
+            return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+        }
+
+        CartesianTrajectoryDelegate delegate;
+        {
+            std::lock_guard lock(cartesian_delegate_mutex_);
+            delegate = cartesian_trajectory_delegate_;
+        }
+        if (delegate.handle_goal)
+        {
+            const auto response = delegate.handle_goal(uuid, goal);
+            if (response != rclcpp_action::GoalResponse::REJECT)
+            {
+                std::lock_guard lock(cartesian_delegate_mutex_);
+                delegated_cartesian_goals_.insert(uuid);
+            }
+            return response;
+        }
+
+        RCLCPP_WARN(logger_,
+                    "Rejecting CartesianTrajectory goal: OCS2 is not active and no MOVEJ delegate is available");
+        return rclcpp_action::GoalResponse::REJECT;
+    }
+
+    rclcpp_action::CancelResponse PoseBasedReferenceManager::handleCartesianTrajectoryCancel(
+        const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle)
+    {
+        CartesianTrajectoryDelegate delegate;
+        bool is_delegated = false;
+        {
+            std::lock_guard lock(cartesian_delegate_mutex_);
+            is_delegated = delegated_cartesian_goals_.count(goal_handle->get_goal_id()) > 0;
+            if (is_delegated)
+            {
+                delegate = cartesian_trajectory_delegate_;
+            }
+        }
+        if (is_delegated && delegate.handle_cancel)
+        {
+            return delegate.handle_cancel(goal_handle);
+        }
+        return rclcpp_action::CancelResponse::ACCEPT;
+    }
+
+    void PoseBasedReferenceManager::handleCartesianTrajectoryAccepted(
+        const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle)
+    {
+        CartesianTrajectoryDelegate delegate;
+        bool is_delegated = false;
+        {
+            std::lock_guard lock(cartesian_delegate_mutex_);
+            auto it = delegated_cartesian_goals_.find(goal_handle->get_goal_id());
+            if (it != delegated_cartesian_goals_.end())
+            {
+                is_delegated = true;
+                delegated_cartesian_goals_.erase(it);
+                delegate = cartesian_trajectory_delegate_;
+            }
+        }
+        if (is_delegated)
+        {
+            if (delegate.handle_accepted)
+            {
+                delegate.handle_accepted(goal_handle);
+                return;
+            }
+            auto result = std::make_shared<CartesianTrajectoryAction::Result>();
+            result->success = false;
+            result->message = "MOVEJ CartesianTrajectory delegate unavailable";
+            goal_handle->abort(result);
+            return;
+        }
+
+        std::vector<std::pair<std::shared_ptr<CartesianTrajectoryGoalHandle>,
+                              std::shared_ptr<CartesianTrajectoryAction::Result>>> superseded_to_abort;
+        std::shared_ptr<CartesianTrajectoryAction::Result> immediate_abort_result;
+        std::shared_ptr<CartesianTrajectoryAction::Result> immediate_succeed_result;
+        std::shared_ptr<CartesianTrajectoryAction::Feedback> initial_feedback;
+
+        {
+            std::lock_guard lock(arm_target_mutex_);
+            if (!shouldAcceptExternalTargets())
+            {
+                immediate_abort_result = std::make_shared<CartesianTrajectoryAction::Result>();
+                immediate_abort_result->success = false;
+                immediate_abort_result->message = "OCS2 is not accepting external targets";
             }
             else
             {
-                left_arm_waypoints.push_back(state);
+                updateParam();
+                const auto goal = goal_handle->get_goal();
+
+                std::vector<vector_t> left_poses;
+                std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint> left_wps;
+                std::vector<vector_t> right_poses;
+                std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint> right_wps;
+
+                bool parse_ok = true;
+                std::string error_message;
+
+                for (const auto& wp : goal->left_waypoints)
+                {
+                    vector_t state;
+                    if (!parsePoseStampedToState(wp.pose, "左臂路径点", state))
+                    {
+                        parse_ok = false;
+                        error_message = "failed to transform left_waypoints pose to base frame";
+                        break;
+                    }
+                    left_poses.push_back(state);
+                    left_wps.push_back(wp);
+                }
+
+                if (parse_ok && dual_arm_mode_ && (!split_coupling_ || left_poses.empty()))
+                {
+                    for (const auto& wp : goal->right_waypoints)
+                    {
+                        vector_t state;
+                        if (!parsePoseStampedToState(wp.pose, "右臂路径点", state))
+                        {
+                            parse_ok = false;
+                            error_message = "failed to transform right_waypoints pose to base frame";
+                            break;
+                        }
+                        right_poses.push_back(state);
+                        right_wps.push_back(wp);
+                    }
+                }
+
+                if (parse_ok && left_poses.empty() && right_poses.empty())
+                {
+                    parse_ok = false;
+                    error_message = "both left_waypoints and right_waypoints are empty";
+                }
+                if (parse_ok && !dual_arm_mode_ && left_poses.empty())
+                {
+                    parse_ok = false;
+                    error_message = "left_waypoints is empty";
+                }
+                if (parse_ok &&
+                    ((!left_poses.empty() && !armExternalCommandAllowed(true)) ||
+                     (!right_poses.empty() && !armExternalCommandAllowed(false))))
+                {
+                    if (!left_poses.empty() && !armExternalCommandAllowed(true))
+                    {
+                        warnBlockedArmExternalCommand(true);
+                    }
+                    if (!right_poses.empty() && !armExternalCommandAllowed(false))
+                    {
+                        warnBlockedArmExternalCommand(false);
+                    }
+                    parse_ok = false;
+                    error_message = "EE trajectory ignored while the arm is disabled or enable has not released";
+                }
+
+                if (parse_ok)
+                {
+                    const bool left_was_empty = left_poses.empty();
+                    const bool right_was_empty = right_poses.empty();
+                    if (!applySplitCouplingToWaypoints(left_poses, right_poses))
+                    {
+                        parse_ok = false;
+                        error_message = "Right EE trajectory ignored while the left arm leads coupling";
+                    }
+                    else if (split_coupling_)
+                    {
+                        // Mirror waypoint metadata onto the coupled follower arm.
+                        if (!left_was_empty)
+                        {
+                            right_wps = left_wps;
+                        }
+                        else if (!right_was_empty)
+                        {
+                            left_wps = right_wps;
+                        }
+                    }
+                }
+
+                if (!parse_ok)
+                {
+                    immediate_abort_result = std::make_shared<CartesianTrajectoryAction::Result>();
+                    immediate_abort_result->success = false;
+                    immediate_abort_result->message = error_message;
+                }
+                else
+                {
+                    const double start_time = current_observation_.time;
+                    const bool owns_left = !left_poses.empty();
+                    const bool owns_right = dual_arm_mode_ && !right_poses.empty();
+
+                    // Plan on candidate buffers first so validation failures leave active state untouched.
+                    ArmReferenceBuffer candidate_left = left_arm_reference_buffer_;
+                    ArmReferenceBuffer candidate_right = right_arm_reference_buffer_;
+                    bool plan_ok = true;
+                    double planned_duration = 0.0;
+
+                    if (owns_left)
+                    {
+                        plan_ok = setArmReferenceBufferFromCartesianWaypoints(
+                            candidate_left, left_target_state_, left_poses, left_wps,
+                            goal->use_waypoint_blend_ratio, goal->time_mode,
+                            goal->trajectory_duration, start_time, error_message);
+                        if (plan_ok)
+                        {
+                            planned_duration = std::max(planned_duration, candidate_left.duration);
+                        }
+                    }
+                    if (plan_ok && owns_right)
+                    {
+                        plan_ok = setArmReferenceBufferFromCartesianWaypoints(
+                            candidate_right, right_target_state_, right_poses, right_wps,
+                            goal->use_waypoint_blend_ratio, goal->time_mode,
+                            goal->trajectory_duration, start_time, error_message);
+                        if (plan_ok)
+                        {
+                            planned_duration = std::max(planned_duration, candidate_right.duration);
+                        }
+                    }
+
+                    if (!plan_ok)
+                    {
+                        immediate_abort_result = std::make_shared<CartesianTrajectoryAction::Result>();
+                        immediate_abort_result->success = false;
+                        immediate_abort_result->message = error_message;
+                    }
+                    else
+                    {
+                        // Commit buffers and update targets.
+                        double end_time = start_time + planned_duration;
+                        if (owns_left)
+                        {
+                            left_arm_reference_buffer_ = std::move(candidate_left);
+                            left_target_state_ = left_poses.back();
+                            end_time = std::max(
+                                end_time, left_arm_reference_buffer_.startTime + left_arm_reference_buffer_.duration);
+                        }
+                        if (owns_right)
+                        {
+                            right_arm_reference_buffer_ = std::move(candidate_right);
+                            right_target_state_ = right_poses.back();
+                            end_time = std::max(
+                                end_time, right_arm_reference_buffer_.startTime + right_arm_reference_buffer_.duration);
+                        }
+
+                        const auto extendEndTimeFromActiveBuffer = [&end_time, start_time](const ArmReferenceBuffer& buffer)
+                        {
+                            if (!buffer.path.empty() && buffer.duration > 0.0)
+                            {
+                                const double buffer_end_time = buffer.startTime + buffer.duration;
+                                if (buffer_end_time > start_time)
+                                {
+                                    end_time = std::max(end_time, buffer_end_time);
+                                }
+                            }
+                        };
+                        extendEndTimeFromActiveBuffer(left_arm_reference_buffer_);
+                        if (dual_arm_mode_) extendEndTimeFromActiveBuffer(right_arm_reference_buffer_);
+                        if (target_context_.body_target_enabled) extendEndTimeFromActiveBuffer(body_reference_buffer_);
+                        if (target_context_.head_target_enabled) extendEndTimeFromActiveBuffer(head_reference_buffer_);
+                        if (target_context_.base_target_enabled) extendEndTimeFromActiveBuffer(base_reference_buffer_);
+
+                        rebuildTargetTrajectoriesFromArmReferenceBuffers(start_time, end_time);
+
+                        // Supersede any active goals with overlapping arms.
+                        const auto now_wall = std::chrono::steady_clock::now();
+                        for (auto it = active_cartesian_goals_.begin(); it != active_cartesian_goals_.end();)
+                        {
+                            if ((owns_left && it->owns_left) || (owns_right && it->owns_right))
+                            {
+                                auto res = std::make_shared<CartesianTrajectoryAction::Result>();
+                                res->success = false;
+                                res->message = "Cartesian trajectory superseded by newer goal";
+                                res->planned_duration = it->planned_duration;
+                                res->actual_duration =
+                                    std::chrono::duration<double>(now_wall - it->start_wall_time).count();
+                                superseded_to_abort.emplace_back(it->goal_handle, res);
+                                it = active_cartesian_goals_.erase(it);
+                            }
+                            else
+                            {
+                                ++it;
+                            }
+                        }
+
+                        if (planned_duration <= 1.0e-9)
+                        {
+                            immediate_succeed_result = std::make_shared<CartesianTrajectoryAction::Result>();
+                            immediate_succeed_result->success = true;
+                            immediate_succeed_result->message = "Cartesian trajectory completed immediately";
+                            immediate_succeed_result->planned_duration = 0.0;
+                            immediate_succeed_result->actual_duration = 0.0;
+                        }
+                        else
+                        {
+                            ActiveCartesianGoal active;
+                            active.goal_handle = goal_handle;
+                            active.start_sim_time = start_time;
+                            active.end_sim_time = start_time + planned_duration;
+                            active.planned_duration = planned_duration;
+                            active.start_wall_time = now_wall;
+                            active.last_feedback_wall_time = now_wall;
+                            active.owns_left = owns_left;
+                            active.owns_right = owns_right;
+                            active_cartesian_goals_.push_back(std::move(active));
+
+                            initial_feedback = std::make_shared<CartesianTrajectoryAction::Feedback>();
+                            initial_feedback->progress = 0.0;
+                            initial_feedback->elapsed_time = 0.0;
+                            initial_feedback->remaining_time = planned_duration;
+                        }
+
+                        RCLCPP_INFO(logger_,
+                                    "OCS2 CartesianTrajectory started: left=%zu, right=%zu, duration=%.3fs",
+                                    left_poses.size(), right_poses.size(), planned_duration);
+                    }
+                }
             }
         }
 
-        if (left_arm_waypoints.empty() && right_arm_waypoints.empty())
+        // Complete ROS 2 action transitions outside arm_target_mutex_.
+        for (auto& [old_handle, old_result] : superseded_to_abort)
         {
-            RCLCPP_WARN(logger_, "没有有效的路径点可以处理");
-            return;
-        }
-        if (!applySplitCouplingToWaypoints(left_arm_waypoints, right_arm_waypoints))
-        {
-            return;
-        }
-        if ((!left_arm_waypoints.empty() && !armExternalCommandAllowed(true)) ||
-            (!right_arm_waypoints.empty() && !armExternalCommandAllowed(false)))
-        {
-            if (!left_arm_waypoints.empty() && !armExternalCommandAllowed(true))
+            if (old_handle && old_handle->is_active())
             {
-                warnBlockedArmExternalCommand(true);
-            }
-            if (!right_arm_waypoints.empty() && !armExternalCommandAllowed(false))
-            {
-                warnBlockedArmExternalCommand(false);
-            }
-            return;
-        }
-
-        if (dual_arm_mode_)
-        {
-            if (left_arm_waypoints.empty())
-            {
-                left_arm_waypoints.push_back(left_target_state_);
-            }
-            if (right_arm_waypoints.empty())
-            {
-                right_arm_waypoints.push_back(right_target_state_);
+                old_handle->abort(old_result);
             }
         }
-        else
+        if (immediate_abort_result)
         {
-            if (left_arm_waypoints.empty())
-            {
-                left_arm_waypoints.push_back(left_target_state_);
-            }
+            goal_handle->abort(immediate_abort_result);
         }
-
-        runInterpolatedPathTrajectory(left_arm_waypoints, right_arm_waypoints, trajectory_duration_);
+        else if (immediate_succeed_result)
+        {
+            goal_handle->succeed(immediate_succeed_result);
+        }
+        else if (initial_feedback)
+        {
+            goal_handle->publish_feedback(initial_feedback);
+        }
     }
 
-    void PoseBasedReferenceManager::runInterpolatedPathTrajectory(
-        const std::vector<vector_t>& left_arm_waypoints,
-        const std::vector<vector_t>& right_arm_waypoints,
-        double trajectory_duration_sec)
+    void PoseBasedReferenceManager::updateActiveCartesianGoals()
     {
-        const double start_time = current_observation_.time;
-        if (!left_arm_waypoints.empty())
+        struct TerminalEvent
         {
-            setArmReferenceBufferFromWaypoints(left_arm_reference_buffer_, left_target_state_,
-                                               left_arm_waypoints, start_time, trajectory_duration_sec);
-            left_target_state_ = left_arm_waypoints.back();
-        }
-        if (dual_arm_mode_ && !right_arm_waypoints.empty())
+            std::shared_ptr<CartesianTrajectoryGoalHandle> handle;
+            std::shared_ptr<CartesianTrajectoryAction::Result> result;
+            bool canceled{false};
+        };
+        std::vector<TerminalEvent> finished;
+        std::vector<std::pair<std::shared_ptr<CartesianTrajectoryGoalHandle>,
+                              std::shared_ptr<CartesianTrajectoryAction::Feedback>>> feedbacks;
+
         {
-            setArmReferenceBufferFromWaypoints(right_arm_reference_buffer_, right_target_state_,
-                                               right_arm_waypoints, start_time, trajectory_duration_sec);
-            right_target_state_ = right_arm_waypoints.back();
-        }
-        rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(start_time, trajectory_duration_sec);
-
-        RCLCPP_INFO(logger_, "MoveL S-curve path: left=%zu, right=%zu, duration=%.3fs",
-                    left_arm_waypoints.size(), right_arm_waypoints.size(),
-                    std::max(left_arm_reference_buffer_.duration, right_arm_reference_buffer_.duration));
-    }
-
-    void PoseBasedReferenceManager::handleExecutePathService(
-        const std::shared_ptr<arms_ros2_control_msgs::srv::ExecutePath::Request> request,
-        std::shared_ptr<arms_ros2_control_msgs::srv::ExecutePath::Response> response)
-    {
-        std::lock_guard lock(arm_target_mutex_);
-        updateParam();
-
-        double duration = request->trajectory_duration;
-        if (duration <= 0.0) duration = trajectory_duration_;
-
-        std::vector<vector_t> left_arm_waypoints;
-        std::vector<vector_t> right_arm_waypoints;
-
-        for (const auto& ps : request->left_arm_path.poses)
-        {
-            vector_t state;
-            if (!parsePoseStampedToState(ps, "左臂路径点", state))
+            std::unique_lock lock(arm_target_mutex_, std::try_to_lock);
+            if (!lock.owns_lock() || active_cartesian_goals_.empty())
             {
-                response->success = false;
-                response->message = "failed to transform left_arm_path waypoint to base frame";
-                response->estimated_duration = 0.0;
                 return;
             }
-            left_arm_waypoints.push_back(state);
-        }
 
-        if (dual_arm_mode_ && (!split_coupling_ || left_arm_waypoints.empty()))
-        {
-            for (const auto& ps : request->right_arm_path.poses)
+            const double sim_t = current_observation_.time;
+            const auto now_wall = std::chrono::steady_clock::now();
+            bool need_rebuild = false;
+
+            for (auto it = active_cartesian_goals_.begin(); it != active_cartesian_goals_.end();)
             {
-                vector_t state;
-                if (!parsePoseStampedToState(ps, "右臂路径点", state))
+                if (!it->goal_handle || !it->goal_handle->is_active())
                 {
-                    response->success = false;
-                    response->message = "failed to transform right_arm_path waypoint to base frame";
-                    response->estimated_duration = 0.0;
-                    return;
+                    it = active_cartesian_goals_.erase(it);
+                    continue;
                 }
-                right_arm_waypoints.push_back(state);
-            }
-        }
 
-        if (dual_arm_mode_ && request->left_arm_path.poses.empty() && request->right_arm_path.poses.empty())
-        {
-            response->success = false;
-            response->message = "both left_arm_path and right_arm_path are empty";
-            response->estimated_duration = 0.0;
-            return;
-        }
-        if ((!left_arm_waypoints.empty() && !armExternalCommandAllowed(true)) ||
-            (!right_arm_waypoints.empty() && !armExternalCommandAllowed(false)))
-        {
-            response->success = false;
-            response->message = "EE path ignored while the arm is disabled or enable has not released";
-            response->estimated_duration = 0.0;
-            if (!left_arm_waypoints.empty() && !armExternalCommandAllowed(true))
-            {
-                warnBlockedArmExternalCommand(true);
-            }
-            if (!right_arm_waypoints.empty() && !armExternalCommandAllowed(false))
-            {
-                warnBlockedArmExternalCommand(false);
-            }
-            return;
-        }
-
-        if (!applySplitCouplingToWaypoints(left_arm_waypoints, right_arm_waypoints))
-        {
-            response->success = false;
-            response->message = "Right EE path ignored while the left arm leads coupling";
-            response->estimated_duration = 0.0;
-            return;
-        }
-
-        const double start_time = current_observation_.time;
-        double end_time = start_time + duration;
-
-        if (!left_arm_waypoints.empty())
-        {
-            setArmReferenceBufferFromWaypoints(
-                left_arm_reference_buffer_, left_target_state_, left_arm_waypoints, start_time, duration);
-            left_target_state_ = left_arm_waypoints.back();
-            end_time = std::max(end_time, left_arm_reference_buffer_.startTime + left_arm_reference_buffer_.duration);
-        }
-
-        if (dual_arm_mode_ && !right_arm_waypoints.empty())
-        {
-            setArmReferenceBufferFromWaypoints(
-                right_arm_reference_buffer_, right_target_state_, right_arm_waypoints, start_time, duration);
-            right_target_state_ = right_arm_waypoints.back();
-            end_time = std::max(end_time, right_arm_reference_buffer_.startTime + right_arm_reference_buffer_.duration);
-        }
-
-        const auto extendEndTimeFromActiveBuffer = [&end_time, start_time](const ArmReferenceBuffer& buffer)
-        {
-            if (!buffer.path.empty() && buffer.duration > 0.0)
-            {
-                const double buffer_end_time = buffer.startTime + buffer.duration;
-                if (buffer_end_time > start_time)
+                if (it->goal_handle->is_canceling())
                 {
-                    end_time = std::max(end_time, buffer_end_time);
+                    if (it->owns_left)
+                    {
+                        const vector_t cur_left =
+                            sampleArmReferenceBuffer(left_arm_reference_buffer_, left_target_state_, sim_t);
+                        left_target_state_ = cur_left;
+                        resetArmReferenceBuffer(left_arm_reference_buffer_, cur_left, sim_t);
+                        need_rebuild = true;
+                    }
+                    if (dual_arm_mode_ && it->owns_right)
+                    {
+                        const vector_t cur_right =
+                            sampleArmReferenceBuffer(right_arm_reference_buffer_, right_target_state_, sim_t);
+                        right_target_state_ = cur_right;
+                        resetArmReferenceBuffer(right_arm_reference_buffer_, cur_right, sim_t);
+                        need_rebuild = true;
+                    }
+                    auto res = std::make_shared<CartesianTrajectoryAction::Result>();
+                    res->success = false;
+                    res->message = "Cartesian trajectory canceled";
+                    res->planned_duration = it->planned_duration;
+                    res->actual_duration = std::max(0.0, sim_t - it->start_sim_time);
+                    finished.push_back({it->goal_handle, res, true});
+                    it = active_cartesian_goals_.erase(it);
+                    continue;
+                }
+
+                const double elapsed = std::max(0.0, sim_t - it->start_sim_time);
+                const double remaining = std::max(0.0, it->end_sim_time - sim_t);
+                const double progress = (it->planned_duration > 1.0e-9)
+                    ? std::clamp(elapsed / it->planned_duration, 0.0, 1.0)
+                    : 1.0;
+
+                if (sim_t >= it->end_sim_time)
+                {
+                    auto res = std::make_shared<CartesianTrajectoryAction::Result>();
+                    res->success = true;
+                    res->message = "Cartesian trajectory completed";
+                    res->planned_duration = it->planned_duration;
+                    res->actual_duration = elapsed;
+                    finished.push_back({it->goal_handle, res, false});
+                    it = active_cartesian_goals_.erase(it);
+                    continue;
+                }
+
+                const double since_fb =
+                    std::chrono::duration<double>(now_wall - it->last_feedback_wall_time).count();
+                if (since_fb >= 0.05)
+                {
+                    it->last_feedback_wall_time = now_wall;
+                    auto fb = std::make_shared<CartesianTrajectoryAction::Feedback>();
+                    fb->progress = progress;
+                    fb->elapsed_time = elapsed;
+                    fb->remaining_time = remaining;
+                    feedbacks.emplace_back(it->goal_handle, fb);
+                }
+                ++it;
+            }
+
+            if (need_rebuild)
+            {
+                if (anyReferenceBufferActive(sim_t))
+                {
+                    rebuildTargetTrajectoriesFromActiveArmReferenceBuffers(sim_t, 0.0);
+                }
+                else
+                {
+                    updateTargetTrajectory();
+                    publishCurrentTargets();
                 }
             }
-        };
-        extendEndTimeFromActiveBuffer(left_arm_reference_buffer_);
-        if (dual_arm_mode_)
-        {
-            extendEndTimeFromActiveBuffer(right_arm_reference_buffer_);
-        }
-        if (target_context_.body_target_enabled)
-        {
-            extendEndTimeFromActiveBuffer(body_reference_buffer_);
-        }
-        if (target_context_.head_target_enabled)
-        {
-            extendEndTimeFromActiveBuffer(head_reference_buffer_);
-        }
-        if (target_context_.base_target_enabled)
-        {
-            extendEndTimeFromActiveBuffer(base_reference_buffer_);
         }
 
-        if (!dual_arm_mode_ && left_arm_waypoints.empty())
+        for (auto& [handle, fb] : feedbacks)
         {
-            response->success = false;
-            response->message = "left_arm_path is empty";
-            response->estimated_duration = 0.0;
-            return;
+            if (handle && handle->is_active())
+            {
+                handle->publish_feedback(fb);
+            }
         }
+        for (auto& ev : finished)
+        {
+            if (!ev.handle || !ev.handle->is_active())
+            {
+                continue;
+            }
+            if (ev.canceled)
+            {
+                ev.handle->canceled(ev.result);
+            }
+            else
+            {
+                ev.handle->succeed(ev.result);
+            }
+        }
+    }
 
-        rebuildTargetTrajectoriesFromArmReferenceBuffers(start_time, end_time);
-
-        response->success = true;
-        response->message = "trajectory stitched";
-        response->estimated_duration = end_time - start_time;
+    void PoseBasedReferenceManager::abortAllActiveCartesianGoals(const std::string& reason)
+    {
+        std::vector<std::pair<std::shared_ptr<CartesianTrajectoryGoalHandle>,
+                              std::shared_ptr<CartesianTrajectoryAction::Result>>> to_abort;
+        {
+            std::lock_guard lock(arm_target_mutex_);
+            const auto now_wall = std::chrono::steady_clock::now();
+            for (const auto& g : active_cartesian_goals_)
+            {
+                if (!g.goal_handle) continue;
+                auto res = std::make_shared<CartesianTrajectoryAction::Result>();
+                res->success = false;
+                res->message = reason;
+                res->planned_duration = g.planned_duration;
+                res->actual_duration = std::chrono::duration<double>(now_wall - g.start_wall_time).count();
+                to_abort.emplace_back(g.goal_handle, res);
+            }
+            active_cartesian_goals_.clear();
+        }
+        for (auto& [handle, res] : to_abort)
+        {
+            if (handle && handle->is_active())
+            {
+                handle->abort(res);
+            }
+        }
     }
 
     bool PoseBasedReferenceManager::tryResetSplitArmTargets(

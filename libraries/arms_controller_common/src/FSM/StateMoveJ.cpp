@@ -519,7 +519,8 @@ namespace arms_controller_common
         return interpolation_type_ == InterpolationType::SERVO &&
                !stop_to_zero_active_ && !trajectory_manager_.isInitialized() &&
                !move_cartesian_active_ && !waist_lifting_active_ && !waist_turning_active_ &&
-               !joint_trajectory_action_active_ && !linear_action_active_ && !circle_action_active_;
+               !joint_trajectory_action_active_ && !linear_action_active_ && !circle_action_active_ &&
+               !cartesian_action_active_;
     }
 
     void StateMoveJ::initializeServo(const std::vector<double>& positions)
@@ -1112,11 +1113,12 @@ namespace arms_controller_common
             return;
         }
 
-        // MoveL / MoveC cartesian motion
+        // MoveL / MoveC / CartesianTrajectory motion
         if (motion_mode_ == MotionMode::MOVECARTESIAN && move_cartesian_active_)
         {
             if ((active_linear_goal_ && active_linear_goal_->is_canceling()) ||
-                (active_circle_goal_ && active_circle_goal_->is_canceling()))
+                (active_circle_goal_ && active_circle_goal_->is_canceling()) ||
+                (active_cartesian_goal_ && active_cartesian_goal_->is_canceling()))
             {
                 refreshHoldPositions();
                 move_cartesian_active_ = false;
@@ -1124,6 +1126,7 @@ namespace arms_controller_common
                 cartesian_manager_.clearPlanner();
                 finishLinearAction(false, true, "MoveL trajectory canceled");
                 finishCircleAction(false, true, "MoveC trajectory canceled");
+                finishCartesianTrajectoryAction(false, true, "Cartesian trajectory canceled");
                 return;
             }
 
@@ -1155,8 +1158,9 @@ namespace arms_controller_common
                     publishCurrentTargetJoint(full_joint_pos);
                     publishLinearFeedback();
                     publishCircleFeedback();
+                    publishCartesianTrajectoryFeedback();
 
-                    // Check MoveL/MoveC completion
+                    // Check MoveL/MoveC/CartesianTrajectory completion
                     if (cartesian_manager_.isCompleted())
                     {
                         RCLCPP_INFO(node_->get_logger(),
@@ -1168,6 +1172,7 @@ namespace arms_controller_common
                         cartesian_manager_.clearPlanner();
                         finishLinearAction(true, false, "MoveL trajectory completed successfully");
                         finishCircleAction(true, false, "MoveC trajectory completed successfully");
+                        finishCartesianTrajectoryAction(true, false, "Cartesian trajectory completed successfully");
                     }
                 }
                 else
@@ -1181,6 +1186,7 @@ namespace arms_controller_common
                     cartesian_manager_.clearPlanner();
                     finishLinearAction(false, false, "MoveL joint position size mismatch");
                     finishCircleAction(false, false, "MoveC joint position size mismatch");
+                    finishCartesianTrajectoryAction(false, false, "Cartesian trajectory joint position size mismatch");
                 }
             }
             else
@@ -1197,6 +1203,7 @@ namespace arms_controller_common
                 RCLCPP_WARN(node_->get_logger(), "%s", error_msg.c_str());
                 finishLinearAction(false, false, error_msg);
                 finishCircleAction(false, false, error_msg);
+                finishCartesianTrajectoryAction(false, false, error_msg);
             }
 
             // MoveL/MoveC outranks the joint trajectory path below and owns this cycle.
@@ -1574,6 +1581,7 @@ namespace arms_controller_common
         cartesian_manager_.clearPlanner();
         finishLinearAction(false, false, "StateMoveJ exited before MoveL trajectory completed");
         finishCircleAction(false, false, "StateMoveJ exited before MoveC trajectory completed");
+        finishCartesianTrajectoryAction(false, false, "StateMoveJ exited before Cartesian trajectory completed");
         finishJointTrajectoryAction(false, false, "StateMoveJ exited before joint trajectory completed");
         finishWaistLiftingPoseAction(
             false,
@@ -1600,7 +1608,7 @@ namespace arms_controller_common
             return false;
         }
         if (move_cartesian_active_ || joint_trajectory_action_active_ ||
-            linear_action_active_ || circle_action_active_)
+            linear_action_active_ || circle_action_active_ || cartesian_action_active_)
         {
             return true;
         }
@@ -1733,6 +1741,7 @@ namespace arms_controller_common
         cartesian_manager_.clearPlanner();
         finishLinearAction(false, false, "MoveL preempted for stop-to-zero");
         finishCircleAction(false, false, "MoveC preempted for stop-to-zero");
+        finishCartesianTrajectoryAction(false, false, "Cartesian trajectory preempted for stop-to-zero");
         finishJointTrajectoryAction(false, false, "Joint trajectory preempted for stop-to-zero");
         finishWaistLiftingPoseAction(
             false,
@@ -4722,14 +4731,9 @@ namespace arms_controller_common
 
     void StateMoveJ::setCartesianTfBuffer(std::shared_ptr<tf2_ros::Buffer> buffer)
     {
-#ifdef HAS_LINA_PLANNING
         cartesian_tf_buffer_ = std::move(buffer);
-#else
-        (void)buffer;
-#endif
     }
 
-#ifdef HAS_LINA_PLANNING
     bool StateMoveJ::transformCartesianPoseStamped(
         const geometry_msgs::msg::PoseStamped& in,
         geometry_msgs::msg::PoseStamped& out)
@@ -4771,6 +4775,7 @@ namespace arms_controller_common
         }
     }
 
+#ifdef HAS_LINA_PLANNING
     void StateMoveJ::handleCartesianStampedTarget(
         const std::string& arm_name,
         const geometry_msgs::msg::PoseStamped& pose_stamped)
@@ -5159,6 +5164,288 @@ namespace arms_controller_common
         active_linear_goal_.reset();
         linear_action_active_ = false;
         linear_action_estimated_duration_ = 0.0;
+    }
+
+    rclcpp_action::GoalResponse StateMoveJ::handleCartesianTrajectoryGoal(
+        const rclcpp_action::GoalUUID& uuid,
+        std::shared_ptr<const CartesianTrajectoryAction::Goal> goal)
+    {
+        (void)uuid;
+        std::lock_guard lock(target_mutex_);
+        if (!state_active_)
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Rejecting CartesianTrajectory goal: StateMoveJ is not active");
+            return rclcpp_action::GoalResponse::REJECT;
+        }
+        if (!cartesian_manager_.hasKinematics())
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Rejecting CartesianTrajectory goal: kinematics solver not available in MOVEJ");
+            return rclcpp_action::GoalResponse::REJECT;
+        }
+        if (!goal || (goal->left_waypoints.empty() && goal->right_waypoints.empty()))
+        {
+            RCLCPP_WARN(node_->get_logger(),
+                        "Rejecting CartesianTrajectory goal: both left_waypoints and right_waypoints are empty");
+            return rclcpp_action::GoalResponse::REJECT;
+        }
+        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+    }
+
+    rclcpp_action::CancelResponse StateMoveJ::handleCartesianTrajectoryCancel(
+        const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle)
+    {
+        (void)goal_handle;
+        return rclcpp_action::CancelResponse::ACCEPT;
+    }
+
+    void StateMoveJ::handleCartesianTrajectoryAccepted(
+        const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle)
+    {
+        std::lock_guard lock(target_mutex_);
+        const auto goal = *goal_handle->get_goal();
+
+        const bool accepted = requestMotionOrDefer([this, goal_handle, goal]()
+        {
+            if (goal_handle->is_canceling())
+            {
+                auto result = std::make_shared<CartesianTrajectoryAction::Result>();
+                result->success = false;
+                result->message = "Canceled before execution";
+                goal_handle->canceled(result);
+                return;
+            }
+            std::string message;
+            double planned_duration = 0.0;
+            if (!startCartesianTrajectoryImpl(goal, message, planned_duration))
+            {
+                auto result = std::make_shared<CartesianTrajectoryAction::Result>();
+                result->success = false;
+                result->message = message;
+                result->planned_duration = 0.0;
+                result->actual_duration = 0.0;
+                goal_handle->abort(result);
+                return;
+            }
+
+            active_cartesian_goal_ = goal_handle;
+            cartesian_action_start_time_ = node_->now();
+            cartesian_action_planned_duration_ = planned_duration;
+            cartesian_action_active_ = true;
+            publishCartesianTrajectoryFeedback();
+            RCLCPP_INFO(node_->get_logger(),
+                        "MOVEJ CartesianTrajectory action started: left=%zu, right=%zu, duration=%.3fs",
+                        goal.left_waypoints.size(), goal.right_waypoints.size(), planned_duration);
+        }, [goal_handle]()
+        {
+            if (!goal_handle->is_active()) return;
+            auto result = std::make_shared<CartesianTrajectoryAction::Result>();
+            result->success = false;
+            result->message = "Pending motion superseded or cleared before execution";
+            if (goal_handle->is_canceling()) goal_handle->canceled(result);
+            else goal_handle->abort(result);
+        });
+        if (!accepted)
+        {
+            auto result = std::make_shared<CartesianTrajectoryAction::Result>();
+            result->success = false;
+            result->message = "No feasible stop; current motion retained";
+            goal_handle->abort(result);
+        }
+    }
+
+    bool StateMoveJ::startCartesianTrajectoryImpl(
+        const CartesianTrajectoryAction::Goal& goal,
+        std::string& message,
+        double& planned_duration)
+    {
+        if (!state_active_)
+        {
+            message = "StateMoveJ is not active";
+            planned_duration = 0.0;
+            return false;
+        }
+        updateParam();
+
+        const bool has_left = !goal.left_waypoints.empty();
+        const bool has_right = !goal.right_waypoints.empty();
+        if (!has_left && !has_right)
+        {
+            message = "both left_waypoints and right_waypoints are empty";
+            planned_duration = 0.0;
+            return false;
+        }
+
+        // Transform every waypoint PoseStamped into cartesian_defaults_.frame_id.
+        std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint> left_wps = goal.left_waypoints;
+        std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint> right_wps = goal.right_waypoints;
+        for (auto& wp : left_wps)
+        {
+            geometry_msgs::msg::PoseStamped out;
+            if (!transformCartesianPoseStamped(wp.pose, out))
+            {
+                message = "Failed to transform left waypoint pose to base frame";
+                planned_duration = 0.0;
+                return false;
+            }
+            wp.pose = out;
+        }
+        for (auto& wp : right_wps)
+        {
+            geometry_msgs::msg::PoseStamped out;
+            if (!transformCartesianPoseStamped(wp.pose, out))
+            {
+                message = "Failed to transform right waypoint pose to base frame";
+                planned_duration = 0.0;
+                return false;
+            }
+            wp.pose = out;
+        }
+
+        const std::string arm_name = (has_left && has_right) ? "both" : (has_left ? "left" : "right");
+        move_cartesian_joint_names_ = cartesian_manager_.getMovelJointNames(arm_name);
+        if (move_cartesian_joint_names_.empty())
+        {
+            message = "Failed to resolve MoveL joint names for " + arm_name;
+            planned_duration = 0.0;
+            return false;
+        }
+
+        std::vector<double> left_start_joints;
+        std::vector<double> right_start_joints;
+        if (has_left)
+        {
+            const auto left_names = cartesian_manager_.getMovelJointNames("left");
+            left_start_joints = getCurrentJointPositions(left_names);
+            if (left_start_joints.size() != left_names.size())
+            {
+                message = "Failed to read current left arm joint positions";
+                planned_duration = 0.0;
+                return false;
+            }
+        }
+        if (has_right)
+        {
+            const auto right_names = cartesian_manager_.getMovelJointNames("right");
+            right_start_joints = getCurrentJointPositions(right_names);
+            if (right_start_joints.size() != right_names.size())
+            {
+                message = "Failed to read current right arm joint positions";
+                planned_duration = 0.0;
+                return false;
+            }
+        }
+
+        CartesianTrajectoryLimits limits;
+        limits.max_linear_velocity = cartesian_defaults_.max_linear_velocity;
+        limits.max_linear_acceleration = cartesian_defaults_.max_linear_acceleration;
+        limits.max_linear_jerk = cartesian_defaults_.max_linear_jerk;
+        limits.max_angular_velocity = cartesian_defaults_.max_angular_velocity;
+        limits.max_angular_acceleration = cartesian_defaults_.max_angular_acceleration;
+        limits.max_angular_jerk = cartesian_defaults_.max_angular_jerk;
+        if (node_->has_parameter("movel_trajectory_duration"))
+        {
+            limits.default_duration = std::max(
+                0.01, node_->get_parameter("movel_trajectory_duration").as_double());
+        }
+        if (node_->has_parameter("movel_trajectory_blend_ratio"))
+        {
+            const double ratio = node_->get_parameter("movel_trajectory_blend_ratio").as_double();
+            if (!std::isfinite(ratio) || ratio < 0.0 || ratio > 1.0)
+            {
+                message = "movel_trajectory_blend_ratio must be finite and within [0, 1]";
+                planned_duration = 0.0;
+                return false;
+            }
+            limits.default_blend_ratio = ratio;
+        }
+        if (node_->has_parameter("movel_auto_extend_duration"))
+        {
+            limits.auto_extend_duration = node_->get_parameter("movel_auto_extend_duration").as_bool();
+        }
+
+        const std::string ik_type = goal.ik_type.empty() ? cartesian_defaults_.ik_type : goal.ik_type;
+        const double period = 1.0 / ctrl_interfaces_.frequency_;
+
+        if (!cartesian_manager_.planCartesianTrajectory(
+                left_start_joints, right_start_joints,
+                left_wps, right_wps,
+                goal.use_waypoint_blend_ratio,
+                goal.time_mode,
+                goal.trajectory_duration,
+                ik_type,
+                limits,
+                period))
+        {
+            message = cartesian_manager_.getLastError();
+            if (message.empty())
+            {
+                message = "Failed to plan MOVEJ Cartesian trajectory";
+            }
+            planned_duration = 0.0;
+            return false;
+        }
+
+        trajectory_manager_.reset();
+        interpolation_active_ = false;
+        has_target_ = false;
+        motion_mode_ = MotionMode::MOVECARTESIAN;
+        move_cartesian_active_ = true;
+
+        planned_duration = cartesian_manager_.getPlanningTime();
+        message = "Cartesian trajectory accepted";
+        return true;
+    }
+
+    void StateMoveJ::publishCartesianTrajectoryFeedback()
+    {
+        if (!active_cartesian_goal_ || !cartesian_action_active_)
+        {
+            return;
+        }
+        const double elapsed = std::max(0.0, (node_->now() - cartesian_action_start_time_).seconds());
+        const double remaining = std::max(0.0, cartesian_action_planned_duration_ - elapsed);
+        double progress = 1.0;
+        if (cartesian_action_planned_duration_ > 1.0e-9)
+        {
+            progress = std::clamp(elapsed / cartesian_action_planned_duration_, 0.0, 1.0);
+        }
+        auto feedback = std::make_shared<CartesianTrajectoryAction::Feedback>();
+        feedback->progress = progress;
+        feedback->elapsed_time = elapsed;
+        feedback->remaining_time = remaining;
+        active_cartesian_goal_->publish_feedback(feedback);
+    }
+
+    void StateMoveJ::finishCartesianTrajectoryAction(bool success, bool canceled, const std::string& message)
+    {
+        if (!active_cartesian_goal_ || !cartesian_action_active_)
+        {
+            return;
+        }
+        auto result = std::make_shared<CartesianTrajectoryAction::Result>();
+        result->success = success;
+        result->message = message;
+        result->planned_duration = cartesian_action_planned_duration_;
+        result->actual_duration = std::max(0.0, (node_->now() - cartesian_action_start_time_).seconds());
+
+        if (canceled)
+        {
+            active_cartesian_goal_->canceled(result);
+        }
+        else if (success)
+        {
+            active_cartesian_goal_->succeed(result);
+        }
+        else
+        {
+            active_cartesian_goal_->abort(result);
+        }
+
+        active_cartesian_goal_.reset();
+        cartesian_action_active_ = false;
+        cartesian_action_planned_duration_ = 0.0;
     }
 
     bool StateMoveJ::validateLinearRequest(
@@ -5791,6 +6078,10 @@ namespace arms_controller_common
             interpolation_active_ = false;
             has_target_ = false;
             move_cartesian_active_ = false;
+            cartesian_manager_.clearPlanner();
+            finishLinearAction(false, false, "Collision detected");
+            finishCircleAction(false, false, "Collision detected");
+            finishCartesianTrajectoryAction(false, false, "Collision detected");
             waist_lifting_active_ = false;
             last_waist_phi_factor_ = 0.0;
             waist_turning_active_ = false;

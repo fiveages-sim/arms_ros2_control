@@ -8,7 +8,7 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 |------|------|----------|
 | [1. 遥操（Teleop）](#1-遥操teleop) | 手柄/键盘与事件总线（VR/脚踏/外骨骼）的输入指令及模式状态锁存机制 | `Inputs`, `TeleopMode`, `TeleopModeState` |
 | [2. 全身控制状态与计时（WBC）](#2-全身控制状态与计时wbc) | 全身/分体控制器的约束能力声明、模式状态反馈及 MPC 求解耗时 | `WbcCapability`, `WbcCurrentState`, `MpcTiming` |
-| [3. 笛卡尔轨迹（直线运动 / 圆弧）](#3-笛卡尔轨迹直线运动--圆弧) | 末端直线、圆弧、路径点序列的规划参数、坐标系及执行反馈接口 | `LinearMessage`, `CircleMessage`, `ExecuteLinear`, `ExecuteCircle`, `MovecUseIK`, `ExecutePath`, `CartesianPath` |
+| [3. 笛卡尔轨迹（直线运动 / 圆弧 / 多路点平滑）](#3-笛卡尔轨迹直线运动--圆弧--多路点平滑) | 末端直线、圆弧、多路点平滑轨迹的规划参数、坐标系及执行反馈接口 | `LinearMessage`, `CircleMessage`, `CartesianWaypoint`, `ExecuteLinear`, `ExecuteCircle`, `MovecUseIK`, `CartesianTrajectory` |
 | [4. 关节空间轨迹](#4-关节空间轨迹) | 关节多路点定义及 MoveJ 轨迹动作的时长分配、转接比例与调度规则 | `JointWaypoint`, `JointTrajectory` |
 | [5. 运动学求解](#5-运动学求解) | 正/逆运动学（FK / IK）求解器选择、输入输出约定与默认参数 | `KinematicsService` |
 | [6. 腰部姿态](#6-腰部姿态) | 腰部升降/位姿动作目标及状态错误码 | `WaistLiftingPose` |
@@ -131,7 +131,7 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 
 ---
 
-## 3. 笛卡尔轨迹（直线运动 / 圆弧）
+## 3. 笛卡尔轨迹（直线运动 / 圆弧 / 多路点平滑）
 
 末端空间规划与执行：参数消息描述运动目标与约束，服务接口提供同步调用，动作（Action）接口提供实时进度反馈。
 
@@ -177,14 +177,33 @@ ROS 2 接口包：[`arms_ros2_control`](../..) 系统所使用的 **msg / srv / 
 - **MOVEJ 模式下（分体 `ocs2_arm_controller` 且启用 `lina_planning`）**：自动转换为 `LinearMessage` 并委托 `StateMoveJ::startLinearTrajectory` 执行（lina MoveL + 逐点 IK）；若速度/加速度/加加速度留空则采用控制器的 `cartesian_defaults`。
 - **MOVEJ 其它场景**：`ocs2_wbc_controller` 与 RViz Joint 面板直接走关节空间控制（ATM 在该模式下隐藏可拖手臂 marker；未编译 `lina_planning` 时，MOVEJ 侧对 stamped 话题保持空闲）。
 
-### 路径点序列
+### 多路点笛卡尔平滑轨迹（对等 `JointTrajectory`）
 
-按 `nav_msgs/Path` 下发连续笛卡尔路径：
+统一通过 `<controller>/cartesian_trajectory` Action 下发单/双臂连续笛卡尔路点：
+- **OCS2 模式下**（`ocs2_arm_controller` / `ocs2_wbc_controller`）：由 `PoseBasedReferenceManager` 规划并写入 OCS2 目标轨迹，空列表表示该臂保持原参考轨迹，支持双臂异步拼接与双臂耦合。
+- **MOVEJ 模式下**（分体 `ocs2_arm_controller` 且启用 IK）：委托 `StateMoveJ` → `CartesianTrajectoryManager` 规划并逐点 IK 执行。
+- **完整版与降级版**：启用 `lina_planning` 时使用 SE(3) 多点自动平滑（$C^2$ 拐角过渡 + S 曲线时间参数化）；未编译 `lina_planning` 的公开版本自动降级为 `LINEAR` 插值（按位姿距离比例或 `time_from_start` 分配各段时长，位置线性 + 姿态 SLERP，途经点不停顿、忽略 `blend_ratio_percent`，与 `JointTrajectory` 无 `lina_planning` 降级机制一致；`time_mode=false` 约束模式需要 `lina_planning`）。
 
-| 接口 | 类型 | 请求要点 | 响应要点 |
-|------|------|----------|----------|
-| `ExecutePath` | srv | `left_arm_path`（基于 base frame）、`right_arm_path`（双臂模式下有效）、`trajectory_duration`（秒；设为 `0` 时使用参数默认值） | `success`, `message`, `estimated_duration`（实际生效的轨迹时长） |
-| `CartesianPath` | srv | `left_trajectory`, `right_trajectory`, `duration` | `success`, `message`, `estimated_duration` |
+#### `CartesianWaypoint`（msg）
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `pose` | `geometry_msgs/PoseStamped` | 目标末端位姿（支持各自 `header.frame_id`，规划前统一 TF 转换到 base frame） |
+| `blend_ratio_percent` | `float64` | 显式启用时的拐角平滑比例，范围 `[0, 1]`；`0` 表示在该点精确停驻，首末点自动为 `0` |
+| `max_linear_*` / `max_angular_*` | `float64` | 逐段线/角运动上限（`m/s*` / `rad/s*`）；`<= 0` 时回退控制器参数 `movel_max_*`（或 MOVEJ `cartesian_defaults`） |
+| `time_from_start` | `builtin_interfaces/Duration` | 自起点起的累计到达时间；全零表示未指定；指定值须非负且非递减（正时间增量伴随零位移则执行定时停留） |
+
+#### `CartesianTrajectory`（action）
+
+| 部分 | 字段 | 说明 |
+|------|------|------|
+| Goal | `left_waypoints`, `right_waypoints` | 左/右臂 `CartesianWaypoint[]` 路点序列；空列表表示该臂保持当前参考轨迹不动 |
+| Goal | `use_waypoint_blend_ratio` | 平滑比例来源：`false`（默认）读取控制器 `movel_trajectory_blend_ratio` 快照（默认 `0.1`）；`true` 使用各路点的 `blend_ratio_percent`（含显式 `0` 关闭转接） |
+| Goal | `time_mode` | `true` 启用定时轨迹；`false` 启用速度/加速度/加加速度约束模式 |
+| Goal | `trajectory_duration` | 总时长（秒，`0` 表示未指定，与逐点 `time_from_start` 二选一；两者均留空则回退 `movel_trajectory_duration`） |
+| Goal | `ik_type` | MOVEJ+IK 模式下可选 IK 求解器（`"DLS"` / `"BFGS"` / `"AUTO"`，空字符串走默认；OCS2 模式忽略） |
+| Result | `success`, `message`, `planned_duration`, `actual_duration` | 执行结果与规划/实际耗时 |
+| Feedback | `progress`, `elapsed_time`, `remaining_time` | 执行进度、已耗时与剩余时间 |
 
 ---
 

@@ -169,6 +169,7 @@ namespace ocs2::mobile_manipulator
 
             auto_declare("movel_trajectory_duration", 2.0);
             auto_declare("movel_duration", 2.0);
+            auto_declare("movel_trajectory_blend_ratio", 0.1);
             auto_declare("movel_sample_interval", 0.04);
             auto_declare("movel_max_linear_velocity", 0.3);
             auto_declare("movel_max_linear_acceleration", 1.0);

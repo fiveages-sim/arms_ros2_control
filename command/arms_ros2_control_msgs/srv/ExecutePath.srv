@@ -1,9 +1,0 @@
-# Request
-nav_msgs/Path left_arm_path
-nav_msgs/Path right_arm_path
-float64 trajectory_duration
----
-# Response
-bool success
-string message
-float64 estimated_duration

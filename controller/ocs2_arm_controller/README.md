@@ -171,6 +171,7 @@ Package-specific parameters:
 | `recompile_libraries` | task.info `recompileLibraries` | Startup only | YAML overrides info; Isaac/`hardware:=isaac` defaults `false` (reuse CppAD cache). Set `true` after model/constraint changes or clear `/tmp/ocs2_ros2/...` |
 | `movel_duration` | `2.0` | Runtime | MoveL duration (s); next stamped / interpolating command |
 | `movel_trajectory_duration` | `2.0` | Runtime | MoveL trajectory duration |
+| `movel_trajectory_blend_ratio` | `0.1` | Runtime | Default multi-point MoveL corner blend ratio (`[0, 1]`; requires `lina_planning`) |
 | `movel_sample_interval` | `0.04` | Runtime | MoveL sample interval |
 | `movel_max_linear_velocity` | `0.3` | Runtime | Linear vel limit |
 | `movel_max_linear_acceleration` | `1.0` | Runtime | Linear acc limit |

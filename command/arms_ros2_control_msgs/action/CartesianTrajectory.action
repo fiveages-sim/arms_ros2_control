@@ -1,0 +1,20 @@
+# Goal
+arms_ros2_control_msgs/CartesianWaypoint[] left_waypoints
+arms_ros2_control_msgs/CartesianWaypoint[] right_waypoints
+
+bool use_waypoint_blend_ratio
+bool time_mode
+float64 trajectory_duration
+string ik_type
+---
+# Result
+bool success
+string message
+
+float64 planned_duration
+float64 actual_duration
+---
+# Feedback
+float64 progress
+float64 elapsed_time
+float64 remaining_time
