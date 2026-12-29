@@ -88,6 +88,9 @@ namespace arms_controller_common
         bool validatePose(const geometry_msgs::msg::Pose& pose,
                           const std::string& pose_name,
                           std::string& error_message) const;
+        bool planLineArm(const std::vector<double>& start_joint_pos,
+                         const arms_ros2_control_msgs::msg::LinearMessage& target_point_msg,
+                         double period, bool allow_hold);
         bool stepLineArm(const std::string& arm_name,
                          std::unique_ptr<planning::moveL>& planner,
                          Eigen::VectorXd& current_joint_pos,

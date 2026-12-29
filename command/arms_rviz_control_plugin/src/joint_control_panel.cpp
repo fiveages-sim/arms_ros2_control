@@ -43,7 +43,18 @@ namespace
             return;
         }
         q.normalize();
-        tf2::Matrix3x3(q).getRPY(roll, pitch, yaw);
+        const tf2::Matrix3x3 m(q);
+        const double cos_pitch = std::hypot(m[0][0], m[1][0]);
+        pitch = std::atan2(-m[2][0], cos_pitch);
+        if (cos_pitch < 1e-12)
+        {
+            // At +/-90 degrees choose yaw = 0 and preserve roll - sign(pitch) * yaw.
+            roll = std::atan2(-m[1][2], m[1][1]);
+            yaw = 0.0;
+            return;
+        }
+        roll = std::atan2(m[2][1], m[2][2]);
+        yaw = std::atan2(m[1][0], m[0][0]);
     }
 
 } // namespace
@@ -828,19 +839,17 @@ namespace arms_rviz_control_plugin
             left_target_frame_id_ = msg->header.frame_id;
         }
 
-        left_current_pose_ = msg->pose;
-        left_current_pose_valid_ = true;
-
         const geometry_msgs::msg::Pose pose = msg->pose;
         QMetaObject::invokeMethod(
             this,
             [this, pose]()
             {
-                if (use_relative_pose_ || left_arm_spinboxes_.size() < 6)
+                left_editor_.target = pose;
+                if (!use_relative_pose_)
                 {
-                    return;
+                    left_editor_.absolute = pose;
+                    renderPose(left_editor_);
                 }
-                setArmPoseSpinboxesFromPose(left_arm_spinboxes_, pose);
             },
             Qt::QueuedConnection);
     }
@@ -852,19 +861,17 @@ namespace arms_rviz_control_plugin
             right_target_frame_id_ = msg->header.frame_id;
         }
 
-        right_current_pose_ = msg->pose;
-        right_current_pose_valid_ = true;
-
         const geometry_msgs::msg::Pose pose = msg->pose;
         QMetaObject::invokeMethod(
             this,
             [this, pose]()
             {
-                if (use_relative_pose_ || right_arm_spinboxes_.size() < 6)
+                right_editor_.target = pose;
+                if (!use_relative_pose_)
                 {
-                    return;
+                    right_editor_.absolute = pose;
+                    renderPose(right_editor_);
                 }
-                setArmPoseSpinboxesFromPose(right_arm_spinboxes_, pose);
             },
             Qt::QueuedConnection);
     }
@@ -877,19 +884,17 @@ namespace arms_rviz_control_plugin
             body_target_frame_id_ = msg->header.frame_id;
         }
 
-        body_current_pose_ = msg->pose;
-        body_current_pose_valid_ = true;
-
         const geometry_msgs::msg::Pose pose = msg->pose;
         QMetaObject::invokeMethod(
             this,
             [this, pose]()
             {
-                if (use_relative_pose_ || !isBodyTrackingPoseMode() || body_pose_spinboxes_.size() < 6)
+                body_editor_.target = pose;
+                if (!use_relative_pose_)
                 {
-                    return;
+                    body_editor_.absolute = pose;
+                    renderPose(body_editor_);
                 }
-                setArmPoseSpinboxesFromPose(body_pose_spinboxes_, pose);
             },
             Qt::QueuedConnection);
     }
@@ -2279,12 +2284,10 @@ namespace arms_rviz_control_plugin
             }
         }
 
-        const geometry_msgs::msg::Pose left_abs = getArmPoseFromSpinboxes(left_arm_spinboxes_);
-        const geometry_msgs::msg::Pose right_abs = getArmPoseFromSpinboxes(right_arm_spinboxes_);
-        const geometry_msgs::msg::Pose body_abs = getArmPoseFromSpinboxes(body_pose_spinboxes_);
-        const PoseXyzRpy left_rel = getArmRelativeSpinboxesRadians(left_arm_spinboxes_);
-        const PoseXyzRpy right_rel = getArmRelativeSpinboxesRadians(right_arm_spinboxes_);
-        const PoseXyzRpy body_rel = getArmRelativeSpinboxesRadians(body_pose_spinboxes_);
+        for (auto* editor : {&left_editor_, &right_editor_, &body_editor_})
+        {
+            readPoseEdits(*editor);
+        }
 
         head_range_updates_suspended_ = true;
         use_cm_deg_ = new_use_cm_deg;
@@ -2298,227 +2301,105 @@ namespace arms_rviz_control_plugin
             }
         }
 
-        applyDisplayUnitToPoseSpinboxes(left_arm_spinboxes_);
-        applyDisplayUnitToPoseSpinboxes(right_arm_spinboxes_);
-        applyDisplayUnitToPoseSpinboxes(body_pose_spinboxes_);
-        applyArmPoseUiMode("Left", left_arm_labels_, left_arm_spinboxes_, left_arm_row_layouts_);
-        applyArmPoseUiMode("Right", right_arm_labels_, right_arm_spinboxes_, right_arm_row_layouts_);
-        applyArmPoseUiMode("Body", body_pose_labels_, body_pose_spinboxes_, body_pose_row_layouts_);
-        if (use_relative_pose_)
+        applyArmPoseUiMode("Left", left_arm_labels_, left_editor_.boxes, left_arm_row_layouts_);
+        applyArmPoseUiMode("Right", right_arm_labels_, right_editor_.boxes, right_arm_row_layouts_);
+        applyArmPoseUiMode("Body", body_pose_labels_, body_editor_.boxes, body_pose_row_layouts_);
+        for (auto* editor : {&left_editor_, &right_editor_, &body_editor_})
         {
-            setArmRelativeSpinboxes(left_arm_spinboxes_, left_rel);
-            setArmRelativeSpinboxes(right_arm_spinboxes_, right_rel);
-            setArmRelativeSpinboxes(body_pose_spinboxes_, body_rel);
-        }
-        else
-        {
-            setArmPoseSpinboxesFromPose(left_arm_spinboxes_, left_abs);
-            setArmPoseSpinboxesFromPose(right_arm_spinboxes_, right_abs);
-            setArmPoseSpinboxesFromPose(body_pose_spinboxes_, body_abs);
+            renderPose(*editor);
         }
         updateJointVisibility();
         head_range_updates_suspended_ = false;
         updateSpinboxRanges();
     }
 
-    void JointControlPanel::setArmPoseSpinboxesFromPose(
-        std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes,
-        const geometry_msgs::msg::Pose& pose)
+    void JointControlPanel::renderPose(PoseEditor& editor)
     {
+        if (editor.boxes.size() != 7)
+        {
+            return;
+        }
+        const auto& p = editor.absolute.position;
+        const auto& q = editor.absolute.orientation;
+        auto rpy = editor.relative;
         if (useAbsoluteRpyUi())
         {
-            if (spinboxes.size() < 6)
-            {
-                return;
-            }
-            double roll = 0.0;
-            double pitch = 0.0;
-            double yaw = 0.0;
-            eulerZyx(pose.orientation, roll, pitch, yaw);
-            const double vals[6] = {
-                toDisplayLength(pose.position.x),
-                toDisplayLength(pose.position.y),
-                toDisplayLength(pose.position.z),
-                toDisplayAngle(roll),
-                toDisplayAngle(pitch),
-                toDisplayAngle(yaw)
-            };
-            for (size_t i = 0; i < 6; ++i)
-            {
-                if (!spinboxes[i])
-                {
-                    continue;
-                }
-                bool blocked = spinboxes[i]->blockSignals(true);
-                spinboxes[i]->setValue(vals[i]);
-                spinboxes[i]->blockSignals(blocked);
-            }
-            return;
+            eulerZyx(q, rpy.roll, rpy.pitch, rpy.yaw);
         }
-
-        if (spinboxes.size() < 7)
-        {
-            return;
-        }
-        const double vals[7] = {
-            toDisplayLength(pose.position.x),
-            toDisplayLength(pose.position.y),
-            toDisplayLength(pose.position.z),
-            pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w
+        const bool angles = use_relative_pose_ || useAbsoluteRpyUi();
+        const double values[] = {
+            toDisplayLength(use_relative_pose_ ? rpy.x : p.x),
+            toDisplayLength(use_relative_pose_ ? rpy.y : p.y),
+            toDisplayLength(use_relative_pose_ ? rpy.z : p.z),
+            angles ? toDisplayAngle(rpy.roll) : q.x,
+            angles ? toDisplayAngle(rpy.pitch) : q.y,
+            angles ? toDisplayAngle(rpy.yaw) : q.z,
+            q.w
         };
-        for (size_t i = 0; i < 7; ++i)
+        for (size_t i = 0; i < editor.boxes.size(); ++i)
         {
-            if (!spinboxes[i])
-            {
-                continue;
-            }
-            bool blocked = spinboxes[i]->blockSignals(true);
-            spinboxes[i]->setValue(vals[i]);
-            spinboxes[i]->blockSignals(blocked);
+            const QSignalBlocker blocker(editor.boxes[i].get());
+            editor.boxes[i]->setValue(values[i]);
+            editor.displayed[i] = editor.boxes[i]->value();
         }
     }
 
-    geometry_msgs::msg::Pose JointControlPanel::getArmPoseFromSpinboxes(
-        const std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes) const
+    void JointControlPanel::readPoseEdits(PoseEditor& editor)
     {
-        geometry_msgs::msg::Pose pose;
-        if (useAbsoluteRpyUi())
-        {
-            if (spinboxes.size() < 6)
-            {
-                return pose;
-            }
-            pose.position.x = fromDisplayLength(spinboxes[0] ? spinboxes[0]->value() : 0.0);
-            pose.position.y = fromDisplayLength(spinboxes[1] ? spinboxes[1]->value() : 0.0);
-            pose.position.z = fromDisplayLength(spinboxes[2] ? spinboxes[2]->value() : 0.0);
-            const double roll = fromDisplayAngle(spinboxes[3] ? spinboxes[3]->value() : 0.0);
-            const double pitch = fromDisplayAngle(spinboxes[4] ? spinboxes[4]->value() : 0.0);
-            const double yaw = fromDisplayAngle(spinboxes[5] ? spinboxes[5]->value() : 0.0);
-            pose.orientation = orientZyx(roll, pitch, yaw);
-            return pose;
-        }
-
-        if (spinboxes.size() < 7)
-        {
-            return pose;
-        }
-        pose.position.x = fromDisplayLength(spinboxes[0] ? spinboxes[0]->value() : 0.0);
-        pose.position.y = fromDisplayLength(spinboxes[1] ? spinboxes[1]->value() : 0.0);
-        pose.position.z = fromDisplayLength(spinboxes[2] ? spinboxes[2]->value() : 0.0);
-        pose.orientation.x = spinboxes[3] ? spinboxes[3]->value() : 0.0;
-        pose.orientation.y = spinboxes[4] ? spinboxes[4]->value() : 0.0;
-        pose.orientation.z = spinboxes[5] ? spinboxes[5]->value() : 0.0;
-        pose.orientation.w = spinboxes[6] ? spinboxes[6]->value() : 1.0;
-        return pose;
-    }
-
-    void JointControlPanel::configureArmPoseSpinbox(QDoubleSpinBox* spinbox, size_t index) const
-    {
-        if (!spinbox)
+        if (editor.boxes.size() != 7)
         {
             return;
         }
-        spinbox->setRange(-1000.0, 1000.0);
-        spinbox->setValue(index == 6 ? 1.0 : 0.0);  // default identity qw
-        if (index < 3)
+        auto& p = editor.absolute.position;
+        auto& q = editor.absolute.orientation;
+        auto& delta = editor.relative;
+        const auto changed = [&](size_t i) {
+            return editor.boxes[i]->value() != editor.displayed[i];
+        };
+        double* xyz[] = {use_relative_pose_ ? &delta.x : &p.x,
+                         use_relative_pose_ ? &delta.y : &p.y,
+                         use_relative_pose_ ? &delta.z : &p.z};
+        for (size_t i = 0; i < 3; ++i)
         {
-            spinbox->setSuffix(use_cm_deg_ ? " cm" : " m");
-            spinbox->setDecimals(use_cm_deg_ ? 2 : 4);
-            spinbox->setSingleStep(use_cm_deg_ ? 1.0 : 0.01);
-        }
-        else if (useAbsoluteRpyUi() && index < 6)
-        {
-            spinbox->setSuffix(" deg");
-            spinbox->setDecimals(2);
-            spinbox->setSingleStep(1.0);
-            spinbox->setValue(0.0);
-        }
-        else
-        {
-            spinbox->setSuffix("");
-            spinbox->setDecimals(4);
-            spinbox->setSingleStep(0.01);
-        }
-    }
-
-    void JointControlPanel::applyDisplayUnitToPoseSpinboxes(
-        std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes)
-    {
-        for (size_t i = 0; i < spinboxes.size() && i < 7; ++i)
-        {
-            if (!spinboxes[i])
+            if (changed(i))
             {
-                continue;
+                *xyz[i] = fromDisplayLength(editor.boxes[i]->value());
             }
-            bool blocked = spinboxes[i]->blockSignals(true);
-            if (i < 3)
+        }
+        if (!use_relative_pose_ && !useAbsoluteRpyUi())
+        {
+            double* components[] = {&q.x, &q.y, &q.z, &q.w};
+            for (size_t i = 0; i < 4; ++i)
             {
-                spinboxes[i]->setSuffix(use_cm_deg_ ? " cm" : " m");
-                spinboxes[i]->setDecimals(use_cm_deg_ ? 2 : 4);
-                spinboxes[i]->setSingleStep(use_cm_deg_ ? 1.0 : 0.01);
-            }
-            else if (use_relative_pose_ || useAbsoluteRpyUi())
-            {
-                if (i < 6)
+                if (changed(i + 3))
                 {
-                    spinboxes[i]->setSuffix(use_cm_deg_ ? " deg" : " rad");
-                    spinboxes[i]->setDecimals(use_cm_deg_ ? 2 : 4);
-                    spinboxes[i]->setSingleStep(use_cm_deg_ ? 1.0 : 0.01);
+                    *components[i] = editor.boxes[i + 3]->value();
                 }
+            }
+        }
+        else if (changed(3) || changed(4) || changed(5))
+        {
+            auto angles = delta;
+            if (!use_relative_pose_)
+            {
+                eulerZyx(q, angles.roll, angles.pitch, angles.yaw);
+            }
+            if (changed(3)) angles.roll = fromDisplayAngle(editor.boxes[3]->value());
+            if (changed(4)) angles.pitch = fromDisplayAngle(editor.boxes[4]->value());
+            if (changed(5)) angles.yaw = fromDisplayAngle(editor.boxes[5]->value());
+            if (use_relative_pose_)
+            {
+                delta = angles;
             }
             else
             {
-                spinboxes[i]->setSuffix("");
-                spinboxes[i]->setDecimals(4);
-                spinboxes[i]->setSingleStep(0.01);
+                q = orientZyx(angles.roll, angles.pitch, angles.yaw);
             }
-            spinboxes[i]->blockSignals(blocked);
         }
-    }
-
-    void JointControlPanel::setArmRelativeSpinboxes(
-        std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes,
-        const PoseXyzRpy& xyz_rpy)
-    {
-        if (spinboxes.size() < 6)
+        for (size_t i = 0; i < editor.boxes.size(); ++i)
         {
-            return;
+            editor.displayed[i] = editor.boxes[i]->value();
         }
-        const double vals[6] = {
-            toDisplayLength(xyz_rpy.x),
-            toDisplayLength(xyz_rpy.y),
-            toDisplayLength(xyz_rpy.z),
-            toDisplayAngle(xyz_rpy.roll),
-            toDisplayAngle(xyz_rpy.pitch),
-            toDisplayAngle(xyz_rpy.yaw)
-        };
-        for (size_t i = 0; i < 6; ++i)
-        {
-            if (!spinboxes[i])
-            {
-                continue;
-            }
-            bool blocked = spinboxes[i]->blockSignals(true);
-            spinboxes[i]->setValue(vals[i]);
-            spinboxes[i]->blockSignals(blocked);
-        }
-    }
-
-    JointControlPanel::PoseXyzRpy JointControlPanel::getArmRelativeSpinboxesRadians(
-        const std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes) const
-    {
-        PoseXyzRpy out;
-        if (spinboxes.size() < 6)
-        {
-            return out;
-        }
-        out.x = fromDisplayLength(spinboxes[0] ? spinboxes[0]->value() : 0.0);
-        out.y = fromDisplayLength(spinboxes[1] ? spinboxes[1]->value() : 0.0);
-        out.z = fromDisplayLength(spinboxes[2] ? spinboxes[2]->value() : 0.0);
-        out.roll = fromDisplayAngle(spinboxes[3] ? spinboxes[3]->value() : 0.0);
-        out.pitch = fromDisplayAngle(spinboxes[4] ? spinboxes[4]->value() : 0.0);
-        out.yaw = fromDisplayAngle(spinboxes[5] ? spinboxes[5]->value() : 0.0);
-        return out;
     }
 
     void JointControlPanel::applyArmPoseUiMode(
@@ -2582,19 +2463,6 @@ namespace arms_rviz_control_plugin
         }
     }
 
-    void JointControlPanel::zeroArmPoseSpinboxes(
-        std::vector<std::unique_ptr<QDoubleSpinBox>>& spinboxes)
-    {
-        if (use_relative_pose_)
-        {
-            setArmRelativeSpinboxes(spinboxes, PoseXyzRpy{});
-            return;
-        }
-        geometry_msgs::msg::Pose identity;
-        identity.orientation.w = 1.0;
-        setArmPoseSpinboxesFromPose(spinboxes, identity);
-    }
-
     void JointControlPanel::updatePoseModeControlsVisibility()
     {
         const bool show_pose_mode =
@@ -2638,31 +2506,19 @@ namespace arms_rviz_control_plugin
         pose_mode_ = new_mode;
         use_relative_pose_ = (pose_mode_ == "relative_base" || pose_mode_ == "relative_ee");
 
-        applyArmPoseUiMode("Left", left_arm_labels_, left_arm_spinboxes_, left_arm_row_layouts_);
-        applyArmPoseUiMode("Right", right_arm_labels_, right_arm_spinboxes_, right_arm_row_layouts_);
-        applyArmPoseUiMode("Body", body_pose_labels_, body_pose_spinboxes_, body_pose_row_layouts_);
+        applyArmPoseUiMode("Left", left_arm_labels_, left_editor_.boxes, left_arm_row_layouts_);
+        applyArmPoseUiMode("Right", right_arm_labels_, right_editor_.boxes, right_arm_row_layouts_);
+        applyArmPoseUiMode("Body", body_pose_labels_, body_editor_.boxes, body_pose_row_layouts_);
 
+        for (auto* editor : {&left_editor_, &right_editor_, &body_editor_})
+        {
+            editor->relative = {};
+            editor->absolute = editor->target;
+            renderPose(*editor);
+        }
         if (use_relative_pose_)
         {
-            zeroArmPoseSpinboxes(left_arm_spinboxes_);
-            zeroArmPoseSpinboxes(right_arm_spinboxes_);
-            zeroArmPoseSpinboxes(body_pose_spinboxes_);
             refreshOcs2FrameParams();
-        }
-        else
-        {
-            if (left_current_pose_valid_)
-            {
-                setArmPoseSpinboxesFromPose(left_arm_spinboxes_, left_current_pose_);
-            }
-            if (right_current_pose_valid_)
-            {
-                setArmPoseSpinboxesFromPose(right_arm_spinboxes_, right_current_pose_);
-            }
-            if (body_current_pose_valid_)
-            {
-                setArmPoseSpinboxesFromPose(body_pose_spinboxes_, body_current_pose_);
-            }
         }
         updatePoseModeControlsVisibility();
         updatePanelVisibility();
@@ -2748,7 +2604,8 @@ namespace arms_rviz_control_plugin
 
     bool JointControlPanel::publishOcs2ArmPose(bool is_left)
     {
-        auto& spinboxes = is_left ? left_arm_spinboxes_ : right_arm_spinboxes_;
+        auto& editor = is_left ? left_editor_ : right_editor_;
+        auto& spinboxes = editor.boxes;
 
         if (use_relative_pose_)
         {
@@ -2785,7 +2642,8 @@ namespace arms_rviz_control_plugin
                 }
             }
 
-            const PoseXyzRpy values = getArmRelativeSpinboxesRadians(spinboxes);
+            readPoseEdits(editor);
+            const auto& values = editor.relative;
             geometry_msgs::msg::TwistStamped msg;
             msg.header.stamp = node_->get_clock()->now();
             msg.header.frame_id = frame_id;
@@ -2798,7 +2656,8 @@ namespace arms_rviz_control_plugin
             pub->publish(msg);
             if (!relative_keep_input_)
             {
-                zeroArmPoseSpinboxes(spinboxes);
+                editor.relative = {};
+                renderPose(editor);
             }
             return true;
         }
@@ -2822,7 +2681,8 @@ namespace arms_rviz_control_plugin
                                       : frame;
         }
         msg.header.stamp = node_->get_clock()->now();
-        msg.pose = getArmPoseFromSpinboxes(spinboxes);
+        readPoseEdits(editor);
+        msg.pose = editor.absolute;
         pub->publish(msg);
         return true;
     }
@@ -2831,7 +2691,7 @@ namespace arms_rviz_control_plugin
     {
         if (use_relative_pose_)
         {
-            if (body_pose_spinboxes_.size() < 6)
+            if (body_editor_.boxes.size() < 6)
             {
                 return false;
             }
@@ -2861,7 +2721,8 @@ namespace arms_rviz_control_plugin
                 }
             }
 
-            const PoseXyzRpy values = getArmRelativeSpinboxesRadians(body_pose_spinboxes_);
+            readPoseEdits(body_editor_);
+            const auto& values = body_editor_.relative;
             geometry_msgs::msg::TwistStamped msg;
             msg.header.stamp = node_->get_clock()->now();
             msg.header.frame_id = frame_id;
@@ -2874,12 +2735,13 @@ namespace arms_rviz_control_plugin
             body_relative_publisher_->publish(msg);
             if (!relative_keep_input_)
             {
-                zeroArmPoseSpinboxes(body_pose_spinboxes_);
+                body_editor_.relative = {};
+                renderPose(body_editor_);
             }
             return true;
         }
 
-        if (body_pose_spinboxes_.size() < (useAbsoluteRpyUi() ? 6u : 7u))
+        if (body_editor_.boxes.size() < (useAbsoluteRpyUi() ? 6u : 7u))
         {
             return false;
         }
@@ -2895,7 +2757,8 @@ namespace arms_rviz_control_plugin
                                       : body_target_frame_id_;
         }
         msg.header.stamp = node_->get_clock()->now();
-        msg.pose = getArmPoseFromSpinboxes(body_pose_spinboxes_);
+        readPoseEdits(body_editor_);
+        msg.pose = body_editor_.absolute;
         body_target_publisher_->publish(msg);
         return true;
     }
@@ -3137,13 +3000,13 @@ namespace arms_rviz_control_plugin
 
         left_arm_row_layouts_.clear();
         left_arm_labels_.clear();
-        left_arm_spinboxes_.clear();
+        left_editor_.boxes.clear();
         right_arm_row_layouts_.clear();
         right_arm_labels_.clear();
-        right_arm_spinboxes_.clear();
+        right_editor_.boxes.clear();
         body_pose_row_layouts_.clear();
         body_pose_labels_.clear();
-        body_pose_spinboxes_.clear();
+        body_editor_.boxes.clear();
 
         joint_positions_.resize(joint_names_.size(), 0.0);
 
@@ -3167,7 +3030,7 @@ namespace arms_rviz_control_plugin
                 labels.push_back(std::move(label));
 
                 auto spinbox = std::make_unique<QDoubleSpinBox>(joint_control_group_.get());
-                configureArmPoseSpinbox(spinbox.get(), i);
+                spinbox->setRange(-1000.0, 1000.0);
                 row_layout->addWidget(spinbox.get());
                 spinboxes.push_back(std::move(spinbox));
 
@@ -3180,22 +3043,27 @@ namespace arms_rviz_control_plugin
         {
             if (has_left_joints)
             {
-                create_pose_ui("Left", left_arm_labels_, left_arm_spinboxes_, left_arm_row_layouts_);
-                applyArmPoseUiMode("Left", left_arm_labels_, left_arm_spinboxes_, left_arm_row_layouts_);
+                create_pose_ui("Left", left_arm_labels_, left_editor_.boxes, left_arm_row_layouts_);
+                applyArmPoseUiMode("Left", left_arm_labels_, left_editor_.boxes, left_arm_row_layouts_);
             }
             if (has_right_joints)
             {
-                create_pose_ui("Right", right_arm_labels_, right_arm_spinboxes_, right_arm_row_layouts_);
+                create_pose_ui("Right", right_arm_labels_, right_editor_.boxes, right_arm_row_layouts_);
                 applyArmPoseUiMode(
-                    "Right", right_arm_labels_, right_arm_spinboxes_, right_arm_row_layouts_);
+                    "Right", right_arm_labels_, right_editor_.boxes, right_arm_row_layouts_);
             }
         }
 
         if (has_body_joints)
         {
-            create_pose_ui("Body", body_pose_labels_, body_pose_spinboxes_, body_pose_row_layouts_);
-            applyArmPoseUiMode("Body", body_pose_labels_, body_pose_spinboxes_, body_pose_row_layouts_);
+            create_pose_ui("Body", body_pose_labels_, body_editor_.boxes, body_pose_row_layouts_);
+            applyArmPoseUiMode("Body", body_pose_labels_, body_editor_.boxes, body_pose_row_layouts_);
         }
+        for (auto* editor : {&left_editor_, &right_editor_, &body_editor_})
+        {
+            renderPose(*editor);
+        }
+
 
         for (size_t i = 0; i < joint_names_.size(); ++i)
         {
@@ -3339,55 +3207,15 @@ namespace arms_rviz_control_plugin
     {
         Panel::load(config);
         QString unit;
-        if (config.mapGetString("DisplayUnit", &unit) && display_unit_combo_)
+        if (display_unit_combo_ && (config.mapGetString("DisplayUnit", &unit) ||
+                                    config.mapGetString("AngleUnit", &unit)))
         {
-            if (unit == "rad")
-            {
-                unit = "m_rad";
-            }
-            else if (unit == "deg")
-            {
-                unit = "cm_deg";
-            }
+            if (unit == "rad") unit = "m_rad";
+            if (unit == "deg") unit = "cm_deg";
             const int index = display_unit_combo_->findData(unit);
             if (index >= 0)
             {
-                const bool blocked = display_unit_combo_->blockSignals(true);
                 display_unit_combo_->setCurrentIndex(index);
-                display_unit_combo_->blockSignals(blocked);
-                use_cm_deg_ = (unit == "cm_deg");
-                if (joints_initialized_ && joint_types_ready_)
-                {
-                    applyDisplayUnitToJointSpinboxes();
-                    for (size_t i = 0; i < joint_positions_.size(); ++i)
-                    {
-                        setJointSpinboxFromSiValue(i, joint_positions_[i]);
-                    }
-                }
-                applyDisplayUnitToPoseSpinboxes(left_arm_spinboxes_);
-                applyDisplayUnitToPoseSpinboxes(right_arm_spinboxes_);
-            }
-        }
-        else if (config.mapGetString("AngleUnit", &unit) && display_unit_combo_)
-        {
-            const QString mapped = (unit == "deg") ? "cm_deg" : "m_rad";
-            const int index = display_unit_combo_->findData(mapped);
-            if (index >= 0)
-            {
-                const bool blocked = display_unit_combo_->blockSignals(true);
-                display_unit_combo_->setCurrentIndex(index);
-                display_unit_combo_->blockSignals(blocked);
-                use_cm_deg_ = (mapped == "cm_deg");
-                if (joints_initialized_ && joint_types_ready_)
-                {
-                    applyDisplayUnitToJointSpinboxes();
-                    for (size_t i = 0; i < joint_positions_.size(); ++i)
-                    {
-                        setJointSpinboxFromSiValue(i, joint_positions_[i]);
-                    }
-                }
-                applyDisplayUnitToPoseSpinboxes(left_arm_spinboxes_);
-                applyDisplayUnitToPoseSpinboxes(right_arm_spinboxes_);
             }
         }
 
