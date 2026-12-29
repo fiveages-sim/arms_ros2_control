@@ -21,12 +21,12 @@ namespace arms_controller_common
 {
     struct CartesianTrajectoryLimits
     {
-        double max_linear_velocity{0.3};
-        double max_linear_acceleration{1.0};
-        double max_linear_jerk{2.0};
-        double max_angular_velocity{1.0};
-        double max_angular_acceleration{2.0};
-        double max_angular_jerk{4.0};
+        double max_linear_velocity{0.5};
+        double max_linear_acceleration{1.5};
+        double max_linear_jerk{6.0};
+        double max_angular_velocity{1.5};
+        double max_angular_acceleration{4.0};
+        double max_angular_jerk{12.0};
         double default_duration{2.0};
         double default_blend_ratio{0.1};
         bool auto_extend_duration{true};

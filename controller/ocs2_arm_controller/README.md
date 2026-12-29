@@ -173,12 +173,12 @@ Package-specific parameters:
 | `movel_trajectory_duration` | `2.0` | Runtime | MoveL trajectory duration |
 | `movel_trajectory_blend_ratio` | `0.1` | Runtime | Default multi-point MoveL corner blend ratio (`[0, 1]`; requires `lina_planning`) |
 | `movel_sample_interval` | `0.04` | Runtime | MoveL sample interval |
-| `movel_max_linear_velocity` | `0.3` | Runtime | Linear vel limit |
-| `movel_max_linear_acceleration` | `1.0` | Runtime | Linear acc limit |
-| `movel_max_linear_jerk` | `2.0` | Runtime | Linear jerk limit |
-| `movel_max_angular_velocity` | `1.0` | Runtime | Angular vel limit |
-| `movel_max_angular_acceleration` | `2.0` | Runtime | Angular acc limit |
-| `movel_max_angular_jerk` | `4.0` | Runtime | Angular jerk limit |
+| `movel_max_linear_velocity` | `0.5` | Runtime | Linear vel limit |
+| `movel_max_linear_acceleration` | `1.5` | Runtime | Linear acc limit |
+| `movel_max_linear_jerk` | `6.0` | Runtime | Linear jerk limit |
+| `movel_max_angular_velocity` | `1.5` | Runtime | Angular vel limit |
+| `movel_max_angular_acceleration` | `4.0` | Runtime | Angular acc limit |
+| `movel_max_angular_jerk` | `12.0` | Runtime | Angular jerk limit |
 | `movel_auto_extend_duration` | `true` | Runtime | Extend MoveL duration when limits require it |
 
 `ocs2_wbc_controller` is a private submodule and was not readable here. Its extra frame param `body_frame` is **Startup only** per existing `arms_target_manager` notes.

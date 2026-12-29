@@ -400,12 +400,12 @@ private:
     double moveL_duration_{2.0};
     double moveL_trajectory_blend_ratio_{0.1};
     double moveL_sample_interval_{0.04};
-    double moveL_max_linear_velocity_{0.3};
-    double moveL_max_linear_acceleration_{1.0};
-    double moveL_max_linear_jerk_{2.0};
-    double moveL_max_angular_velocity_{1.0};
-    double moveL_max_angular_acceleration_{2.0};
-    double moveL_max_angular_jerk_{4.0};
+    double moveL_max_linear_velocity_{0.5};
+    double moveL_max_linear_acceleration_{1.5};
+    double moveL_max_linear_jerk_{6.0};
+    double moveL_max_angular_velocity_{1.5};
+    double moveL_max_angular_acceleration_{4.0};
+    double moveL_max_angular_jerk_{12.0};
     bool moveL_auto_extend_duration_{true};
 
 #ifdef HAS_LINA_PLANNING
