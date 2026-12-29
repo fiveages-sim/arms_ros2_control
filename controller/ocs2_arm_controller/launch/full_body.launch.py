@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import time
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
@@ -67,17 +68,34 @@ def launch_setup(context, *args, **kwargs):
     resolved_base_frame = _resolve_base_frame(task_file_path)
 
     wbc_params = ctx.config.get("ocs2_wbc_controller", {}).get("ros__parameters", {})
+    chassis_odom_topic = context.launch_configurations.get(
+        "chassis_odom_topic", ""
+    ).strip() or str(wbc_params.get("odom_topic") or "/chassis/v1/odometry")
     chassis_bridge_arg = (
         context.launch_configurations.get("chassis_bridge", "auto").strip().lower()
     )
-    chassis_bridge_active = (
-        wbc_available
-        and resolved_model is not None
-        and (
-            chassis_bridge_arg in ("true", "1", "yes")
-            or (chassis_bridge_arg == "auto" and ctx.hardware == "real")
-        )
-    )
+    chassis_bridge_active = False
+    if wbc_available and resolved_model is not None:
+        if chassis_bridge_arg in ("true", "1", "yes"):
+            chassis_bridge_active = True
+        elif chassis_bridge_arg == "auto":
+            if ctx.hardware == "real":
+                chassis_bridge_active = True
+            elif ctx.hardware == "mock_components":
+                if _has_live_topic_publisher(context, chassis_odom_topic, timeout_sec=1.5):
+                    chassis_bridge_active = True
+                    print(
+                        f"[INFO] chassis_bridge auto-enabled in mock_components: "
+                        f"detected active publisher on {chassis_odom_topic} "
+                        f"(skipping base_pose_sim)"
+                    )
+                elif wbc_params.get("odom_topic"):
+                    print(
+                        f"[WARN] chassis_bridge auto-probe found no publisher on "
+                        f"{chassis_odom_topic} within 1.5s; falling back to kinematic "
+                        f"base_pose_sim. Start w2_real_like_chassis_sim.launch.py first "
+                        f"(or pass chassis_bridge:=true) to bridge an external chassis."
+                    )
     wbc_cmd_vel_topic = context.launch_configurations.get(
         "wbc_cmd_vel_topic", "/wbc/cmd_vel"
     ).strip()
@@ -176,9 +194,6 @@ def launch_setup(context, *args, **kwargs):
         context.launch_configurations.get("sim_base", "true").lower() == "true"
     )
     if chassis_bridge_active:
-        chassis_odom_topic = context.launch_configurations.get(
-            "chassis_odom_topic", ""
-        ).strip() or str(wbc_params.get("odom_topic") or "/chassis/v1/odometry")
         chassis_cmd_topic = context.launch_configurations.get(
             "chassis_cmd_topic", "/cmd_vel"
         ).strip()
@@ -249,6 +264,43 @@ def launch_setup(context, *args, **kwargs):
     )
 
 
+def _has_live_topic_publisher(
+    context, topic: str, timeout_sec: float = 1.5
+) -> bool:
+    """探测外部底盘里程计话题当前是否有活跃发布者（例如 w2_real_like_chassis_sim）。"""
+    normalized = topic.strip()
+    if not normalized:
+        return False
+    if not normalized.startswith("/"):
+        normalized = f"/{normalized}"
+    try:
+        from robot_common_launch.common.launch_utils import (
+            is_rmw_zenoh,
+            is_zenoh_router_running,
+        )
+
+        # Under rmw_zenoh_cpp, rmw_zenohd is spawned by controller_manager_setup
+        # AFTER launch_setup returns. If no router is running yet, calling
+        # get_ros_node() here would block on ZENOH_ROUTER_CHECK_ATTEMPTS (30s)
+        # before rmw_zenohd can even start, and no router-backed peer can exist.
+        if is_rmw_zenoh() and not is_zenoh_router_running():
+            return False
+
+        from launch_ros.ros_adapters import get_ros_node
+
+        node = get_ros_node(context)
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            if node.count_publishers(normalized) > 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+    except Exception as exc:
+        print(f"[WARN] Failed to probe publishers on {normalized}: {exc}")
+        return False
+
+
 def _resolve_sim_base_model(task_file_path: str):
     """从 task.info 的 manipulatorModelType 推断底盘形式。
 
@@ -315,7 +367,10 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "chassis_bridge",
                 default_value="auto",
-                description="底盘适配桥接：auto（真机+移动底盘自动启用）| true（仿真联调可强开）| false",
+                description=(
+                    "底盘适配桥接：auto（真机+移动底盘自动启用；mock_components 检测到活跃 "
+                    "chassis_odom_topic 发布者时自动启用并跳过 base_pose_sim）| true | false"
+                ),
             ),
             DeclareLaunchArgument(
                 "chassis_odom_topic",
