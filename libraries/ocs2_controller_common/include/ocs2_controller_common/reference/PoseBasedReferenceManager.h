@@ -303,6 +303,7 @@ private:
     [[nodiscard]] double minimumPoseDuration(const vector_t& start, const vector_t& goal) const;
     [[nodiscard]] double samplePoseProgress(const vector_t& start, const vector_t& goal,
                                             double elapsed, double duration) const;
+    [[nodiscard]] bool isMobileBaseFreeMode() const;
 
     void resetArmReferenceBuffer(ArmReferenceBuffer& buffer, const vector_t& pose, double time);
     void setArmReferenceBufferFromWaypoints(ArmReferenceBuffer& buffer,
@@ -353,6 +354,10 @@ private:
     double moveL_max_angular_acceleration_{2.0};
     double moveL_max_angular_jerk_{4.0};
     bool moveL_auto_extend_duration_{true};
+    double moveL_mobile_max_linear_velocity_{0.0};
+    double moveL_mobile_max_linear_acceleration_{0.0};
+    double moveL_mobile_max_linear_jerk_{0.0};
+    double moveL_mobile_distance_threshold_{0.12};
 
 #ifdef HAS_LINA_PLANNING
     std::shared_ptr<planning::CircularCurver> left_circle_curve_;

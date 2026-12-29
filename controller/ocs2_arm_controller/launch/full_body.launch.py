@@ -54,6 +54,35 @@ def launch_setup(context, *args, **kwargs):
     if planning_urdf_params is None:
         return []
 
+    info_file_name = extract_info_file_name_from_config(ctx.config, launch_mode="full_body")
+    task_robot_name = planning_robot_name
+    robot_pkg_path = get_robot_package_path(task_robot_name)
+    if robot_pkg_path is None:
+        print(f"[ERROR] Cannot find robot package path for '{task_robot_name}'")
+        return []
+
+    task_file_path = os.path.join(robot_pkg_path, "config", "ocs2", f"{info_file_name}.info")
+    model_arg = context.launch_configurations.get("sim_base_model", "auto").strip()
+    resolved_model = _resolve_sim_base_model(task_file_path) if model_arg == "auto" else model_arg
+    resolved_base_frame = _resolve_base_frame(task_file_path)
+
+    wbc_params = ctx.config.get("ocs2_wbc_controller", {}).get("ros__parameters", {})
+    chassis_bridge_arg = (
+        context.launch_configurations.get("chassis_bridge", "auto").strip().lower()
+    )
+    chassis_bridge_active = (
+        wbc_available
+        and resolved_model is not None
+        and (
+            chassis_bridge_arg in ("true", "1", "yes")
+            or (chassis_bridge_arg == "auto" and ctx.hardware == "real")
+        )
+    )
+    wbc_cmd_vel_topic = context.launch_configurations.get(
+        "wbc_cmd_vel_topic", "/wbc/cmd_vel"
+    ).strip()
+    remappings_str = f"cmd_vel:{wbc_cmd_vel_topic}" if chassis_bridge_active else ""
+
     main_spawner, ocs2_planning_param_file = ocs2_common.create_main_controller_spawner(
         "ocs2_wbc_controller", planning_urdf_params
     )
@@ -61,6 +90,7 @@ def launch_setup(context, *args, **kwargs):
         ctx,
         context,
         ocs2_planning_param_file=ocs2_planning_param_file,
+        remappings_str=remappings_str,
     )
 
     enable_gripper = (
@@ -83,14 +113,6 @@ def launch_setup(context, *args, **kwargs):
         else:
             print("[WARN] ARM type detected in full_body but no head controller found to spawn")
 
-    info_file_name = extract_info_file_name_from_config(ctx.config, launch_mode="full_body")
-    task_robot_name = planning_robot_name
-    robot_pkg_path = get_robot_package_path(task_robot_name)
-    if robot_pkg_path is None:
-        print(f"[ERROR] Cannot find robot package path for '{task_robot_name}'")
-        return []
-
-    task_file_path = os.path.join(robot_pkg_path, "config", "ocs2", f"{info_file_name}.info")
     _dual_arm, _control_base_frame, _auto_marker_frame = parse_task_info(task_file_path)
     if wbc_available:
         marker_fixed_frame = "world"
@@ -147,15 +169,51 @@ def launch_setup(context, *args, **kwargs):
 
     # 无物理仿真下没有任何节点发布 world→base，而 WBC 只在 on_activate 里探测一次
     # （mobile_base_tf_timeout_sec），探不到就把底盘当固定基座锁死。这里补一个
-    # 纯运动学位姿源；必须排在 ros2_control_node 之前。
+    # 前置位姿/速度桥接源；必须排在 ros2_control_node 之前。
     # 固定基座机型不需要（也不应该）启动它，所以按 task.info 的底盘类型门控。
     pre_control_nodes = []
     sim_base_enabled = (
         context.launch_configurations.get("sim_base", "true").lower() == "true"
     )
-    model_arg = context.launch_configurations.get("sim_base_model", "auto").strip()
-    resolved_model = _resolve_sim_base_model(task_file_path) if model_arg == "auto" else model_arg
-    if sim_base_enabled and wbc_available and ctx.hardware == "mock_components":
+    if chassis_bridge_active:
+        chassis_odom_topic = context.launch_configurations.get(
+            "chassis_odom_topic", ""
+        ).strip() or str(wbc_params.get("odom_topic") or "/chassis/v1/odometry")
+        chassis_cmd_topic = context.launch_configurations.get(
+            "chassis_cmd_topic", "/cmd_vel"
+        ).strip()
+        world_frame = str(wbc_params.get("world_frame") or "world")
+        chassis_zero_origin = (
+            context.launch_configurations.get("chassis_zero_origin", "true").lower()
+            == "true"
+        )
+        print(
+            f"[INFO] chassis_bridge enabled: odom={chassis_odom_topic} -> "
+            f"TF {world_frame}->odom->{resolved_base_frame} | "
+            f"cmd {wbc_cmd_vel_topic} -> {chassis_cmd_topic}"
+        )
+        pre_control_nodes.append(
+            Node(
+                package="base_pose_sim",
+                executable="chassis_bridge_node",
+                name="chassis_bridge",
+                output="screen",
+                parameters=[
+                    {
+                        "use_sim_time": ctx.use_sim_time,
+                        "chassis_odom_topic": chassis_odom_topic,
+                        "wbc_cmd_vel_topic": wbc_cmd_vel_topic,
+                        "chassis_cmd_vel_topic": chassis_cmd_topic,
+                        "world_frame": world_frame,
+                        "odom_frame": "odom",
+                        "base_frame": resolved_base_frame,
+                        "zero_origin": chassis_zero_origin,
+                        "publish_tf": True,
+                    }
+                ],
+            )
+        )
+    elif sim_base_enabled and wbc_available and ctx.hardware == "mock_components":
         if resolved_model is None:
             print("[INFO] base_pose_sim skipped: task.info reports a fixed base")
         else:
@@ -170,6 +228,7 @@ def launch_setup(context, *args, **kwargs):
                         {
                             "use_sim_time": ctx.use_sim_time,
                             "base_model": resolved_model,
+                            "base_frame": resolved_base_frame,
                             "publish_odom": context.launch_configurations.get(
                                 "sim_base_publish_odom", "false"
                             ).lower()
@@ -210,6 +269,24 @@ def _resolve_sim_base_model(task_file_path: str):
     return None
 
 
+def _resolve_base_frame(task_file_path: str, default: str = "base_footprint") -> str:
+    """从 task.info 的 model_information.baseFrame 读取底盘根坐标系名。"""
+    try:
+        with open(task_file_path, "r", encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.split(";", 1)[0].strip()
+                if not line.startswith("baseFrame"):
+                    continue
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    frame = parts[1].strip().strip('"').strip("'")
+                    if frame:
+                        return frame
+    except Exception as exc:
+        print(f"[WARN] Cannot read baseFrame from {task_file_path}: {exc}")
+    return default
+
+
 def generate_launch_description():
     return LaunchDescription(
         [
@@ -234,6 +311,31 @@ def generate_launch_description():
                 "sim_base_publish_odom",
                 default_value="false",
                 description="sim_base 额外发 world→odom(静态) + odom→base + /odom，供 nav2 使用",
+            ),
+            DeclareLaunchArgument(
+                "chassis_bridge",
+                default_value="auto",
+                description="底盘适配桥接：auto（真机+移动底盘自动启用）| true（仿真联调可强开）| false",
+            ),
+            DeclareLaunchArgument(
+                "chassis_odom_topic",
+                default_value="",
+                description="真机底盘里程计话题（空则跟随 ocs2_wbc_controller.odom_topic，默认 /chassis/v1/odometry）",
+            ),
+            DeclareLaunchArgument(
+                "chassis_cmd_topic",
+                default_value="/cmd_vel",
+                description="chassis_bridge 输出到底盘的速度话题",
+            ),
+            DeclareLaunchArgument(
+                "wbc_cmd_vel_topic",
+                default_value="/wbc/cmd_vel",
+                description="启用 chassis_bridge 时 WBC 控制器 cmd_vel 重映射目标话题",
+            ),
+            DeclareLaunchArgument(
+                "chassis_zero_origin",
+                default_value="true",
+                description="chassis_bridge 是否以启动首帧底盘位姿作为局部 odom 原点",
             ),
             DeclareLaunchArgument(
                 "use_controller_manager_include",

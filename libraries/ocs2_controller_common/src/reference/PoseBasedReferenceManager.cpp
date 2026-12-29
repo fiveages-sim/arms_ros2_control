@@ -628,20 +628,50 @@ namespace ocs2::controller_common
         return interpolatePose7(path[segment_idx], path[segment_idx + 1], local_alpha);
     }
 
+    bool PoseBasedReferenceManager::isMobileBaseFreeMode() const
+    {
+#ifdef HAS_OCS2_WHEEL_HUMANOID
+        if (isWheelHumanoidTargetLayout())
+        {
+            const auto* sw = dynamic_cast<const ::ocs2::wheel_humanoid::SwitchedHumanoidReferenceManager*>(
+                referenceManagerPtr_.get());
+            if (sw != nullptr)
+            {
+                return sw->getHumanoidMode(current_observation_.time).baseMode ==
+                       ::ocs2::wheel_humanoid::BaseMode::MOBILE;
+            }
+        }
+#endif
+        return false;
+    }
+
     double PoseBasedReferenceManager::minimumPoseDuration(const vector_t& start, const vector_t& goal) const
     {
         constexpr double kEps = 1e-9;
         const double distance = (goal.head<3>() - start.head<3>()).norm();
         const double angle = quaternionDistance(start, goal);
 
+        double lin_vel = moveL_max_linear_velocity_;
+        double lin_acc = moveL_max_linear_acceleration_;
+        double lin_jerk = moveL_max_linear_jerk_;
+        if (isMobileBaseFreeMode() && distance > moveL_mobile_distance_threshold_)
+        {
+            if (moveL_mobile_max_linear_velocity_ > 0.0)
+                lin_vel = std::min(lin_vel, moveL_mobile_max_linear_velocity_);
+            if (moveL_mobile_max_linear_acceleration_ > 0.0)
+                lin_acc = std::min(lin_acc, moveL_mobile_max_linear_acceleration_);
+            if (moveL_mobile_max_linear_jerk_ > 0.0)
+                lin_jerk = std::min(lin_jerk, moveL_mobile_max_linear_jerk_);
+        }
+
         double path_velocity = std::numeric_limits<double>::infinity();
         double path_acceleration = std::numeric_limits<double>::infinity();
         double path_jerk = std::numeric_limits<double>::infinity();
         if (distance > kEps)
         {
-            path_velocity = std::min(path_velocity, moveL_max_linear_velocity_ / distance);
-            path_acceleration = std::min(path_acceleration, moveL_max_linear_acceleration_ / distance);
-            path_jerk = std::min(path_jerk, moveL_max_linear_jerk_ / distance);
+            path_velocity = std::min(path_velocity, lin_vel / distance);
+            path_acceleration = std::min(path_acceleration, lin_acc / distance);
+            path_jerk = std::min(path_jerk, lin_jerk / distance);
         }
         if (angle > kEps)
         {
@@ -661,14 +691,27 @@ namespace ocs2::controller_common
         const double angle = quaternionDistance(start, goal);
         if (distance <= kEps && angle <= kEps) return 1.0;
 
+        double lin_vel = moveL_max_linear_velocity_;
+        double lin_acc = moveL_max_linear_acceleration_;
+        double lin_jerk = moveL_max_linear_jerk_;
+        if (isMobileBaseFreeMode() && distance > moveL_mobile_distance_threshold_)
+        {
+            if (moveL_mobile_max_linear_velocity_ > 0.0)
+                lin_vel = std::min(lin_vel, moveL_mobile_max_linear_velocity_);
+            if (moveL_mobile_max_linear_acceleration_ > 0.0)
+                lin_acc = std::min(lin_acc, moveL_mobile_max_linear_acceleration_);
+            if (moveL_mobile_max_linear_jerk_ > 0.0)
+                lin_jerk = std::min(lin_jerk, moveL_mobile_max_linear_jerk_);
+        }
+
         double path_velocity = std::numeric_limits<double>::infinity();
         double path_acceleration = std::numeric_limits<double>::infinity();
         double path_jerk = std::numeric_limits<double>::infinity();
         if (distance > kEps)
         {
-            path_velocity = std::min(path_velocity, moveL_max_linear_velocity_ / distance);
-            path_acceleration = std::min(path_acceleration, moveL_max_linear_acceleration_ / distance);
-            path_jerk = std::min(path_jerk, moveL_max_linear_jerk_ / distance);
+            path_velocity = std::min(path_velocity, lin_vel / distance);
+            path_acceleration = std::min(path_acceleration, lin_acc / distance);
+            path_jerk = std::min(path_jerk, lin_jerk / distance);
         }
         if (angle > kEps)
         {
@@ -1210,6 +1253,14 @@ namespace ocs2::controller_common
         moveL_max_angular_acceleration_ = std::max(1e-6, node_->get_parameter("movel_max_angular_acceleration").as_double());
         moveL_max_angular_jerk_ = std::max(1e-6, node_->get_parameter("movel_max_angular_jerk").as_double());
         moveL_auto_extend_duration_ = node_->get_parameter("movel_auto_extend_duration").as_bool();
+        if (node_->has_parameter("movel_mobile_max_linear_velocity"))
+            moveL_mobile_max_linear_velocity_ = std::max(0.0, node_->get_parameter("movel_mobile_max_linear_velocity").as_double());
+        if (node_->has_parameter("movel_mobile_max_linear_acceleration"))
+            moveL_mobile_max_linear_acceleration_ = std::max(0.0, node_->get_parameter("movel_mobile_max_linear_acceleration").as_double());
+        if (node_->has_parameter("movel_mobile_max_linear_jerk"))
+            moveL_mobile_max_linear_jerk_ = std::max(0.0, node_->get_parameter("movel_mobile_max_linear_jerk").as_double());
+        if (node_->has_parameter("movel_mobile_distance_threshold"))
+            moveL_mobile_distance_threshold_ = std::max(0.0, node_->get_parameter("movel_mobile_distance_threshold").as_double());
     }
 
     namespace

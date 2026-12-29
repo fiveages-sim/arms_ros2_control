@@ -14,6 +14,8 @@ set(BASE_POSE_SIM_DEPENDS
         rclcpp
         geometry_msgs
         nav_msgs
+        std_msgs
+        std_srvs
         tf2_ros
         tf2_msgs
 )
@@ -36,15 +38,33 @@ target_link_libraries(base_pose_sim_node
         ${tf2_ros_TARGETS}
         ${tf2_msgs_TARGETS})
 
-install(TARGETS base_pose_sim_node
+add_executable(chassis_bridge_node src/chassis_bridge_node.cpp)
+
+target_include_directories(chassis_bridge_node
+        PRIVATE
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+
+target_link_libraries(chassis_bridge_node
+        ${rclcpp_TARGETS}
+        ${geometry_msgs_TARGETS}
+        ${nav_msgs_TARGETS}
+        ${std_msgs_TARGETS}
+        ${std_srvs_TARGETS}
+        ${tf2_ros_TARGETS}
+        ${tf2_msgs_TARGETS})
+
+install(TARGETS base_pose_sim_node chassis_bridge_node
         DESTINATION lib/${PROJECT_NAME})
 
 install(FILES README.md
         DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
-    find_package(ament_lint_auto REQUIRED)
-    ament_lint_auto_find_test_dependencies()
+    find_package(ament_cmake_gtest REQUIRED)
+    ament_add_gtest(test_chassis_adapter test/test_chassis_adapter.cpp)
+    target_include_directories(test_chassis_adapter
+            PRIVATE
+            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 endif()
 
 ament_package()

@@ -228,6 +228,7 @@ def create_controller_stack_nodes(
     context,
     *,
     ocs2_planning_param_file: str,
+    remappings_str: str = "",
 ) -> List[Any]:
     """robot_state_publisher + ros2_control_node + joint_state_broadcaster."""
     use_include = (
@@ -238,6 +239,14 @@ def create_controller_stack_nodes(
 
     if use_include:
         forward_args = forward_robot_launch_args(context)
+        extra_args = [
+            ("use_sim_time", str(ctx.use_sim_time)),
+            ("world", ctx.world),
+            ("ocs2_planning_param_file", ocs2_planning_param_file),
+            ("ros2_controllers_override", override_path),
+        ]
+        if remappings_str:
+            extra_args.append(("remappings", remappings_str))
         return [
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(
@@ -249,13 +258,7 @@ def create_controller_stack_nodes(
                         "/controller_manager.launch.py",
                     ]
                 ),
-                launch_arguments=forward_args
-                + [
-                    ("use_sim_time", str(ctx.use_sim_time)),
-                    ("world", ctx.world),
-                    ("ocs2_planning_param_file", ocs2_planning_param_file),
-                    ("ros2_controllers_override", override_path),
-                ],
+                launch_arguments=forward_args + extra_args,
             )
         ]
 
@@ -265,6 +268,7 @@ def create_controller_stack_nodes(
         hardware=ctx.hardware,
         use_sim_time=ctx.use_sim_time,
         world=ctx.world,
+        remappings_str=remappings_str,
         ocs2_planning_param_file=ocs2_planning_param_file,
         ros2_controllers_override=override_path,
         launch_configurations=ctx.launch_configurations,
