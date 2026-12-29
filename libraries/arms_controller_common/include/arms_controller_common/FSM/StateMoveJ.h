@@ -34,6 +34,7 @@
 #include "arms_ros2_control_msgs/msg/joint_waypoint.hpp"
 #include "arms_controller_common/utils/Kinematics.h"
 #include "arms_controller_common/utils/CartesianTrajectoryManager.h"
+#include "arms_ros2_control_msgs/action/cartesian_trajectory.hpp"
 #include "arms_ros2_control_msgs/action/execute_linear.hpp"
 #include "arms_ros2_control_msgs/action/movec_use_ik.hpp"
 #include "arms_ros2_control_msgs/action/waist_lifting_pose.hpp"
@@ -246,6 +247,21 @@ namespace arms_controller_common
          */
         void handleDualCartesianStampedTarget(const nav_msgs::msg::Path& path);
 
+        using CartesianTrajectoryAction = arms_ros2_control_msgs::action::CartesianTrajectory;
+        using CartesianTrajectoryGoalHandle = rclcpp_action::ServerGoalHandle<CartesianTrajectoryAction>;
+
+        /**
+         * Delegated handlers for the shared <controller>/cartesian_trajectory action
+         * when the controller is in MOVEJ (IK) mode.
+         */
+        rclcpp_action::GoalResponse handleCartesianTrajectoryGoal(
+            const rclcpp_action::GoalUUID& uuid,
+            std::shared_ptr<const CartesianTrajectoryAction::Goal> goal);
+        rclcpp_action::CancelResponse handleCartesianTrajectoryCancel(
+            const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle);
+        void handleCartesianTrajectoryAccepted(
+            const std::shared_ptr<CartesianTrajectoryGoalHandle> goal_handle);
+
         /**
         * @brief Setup linear trajectory service for MoveL planning
         * @param service_name Service name (default: "execute_linear")
@@ -422,12 +438,10 @@ namespace arms_controller_common
         // Trajectory message subscription
         rclcpp::Subscription<trajectory_msgs::msg::JointTrajectory>::SharedPtr trajectory_subscription_;
 
-#ifdef HAS_LINA_PLANNING
         std::shared_ptr<tf2_ros::Buffer> cartesian_tf_buffer_;
         bool transformCartesianPoseStamped(
             const geometry_msgs::msg::PoseStamped& in,
             geometry_msgs::msg::PoseStamped& out);
-#endif
 
         // Current target joint publisher (shared convention across controllers)
         rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr current_target_joint_publisher_;
@@ -637,6 +651,18 @@ namespace arms_controller_common
         rclcpp::Time linear_action_start_time_;
         double linear_action_estimated_duration_{0.0};
         bool linear_action_active_{false};
+
+        std::shared_ptr<CartesianTrajectoryGoalHandle> active_cartesian_goal_;
+        rclcpp::Time cartesian_action_start_time_;
+        double cartesian_action_planned_duration_{0.0};
+        bool cartesian_action_active_{false};
+
+        bool startCartesianTrajectoryImpl(
+            const CartesianTrajectoryAction::Goal& goal,
+            std::string& message,
+            double& planned_duration);
+        void publishCartesianTrajectoryFeedback();
+        void finishCartesianTrajectoryAction(bool success, bool canceled, const std::string& message);
 
         // Service handler for MoveL
         void handleLinearTrajectory(

@@ -1,0 +1,11 @@
+geometry_msgs/PoseStamped pose
+float64 blend_ratio_percent
+
+float64 max_linear_velocity
+float64 max_linear_acceleration
+float64 max_linear_jerk
+float64 max_angular_velocity
+float64 max_angular_acceleration
+float64 max_angular_jerk
+
+builtin_interfaces/Duration time_from_start

@@ -12,6 +12,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
@@ -55,6 +56,7 @@ target_compile_definitions(${PROJECT_NAME} PUBLIC ${OCS2_CXX_DEFINITIONS})
 # pinocchio is already transitively brought in PUBLIC by ocs2_pinocchio_interface.
 target_link_libraries(${PROJECT_NAME} PUBLIC
     ${rclcpp_TARGETS}
+    ${rclcpp_action_TARGETS}
     ${rclcpp_lifecycle_TARGETS}
     ${geometry_msgs_TARGETS}
     ${nav_msgs_TARGETS}
@@ -105,6 +107,7 @@ install(
 
 ament_export_dependencies(
     rclcpp
+    rclcpp_action
     rclcpp_lifecycle
     geometry_msgs
     nav_msgs

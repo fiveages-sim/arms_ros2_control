@@ -30,6 +30,7 @@ namespace arms_controller_common
         arm_kinematics_ = kinematics;
     }
 
+#ifdef HAS_LINA_PLANNING
     bool CartesianTrajectoryManager::planSingleArmMoveL(
         const std::vector<double>& start_joint_pos,
         const arms_ros2_control_msgs::msg::LinearMessage& target_point_msg,
@@ -387,9 +388,524 @@ namespace arms_controller_common
         return true;
     }
 
+    bool CartesianTrajectoryManager::planCartesianTrajectory(
+        const std::vector<double>& left_start_joint_pos,
+        const std::vector<double>& right_start_joint_pos,
+        const std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint>& left_waypoints,
+        const std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint>& right_waypoints,
+        bool use_waypoint_blend_ratio,
+        bool time_mode,
+        double trajectory_duration,
+        const std::string& ik_type,
+        const CartesianTrajectoryLimits& limits,
+        double period)
+    {
+        last_error_.clear();
+        completed_ = false;
+        dual_arm_mode_ = false;
+        left_arm_active_ = false;
+        right_arm_active_ = false;
+
+        if (!arm_kinematics_)
+        {
+            last_error_ = "kinematics is not set";
+            return false;
+        }
+        const bool has_left = !left_waypoints.empty();
+        const bool has_right = !right_waypoints.empty();
+        if (!has_left && !has_right)
+        {
+            last_error_ = "both left_waypoints and right_waypoints are empty";
+            return false;
+        }
+        if (!std::isfinite(trajectory_duration) || trajectory_duration < 0.0)
+        {
+            last_error_ = "trajectory_duration must be finite and nonnegative";
+            return false;
+        }
+        if (!time_mode && trajectory_duration > 0.0)
+        {
+            last_error_ = "constraint mode does not accept trajectory_duration";
+            return false;
+        }
+
+        auto buildArmPlanner =
+            [&](const std::string& arm_name,
+                const std::vector<double>& start_joints,
+                const std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint>& waypoints,
+                std::unique_ptr<planning::Planner>& out_planner,
+                Eigen::VectorXd& out_joints,
+                double& out_duration) -> bool
+        {
+            const size_t expected_joints = (arm_name == "left")
+                ? arm_kinematics_->getLeftArmJointCount()
+                : arm_kinematics_->getRightArmJointCount();
+            if (start_joints.size() != expected_joints)
+            {
+                last_error_ = arm_name + " start joint count mismatch";
+                return false;
+            }
+
+            RobotState js(arm_kinematics_->getLeftArmJointCount(),
+                          arm_kinematics_->getRightArmJointCount());
+            out_joints = Eigen::Map<const Eigen::VectorXd>(start_joints.data(), start_joints.size());
+            if (arm_name == "left")
+            {
+                js.leftArmJoints = out_joints;
+            }
+            else
+            {
+                js.rightArmJoints = out_joints;
+            }
+            const EndEffectorPose start_pose =
+                arm_kinematics_->computeSingleEndEffectorPose(js, arm_name);
+
+            // Validate waypoints and collect timing / per-waypoint overrides.
+            bool has_time_from_start = false;
+            bool has_custom_limits = false;
+            std::vector<double> stamps(waypoints.size(), 0.0);
+            for (size_t i = 0; i < waypoints.size(); ++i)
+            {
+                const auto& wp = waypoints[i];
+                std::string pose_err;
+                if (!validatePose(wp.pose.pose, arm_name + " waypoint " + std::to_string(i), pose_err))
+                {
+                    last_error_ = pose_err;
+                    return false;
+                }
+                if (use_waypoint_blend_ratio &&
+                    (!std::isfinite(wp.blend_ratio_percent) ||
+                     wp.blend_ratio_percent < 0.0 || wp.blend_ratio_percent > 1.0))
+                {
+                    last_error_ = "blend_ratio_percent must be finite and within [0, 1]";
+                    return false;
+                }
+                const double t_sec = static_cast<double>(wp.time_from_start.sec) +
+                                     static_cast<double>(wp.time_from_start.nanosec) * 1.0e-9;
+                if (!std::isfinite(t_sec) || t_sec < 0.0)
+                {
+                    last_error_ = "time_from_start must be finite and nonnegative";
+                    return false;
+                }
+                if (t_sec > 0.0)
+                {
+                    has_time_from_start = true;
+                }
+                if (i > 0 && has_time_from_start && t_sec + 1.0e-9 < stamps[i - 1])
+                {
+                    last_error_ = "time_from_start must be nondecreasing";
+                    return false;
+                }
+                stamps[i] = t_sec;
+
+                if (wp.max_linear_velocity > 0.0 || wp.max_linear_acceleration > 0.0 ||
+                    wp.max_linear_jerk > 0.0 || wp.max_angular_velocity > 0.0 ||
+                    wp.max_angular_acceleration > 0.0 || wp.max_angular_jerk > 0.0)
+                {
+                    has_custom_limits = true;
+                }
+            }
+
+            if (has_time_from_start && trajectory_duration > 0.0)
+            {
+                last_error_ = "trajectory_duration and time_from_start are mutually exclusive";
+                return false;
+            }
+            if (!time_mode && has_time_from_start)
+            {
+                last_error_ = "constraint mode does not accept time_from_start";
+                return false;
+            }
+
+            std::vector<planning::TrajectPoint> pts;
+            pts.reserve(waypoints.size() + 1);
+            planning::TrajectPoint p0 = setCartesianPoint(start_pose);
+            p0.blend_tolerance_ratio_of_movel = 0.0;
+            pts.push_back(p0);
+
+            for (size_t i = 0; i < waypoints.size(); ++i)
+            {
+                planning::TrajectPoint pt = setCartesianPoint(waypoints[i].pose.pose);
+                const double ratio = use_waypoint_blend_ratio
+                    ? waypoints[i].blend_ratio_percent
+                    : limits.default_blend_ratio;
+                pt.blend_tolerance_ratio_of_movel =
+                    (i + 1 == waypoints.size()) ? 0.0 : std::clamp(ratio, 0.0, 1.0);
+                pts.push_back(pt);
+            }
+
+            auto planner = std::make_unique<planning::SmoothCurveOfMultiCartesianUsingBlending>();
+            bool ok = false;
+            if (has_time_from_start || has_custom_limits)
+            {
+                std::vector<planning::TrajectoryParameter> seg_params;
+                seg_params.reserve(waypoints.size());
+                double prev_stamp = 0.0;
+                for (size_t i = 0; i < waypoints.size(); ++i)
+                {
+                    const auto& wp = waypoints[i];
+                    const double lv = wp.max_linear_velocity > 0.0 ? wp.max_linear_velocity : limits.max_linear_velocity;
+                    const double la = wp.max_linear_acceleration > 0.0 ? wp.max_linear_acceleration : limits.max_linear_acceleration;
+                    const double lj = wp.max_linear_jerk > 0.0 ? wp.max_linear_jerk : limits.max_linear_jerk;
+                    const double av = wp.max_angular_velocity > 0.0 ? wp.max_angular_velocity : limits.max_angular_velocity;
+                    const double aa = wp.max_angular_acceleration > 0.0 ? wp.max_angular_acceleration : limits.max_angular_acceleration;
+                    const double aj = wp.max_angular_jerk > 0.0 ? wp.max_angular_jerk : limits.max_angular_jerk;
+
+                    planning::TrajectoryParameter sp(lv, la, lj, av, aa, aj, true);
+                    sp.auto_extend_duration = limits.auto_extend_duration;
+                    if (has_time_from_start)
+                    {
+                        sp.time_mode = true;
+                        sp.total_time = std::max(0.0, stamps[i] - prev_stamp);
+                        prev_stamp = stamps[i];
+                    }
+                    else if (time_mode)
+                    {
+                        const double total_req =
+                            trajectory_duration > 0.0 ? trajectory_duration : limits.default_duration;
+                        sp.time_mode = true;
+                        sp.total_time = total_req / static_cast<double>(waypoints.size());
+                    }
+                    else
+                    {
+                        sp.time_mode = false;
+                    }
+                    seg_params.push_back(sp);
+                }
+                planning::TrajectoryInitParameters init_para(pts, seg_params, period);
+                ok = planner->init(init_para);
+            }
+            else
+            {
+                planning::TrajectoryParameter common_para(
+                    limits.max_linear_velocity, limits.max_linear_acceleration, limits.max_linear_jerk,
+                    limits.max_angular_velocity, limits.max_angular_acceleration, limits.max_angular_jerk,
+                    true);
+                common_para.time_mode = time_mode;
+                common_para.auto_extend_duration = limits.auto_extend_duration;
+                if (time_mode)
+                {
+                    common_para.total_time =
+                        trajectory_duration > 0.0 ? trajectory_duration : limits.default_duration;
+                }
+                planning::TrajectoryInitParameters init_para(pts, common_para, period);
+                ok = planner->init(init_para);
+            }
+
+            if (!ok)
+            {
+                last_error_ = "Failed to initialize multi-point Cartesian planner for " + arm_name + " arm";
+                return false;
+            }
+            planner->setRealStartTime(0.0);
+            out_duration = planner->getTotalTime();
+            out_planner = std::move(planner);
+            return true;
+        };
+
+        std::unique_ptr<planning::Planner> left_planner;
+        std::unique_ptr<planning::Planner> right_planner;
+        Eigen::VectorXd left_joints;
+        Eigen::VectorXd right_joints;
+        double left_time = 0.0;
+        double right_time = 0.0;
+
+        if (has_left && !buildArmPlanner("left", left_start_joint_pos, left_waypoints,
+                                         left_planner, left_joints, left_time))
+        {
+            return false;
+        }
+        if (has_right && !buildArmPlanner("right", right_start_joint_pos, right_waypoints,
+                                          right_planner, right_joints, right_time))
+        {
+            return false;
+        }
+
+        ArmKinematics::SolverType ik_tp = ArmKinematics::SolverType::AUTO;
+        if (ik_type == "BFGS")
+        {
+            ik_tp = ArmKinematics::SolverType::BFGS;
+        }
+        else if (ik_type == "DLS")
+        {
+            ik_tp = ArmKinematics::SolverType::DLS;
+        }
+        arm_kinematics_->setSolverType(ik_tp);
+
+        left_movel_planner_ = std::move(left_planner);
+        right_movel_planner_ = std::move(right_planner);
+        left_movec_planner_.reset();
+        right_movec_planner_.reset();
+        left_current_joint_pos_ = has_left ? left_joints : Eigen::VectorXd();
+        right_current_joint_pos_ = has_right ? right_joints : Eigen::VectorXd();
+        path_type_ = PathType::LINE;
+        dual_arm_mode_ = (has_left && has_right);
+        left_arm_active_ = has_left;
+        right_arm_active_ = has_right;
+        arm_type_ = dual_arm_mode_ ? "both" : (has_left ? "left" : "right");
+        planningTime_ = std::max(left_time, right_time);
+        completed_ = (planningTime_ <= 1.0e-9);
+        return true;
+    }
+#else
+    bool CartesianTrajectoryManager::planSingleArmMoveL(
+        const std::vector<double>& /*start_joint_pos*/,
+        const arms_ros2_control_msgs::msg::LinearMessage& /*target_point_msg*/,
+        const double /*period*/)
+    {
+        last_error_ = "lina_planning not found; MoveL is disabled";
+        return false;
+    }
+
+    bool CartesianTrajectoryManager::planSingleArmMoveC(
+        const std::vector<double>& /*start_joint_pos*/,
+        const arms_ros2_control_msgs::msg::CircleMessage& /*target_circle_msg*/,
+        const double /*period*/)
+    {
+        last_error_ = "lina_planning not found; MoveC is disabled";
+        return false;
+    }
+
+    bool CartesianTrajectoryManager::planDualArmMoveL(
+        const std::vector<double>& /*start_joint_pos*/,
+        const arms_ros2_control_msgs::msg::LinearMessage& /*target_point_msg*/,
+        const double /*period*/)
+    {
+        last_error_ = "lina_planning not found; dual-arm MoveL is disabled";
+        return false;
+    }
+
+    bool CartesianTrajectoryManager::planDualArmMoveC(
+        const std::vector<double>& /*start_joint_pos*/,
+        const arms_ros2_control_msgs::msg::CircleMessage& /*target_circle_msg*/,
+        const double /*period*/)
+    {
+        last_error_ = "lina_planning not found; dual-arm MoveC is disabled";
+        return false;
+    }
+
+    bool CartesianTrajectoryManager::planCartesianTrajectory(
+        const std::vector<double>& left_start_joint_pos,
+        const std::vector<double>& right_start_joint_pos,
+        const std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint>& left_waypoints,
+        const std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint>& right_waypoints,
+        bool use_waypoint_blend_ratio,
+        bool time_mode,
+        double trajectory_duration,
+        const std::string& ik_type,
+        const CartesianTrajectoryLimits& limits,
+        double period)
+    {
+        last_error_.clear();
+        completed_ = false;
+        dual_arm_mode_ = false;
+        left_arm_active_ = false;
+        right_arm_active_ = false;
+
+        if (!arm_kinematics_)
+        {
+            last_error_ = "kinematics is not set";
+            return false;
+        }
+        const bool has_left = !left_waypoints.empty();
+        const bool has_right = !right_waypoints.empty();
+        if (!has_left && !has_right)
+        {
+            last_error_ = "both left_waypoints and right_waypoints are empty";
+            return false;
+        }
+        if (!time_mode)
+        {
+            last_error_ = "Constraint mode requires lina_planning";
+            return false;
+        }
+        if (!std::isfinite(trajectory_duration) || trajectory_duration < 0.0)
+        {
+            last_error_ = "trajectory_duration must be finite and nonnegative";
+            return false;
+        }
+
+        auto buildLinearArm =
+            [&](const std::string& arm_name,
+                const std::vector<double>& start_joints,
+                const std::vector<arms_ros2_control_msgs::msg::CartesianWaypoint>& waypoints,
+                std::unique_ptr<LinearPathArm>& out_path,
+                Eigen::VectorXd& out_joints,
+                double& out_duration) -> bool
+        {
+            const size_t expected_joints = (arm_name == "left")
+                ? arm_kinematics_->getLeftArmJointCount()
+                : arm_kinematics_->getRightArmJointCount();
+            if (start_joints.size() != expected_joints)
+            {
+                last_error_ = arm_name + " start joint count mismatch";
+                return false;
+            }
+
+            RobotState js(arm_kinematics_->getLeftArmJointCount(),
+                          arm_kinematics_->getRightArmJointCount());
+            out_joints = Eigen::Map<const Eigen::VectorXd>(start_joints.data(), start_joints.size());
+            if (arm_name == "left")
+            {
+                js.leftArmJoints = out_joints;
+            }
+            else
+            {
+                js.rightArmJoints = out_joints;
+            }
+
+            auto path = std::make_unique<LinearPathArm>();
+            path->period = std::max(period, 1.0e-4);
+            path->poses.reserve(waypoints.size() + 1);
+            path->poses.push_back(arm_kinematics_->computeSingleEndEffectorPose(js, arm_name));
+
+            bool has_time_from_start = false;
+            std::vector<double> stamps(waypoints.size(), 0.0);
+            for (size_t i = 0; i < waypoints.size(); ++i)
+            {
+                const auto& wp = waypoints[i];
+                std::string pose_err;
+                if (!validatePose(wp.pose.pose, arm_name + " waypoint " + std::to_string(i), pose_err))
+                {
+                    last_error_ = pose_err;
+                    return false;
+                }
+                if (use_waypoint_blend_ratio &&
+                    (!std::isfinite(wp.blend_ratio_percent) ||
+                     wp.blend_ratio_percent < 0.0 || wp.blend_ratio_percent > 1.0))
+                {
+                    last_error_ = "blend_ratio_percent must be finite and within [0, 1]";
+                    return false;
+                }
+                const double t_sec = static_cast<double>(wp.time_from_start.sec) +
+                                     static_cast<double>(wp.time_from_start.nanosec) * 1.0e-9;
+                if (!std::isfinite(t_sec) || t_sec < 0.0)
+                {
+                    last_error_ = "time_from_start must be finite and nonnegative";
+                    return false;
+                }
+                if (t_sec > 0.0) has_time_from_start = true;
+                if (i > 0 && has_time_from_start && t_sec + 1.0e-9 < stamps[i - 1])
+                {
+                    last_error_ = "time_from_start must be nondecreasing";
+                    return false;
+                }
+                stamps[i] = t_sec;
+
+                EndEffectorPose ee;
+                ee.position = Eigen::Vector3d(
+                    wp.pose.pose.position.x, wp.pose.pose.position.y, wp.pose.pose.position.z);
+                Eigen::Quaterniond q(
+                    wp.pose.pose.orientation.w, wp.pose.pose.orientation.x,
+                    wp.pose.pose.orientation.y, wp.pose.pose.orientation.z);
+                if (q.norm() < 1.0e-9) q = Eigen::Quaterniond::Identity();
+                else q.normalize();
+                ee.setQuaternion(q);
+                path->poses.push_back(ee);
+            }
+            if (has_time_from_start && trajectory_duration > 0.0)
+            {
+                last_error_ = "trajectory_duration and time_from_start are mutually exclusive";
+                return false;
+            }
+            RCLCPP_WARN_ONCE(
+                logger_,
+                "lina_planning is not available; CartesianTrajectory falling back to LINEAR interpolation.");
+
+            const size_t num_segments = waypoints.size();
+            path->segment_durations.reserve(num_segments);
+            if (has_time_from_start)
+            {
+                double prev_stamp = 0.0;
+                for (size_t i = 0; i < num_segments; ++i)
+                {
+                    const double dt = std::max(0.0, stamps[i] - prev_stamp);
+                    path->segment_durations.push_back(dt);
+                    path->total_duration += dt;
+                    prev_stamp = stamps[i];
+                }
+            }
+            else
+            {
+                const double req = trajectory_duration > 0.0 ? trajectory_duration : limits.default_duration;
+                if (!std::isfinite(req) || req <= 0.0)
+                {
+                    last_error_ = "Default trajectory duration must be finite and positive";
+                    return false;
+                }
+                const double rho = limits.max_linear_velocity / std::max(limits.max_angular_velocity, 1.0e-6);
+                std::vector<double> lengths(num_segments, 0.0);
+                double total_len = 0.0;
+                for (size_t i = 0; i < num_segments; ++i)
+                {
+                    const double d = (path->poses[i + 1].position - path->poses[i].position).norm();
+                    const double dot = std::clamp(
+                        std::abs(path->poses[i].quaternion.dot(path->poses[i + 1].quaternion)), 0.0, 1.0);
+                    const double ang = 2.0 * std::acos(dot);
+                    lengths[i] = std::max(d, rho * ang);
+                    total_len += lengths[i];
+                }
+                if (total_len > 1.0e-9)
+                {
+                    for (size_t i = 0; i < num_segments; ++i)
+                    {
+                        path->segment_durations.push_back(req * (lengths[i] / total_len));
+                    }
+                }
+                else
+                {
+                    path->segment_durations.assign(num_segments, req / static_cast<double>(num_segments));
+                }
+                path->total_duration = req;
+            }
+            path->completed = (path->total_duration <= 1.0e-9);
+            out_duration = path->total_duration;
+            out_path = std::move(path);
+            return true;
+        };
+
+        std::unique_ptr<LinearPathArm> left_path;
+        std::unique_ptr<LinearPathArm> right_path;
+        Eigen::VectorXd left_joints;
+        Eigen::VectorXd right_joints;
+        double left_time = 0.0;
+        double right_time = 0.0;
+
+        if (has_left && !buildLinearArm("left", left_start_joint_pos, left_waypoints,
+                                        left_path, left_joints, left_time))
+        {
+            return false;
+        }
+        if (has_right && !buildLinearArm("right", right_start_joint_pos, right_waypoints,
+                                         right_path, right_joints, right_time))
+        {
+            return false;
+        }
+
+        ArmKinematics::SolverType ik_tp = ArmKinematics::SolverType::AUTO;
+        if (ik_type == "BFGS") ik_tp = ArmKinematics::SolverType::BFGS;
+        else if (ik_type == "DLS") ik_tp = ArmKinematics::SolverType::DLS;
+        arm_kinematics_->setSolverType(ik_tp);
+
+        left_linear_path_ = std::move(left_path);
+        right_linear_path_ = std::move(right_path);
+        left_current_joint_pos_ = has_left ? left_joints : Eigen::VectorXd();
+        right_current_joint_pos_ = has_right ? right_joints : Eigen::VectorXd();
+        path_type_ = PathType::LINE;
+        dual_arm_mode_ = (has_left && has_right);
+        left_arm_active_ = has_left;
+        right_arm_active_ = has_right;
+        arm_type_ = dual_arm_mode_ ? "both" : (has_left ? "left" : "right");
+        planningTime_ = std::max(left_time, right_time);
+        completed_ = (planningTime_ <= 1.0e-9);
+        return true;
+    }
+#endif
+
     bool CartesianTrajectoryManager::getNextJointPos(std::vector<double>& res)
     {
         last_error_.clear();
+#ifdef HAS_LINA_PLANNING
         if (dual_arm_mode_&& path_type_
 
         ==
@@ -482,6 +998,40 @@ namespace arms_controller_common
                          "DOUBLES interpolation");
             return false;
         }
+#else
+        if (dual_arm_mode_ && path_type_ == PathType::LINE)
+        {
+            std::vector<double> left_res;
+            std::vector<double> right_res;
+            if (left_arm_active_ &&
+                !stepLinearFallbackArm("left", left_linear_path_, left_current_joint_pos_, left_res))
+            {
+                return false;
+            }
+            if (right_arm_active_ &&
+                !stepLinearFallbackArm("right", right_linear_path_, right_current_joint_pos_, right_res))
+            {
+                return false;
+            }
+            res.clear();
+            res.insert(res.end(), left_res.begin(), left_res.end());
+            res.insert(res.end(), right_res.begin(), right_res.end());
+            const bool left_done = !left_arm_active_ || !left_linear_path_ || left_linear_path_->completed;
+            const bool right_done = !right_arm_active_ || !right_linear_path_ || right_linear_path_->completed;
+            completed_ = left_done && right_done;
+            return true;
+        }
+        if (left_linear_path_ && path_type_ == PathType::LINE && left_arm_active_)
+        {
+            return stepLinearFallbackArm("left", left_linear_path_, left_current_joint_pos_, res);
+        }
+        if (right_linear_path_ && path_type_ == PathType::LINE && right_arm_active_)
+        {
+            return stepLinearFallbackArm("right", right_linear_path_, right_current_joint_pos_, res);
+        }
+        last_error_ = "Cartesian linear fallback planner is not initialized";
+        return false;
+#endif
     };
 
     std::vector<std::string>
@@ -516,10 +1066,15 @@ namespace arms_controller_common
 
     void CartesianTrajectoryManager::clearPlanner()
     {
+#ifdef HAS_LINA_PLANNING
         left_movel_planner_.reset();
         right_movel_planner_.reset();
         left_movec_planner_.reset();
         right_movec_planner_.reset();
+#else
+        left_linear_path_.reset();
+        right_linear_path_.reset();
+#endif
         left_current_joint_pos_.resize(0);
         right_current_joint_pos_.resize(0);
         dual_arm_mode_ = false;
@@ -614,9 +1169,10 @@ namespace arms_controller_common
         return true;
     }
 
+#ifdef HAS_LINA_PLANNING
     bool CartesianTrajectoryManager::stepLineArm(
         const std::string& arm_name,
-        std::unique_ptr<planning::moveL>& planner,
+        std::unique_ptr<planning::Planner>& planner,
         Eigen::VectorXd& current_joint_pos,
         std::vector<double>& result)
     {
@@ -970,4 +1526,79 @@ namespace arms_controller_common
             return speed_mode_para;
         }
     }
+#else
+    bool CartesianTrajectoryManager::stepLinearFallbackArm(
+        const std::string& arm_name,
+        std::unique_ptr<LinearPathArm>& path,
+        Eigen::VectorXd& current_joint_pos,
+        std::vector<double>& result)
+    {
+        if (!path || path->poses.empty())
+        {
+            last_error_ = "Cartesian linear fallback planner is not initialized for " + arm_name + " arm";
+            return false;
+        }
+
+        if (path->completed)
+        {
+            result.assign(current_joint_pos.data(), current_joint_pos.data() + current_joint_pos.size());
+            return true;
+        }
+
+        path->elapsed = std::min(path->elapsed + path->period, path->total_duration);
+        if (path->elapsed >= path->total_duration - 1.0e-9)
+        {
+            path->completed = true;
+        }
+
+        EndEffectorPose pose = path->poses.back();
+        if (path->total_duration > 1.0e-9 && !path->segment_durations.empty())
+        {
+            double local = path->elapsed;
+            for (size_t i = 0; i < path->segment_durations.size(); ++i)
+            {
+                const double seg_dur = path->segment_durations[i];
+                if (local <= seg_dur || i + 1 == path->segment_durations.size())
+                {
+                    const double alpha = (seg_dur > 1.0e-9)
+                        ? std::clamp(local / seg_dur, 0.0, 1.0)
+                        : 1.0;
+                    const EndEffectorPose& p0 = path->poses[i];
+                    const EndEffectorPose& p1 = path->poses[i + 1];
+                    pose.position = p0.position + alpha * (p1.position - p0.position);
+                    Eigen::Quaterniond q0 = p0.quaternion.normalized();
+                    Eigen::Quaterniond q1 = p1.quaternion.normalized();
+                    if (q0.dot(q1) < 0.0)
+                    {
+                        q1.coeffs() = -q1.coeffs();
+                    }
+                    pose.setQuaternion(q0.slerp(alpha, q1));
+                    break;
+                }
+                local -= seg_dur;
+            }
+        }
+
+        auto& rec = arms_controller_common::TrajectoryRecorder::instance();
+        if (rec.enabled())
+        {
+            arms_controller_common::TrajSample cs;
+            cs.stamp_sec = last_sample_stamp_;
+            cs.position = {pose.position(0), pose.position(1), pose.position(2)};
+            cs.quat_xyzw = {pose.quaternion.x(), pose.quaternion.y(),
+                            pose.quaternion.z(), pose.quaternion.w()};
+            rec.appendCal(arm_name, cs);
+        }
+
+        if (!solveRealtimeTrackingIK(arm_name, pose, current_joint_pos, result, "MoveL"))
+        {
+            return false;
+        }
+        if (path->completed)
+        {
+            completed_ = !dual_arm_mode_;
+        }
+        return true;
+    }
+#endif
 } // namespace arms_controller_common

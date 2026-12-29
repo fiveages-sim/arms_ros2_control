@@ -465,6 +465,24 @@ namespace ocs2::mobile_manipulator
                 {
                     movej->handleDualCartesianStampedTarget(msg);
                 });
+            controller_common::PoseBasedReferenceManager::CartesianTrajectoryDelegate cartesian_delegate;
+            cartesian_delegate.handle_goal =
+                [movej](const rclcpp_action::GoalUUID& uuid,
+                        std::shared_ptr<const arms_controller_common::StateMoveJ::CartesianTrajectoryAction::Goal> goal)
+                {
+                    return movej->handleCartesianTrajectoryGoal(uuid, std::move(goal));
+                };
+            cartesian_delegate.handle_cancel =
+                [movej](std::shared_ptr<arms_controller_common::StateMoveJ::CartesianTrajectoryGoalHandle> goal_handle)
+                {
+                    return movej->handleCartesianTrajectoryCancel(std::move(goal_handle));
+                };
+            cartesian_delegate.handle_accepted =
+                [movej](std::shared_ptr<arms_controller_common::StateMoveJ::CartesianTrajectoryGoalHandle> goal_handle)
+                {
+                    movej->handleCartesianTrajectoryAccepted(std::move(goal_handle));
+                };
+            reference_manager->setCartesianTrajectoryDelegate(std::move(cartesian_delegate));
         }
         state_list_.movej->setupCircleTrajectoryAction("execute_circle_use_ik");
 

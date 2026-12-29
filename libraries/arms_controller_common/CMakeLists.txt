@@ -47,14 +47,9 @@ set(ARMS_CONTROLLER_COMMON_SOURCES
         src/utils/JointSpeedStopPlanner.cpp
         src/utils/WaistLiftingPlaner.cpp
         src/utils/TrajectoryRecorder.cpp
+        src/utils/CartesianTrajectoryManager.cpp
         src/utils/Kinematics.cpp
 )
-
-if(lina_planning_FOUND)
-    list(APPEND ARMS_CONTROLLER_COMMON_SOURCES
-            src/utils/CartesianTrajectoryManager.cpp
-    )
-endif()
 
 add_library(${PROJECT_NAME} SHARED
         ${ARMS_CONTROLLER_COMMON_SOURCES}
