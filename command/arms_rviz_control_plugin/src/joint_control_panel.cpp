@@ -2670,22 +2670,23 @@ namespace arms_rviz_control_plugin
 
     std::string JointControlPanel::getOcs2ControllerName() const
     {
-        auto body_it = category_to_controller_.find("body");
-        if (body_it != category_to_controller_.end() && !body_it->second.empty())
+        std::string wbc_controller;
+        std::string arm_controller;
+        for (const auto& controller : available_controllers_)
         {
-            return body_it->second;
+            std::string controller_lower = controller;
+            std::transform(controller_lower.begin(), controller_lower.end(),
+                           controller_lower.begin(), ::tolower);
+            if (controller_lower.find("ocs2_wbc_controller") != std::string::npos)
+            {
+                wbc_controller = controller;
+            }
+            else if (controller_lower.find("ocs2_arm_controller") != std::string::npos)
+            {
+                arm_controller = controller;
+            }
         }
-        auto left_it = category_to_controller_.find("left");
-        if (left_it != category_to_controller_.end() && !left_it->second.empty())
-        {
-            return left_it->second;
-        }
-        auto right_it = category_to_controller_.find("right");
-        if (right_it != category_to_controller_.end() && !right_it->second.empty())
-        {
-            return right_it->second;
-        }
-        return {};
+        return !wbc_controller.empty() ? wbc_controller : arm_controller;
     }
 
     void JointControlPanel::refreshOcs2FrameParams()
