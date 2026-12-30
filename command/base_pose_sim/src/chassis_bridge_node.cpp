@@ -53,6 +53,7 @@ public:
         normalized_odom_topic_ = declare_parameter<std::string>("normalized_odom_topic", "/odom");
 
         command_hz_ = declare_parameter<double>("command_hz", 50.0);
+        tf_publish_hz_ = declare_parameter<double>("tf_publish_hz", 100.0);
         command_timeout_sec_ = declare_parameter<double>("command_timeout", 0.25);
         odom_timeout_sec_ = declare_parameter<double>("odom_timeout", 0.25);
 
@@ -75,13 +76,13 @@ public:
 
         VelocityConditioner::Params cond_params;
         cond_params.max_speed = declare_parameter<double>("max_speed", 0.25);
-        cond_params.max_yaw_rate = declare_parameter<double>("max_yaw_rate", 0.35);
+        cond_params.max_yaw_rate = declare_parameter<double>("max_yaw_rate", 0.20);
         cond_params.max_accel = declare_parameter<double>("max_accel", 0.50);
         cond_params.max_decel = declare_parameter<double>("max_decel", 1.20);
-        cond_params.max_yaw_accel = declare_parameter<double>("max_yaw_accel", 0.80);
-        cond_params.max_yaw_decel = declare_parameter<double>("max_yaw_decel", 1.60);
+        cond_params.max_yaw_accel = declare_parameter<double>("max_yaw_accel", 0.40);
+        cond_params.max_yaw_decel = declare_parameter<double>("max_yaw_decel", 1.20);
         cond_params.max_linear_lead = declare_parameter<double>("max_linear_lead", 0.09);
-        cond_params.max_yaw_lead = declare_parameter<double>("max_yaw_lead", 0.16);
+        cond_params.max_yaw_lead = declare_parameter<double>("max_yaw_lead", 0.10);
         cond_params.minor_linear_deadband = declare_parameter<double>("minor_linear_deadband", 0.012);
         cond_params.minor_yaw_deadband = declare_parameter<double>("minor_yaw_deadband", 0.025);
         cond_params.stop_linear_deadband = declare_parameter<double>("stop_linear_deadband", 0.028);
@@ -154,6 +155,13 @@ public:
         const double period = 1.0 / std::max(command_hz_, 1.0);
         timer_ = create_wall_timer(
             std::chrono::duration<double>(period), [this]() { onTick(); });
+
+        if (publish_tf_ && tf_publish_hz_ > 0.0)
+        {
+            const double tf_period = 1.0 / std::max(tf_publish_hz_, 10.0);
+            tf_timer_ = create_wall_timer(
+                std::chrono::duration<double>(tf_period), [this]() { onTfTick(); });
+        }
 
         publishStatus("waiting_odom");
         RCLCPP_INFO(
@@ -249,28 +257,29 @@ private:
             publishStatus("ok");
         }
 
-        // Use measured wheel twist (not command_active_) for TF pose stationary gating so
-        // standstill START_ALIGN steering does not drop the idle deadband before wheels roll.
-        const bool pose_stationary =
-            norm->twist.linearNorm() < stationary_linear_threshold_ &&
-            std::abs(norm->twist.wz) < stationary_angular_threshold_;
-        const Pose2D stabilized_pose =
-            pose_stabilizer_.update(norm->pose, norm->twist, pose_stationary, recv_sec);
-
         const rclcpp::Time tf_stamp =
             (msg->header.stamp.sec == 0 && msg->header.stamp.nanosec == 0)
                 ? recv_time
                 : rclcpp::Time(msg->header.stamp, get_clock()->get_clock_type());
 
-        if (publish_tf_ && tf_broadcaster_)
+        const bool first_tf = !has_tf_pose_;
+        latest_raw_pose_ = norm->pose;
+        latest_raw_twist_ = norm->twist;
+        latest_odom_recv_sec_ = recv_sec;
+        has_tf_pose_ = true;
+
+        if (first_tf || tf_publish_hz_ <= 0.0)
         {
-            std::vector<geometry_msgs::msg::TransformStamped> transforms;
-            if (world_frame_ != odom_frame_)
+            const bool pose_stationary =
+                norm->twist.linearNorm() < stationary_linear_threshold_ &&
+                std::abs(norm->twist.wz) < stationary_angular_threshold_;
+            const Pose2D stabilized_pose =
+                pose_stabilizer_.update(norm->pose, norm->twist, pose_stationary, recv_sec);
+            latest_tf_pose_ = stabilized_pose;
+            if (publish_tf_ && tf_broadcaster_)
             {
-                transforms.push_back(makeTransform(world_frame_, odom_frame_, tf_stamp, Pose2D{}));
+                publishTfPose(tf_stamp, stabilized_pose);
             }
-            transforms.push_back(makeTransform(odom_frame_, base_frame_, tf_stamp, stabilized_pose));
-            tf_broadcaster_->sendTransform(transforms);
         }
 
         if (norm_odom_pub_)
@@ -279,11 +288,11 @@ private:
             out.header.stamp = tf_stamp;
             out.header.frame_id = odom_frame_;
             out.child_frame_id = base_frame_;
-            out.pose.pose.position.x = stabilized_pose.x;
-            out.pose.pose.position.y = stabilized_pose.y;
+            out.pose.pose.position.x = latest_tf_pose_.x;
+            out.pose.pose.position.y = latest_tf_pose_.y;
             out.pose.pose.position.z = 0.0;
-            out.pose.pose.orientation.z = std::sin(0.5 * stabilized_pose.yaw);
-            out.pose.pose.orientation.w = std::cos(0.5 * stabilized_pose.yaw);
+            out.pose.pose.orientation.z = std::sin(0.5 * latest_tf_pose_.yaw);
+            out.pose.pose.orientation.w = std::cos(0.5 * latest_tf_pose_.yaw);
             out.twist.twist.linear.x = norm->twist.vx;
             out.twist.twist.linear.y = norm->twist.vy;
             out.twist.twist.angular.z = norm->twist.wz;
@@ -329,6 +338,42 @@ private:
         {
             triggerFault(*reason);
         }
+    }
+
+    void publishTfPose(const rclcpp::Time& stamp, const Pose2D& pose)
+    {
+        if (!publish_tf_ || !tf_broadcaster_)
+        {
+            return;
+        }
+        std::vector<geometry_msgs::msg::TransformStamped> transforms;
+        if (world_frame_ != odom_frame_)
+        {
+            transforms.push_back(makeTransform(world_frame_, odom_frame_, stamp, Pose2D{}));
+        }
+        transforms.push_back(makeTransform(odom_frame_, base_frame_, stamp, pose));
+        tf_broadcaster_->sendTransform(transforms);
+    }
+
+    // Constant-rate TF stabilizer & publisher (default 100 Hz) steps PoseStabilizer
+    // continuously across W2-019's 10 Hz ~30 ms odometry stalls without retroactive
+    // re-integration snaps when a delayed odom packet arrives.
+    void onTfTick()
+    {
+        if (!has_tf_pose_ || !publish_tf_ || !tf_broadcaster_)
+        {
+            return;
+        }
+        const rclcpp::Time now_time = now();
+        const double now_sec = now_time.seconds();
+        const bool odom_fresh = (now_sec - latest_odom_recv_sec_) <= odom_timeout_sec_;
+        const Twist2D twist = odom_fresh ? latest_raw_twist_ : Twist2D{};
+        const bool pose_stationary =
+            twist.linearNorm() < stationary_linear_threshold_ &&
+            std::abs(twist.wz) < stationary_angular_threshold_;
+        const Pose2D pub = pose_stabilizer_.update(latest_raw_pose_, twist, pose_stationary, now_sec);
+        latest_tf_pose_ = pub;
+        publishTfPose(now_time, pub);
     }
 
     void onTick()
@@ -383,6 +428,7 @@ private:
     std::string normalized_odom_topic_;
 
     double command_hz_{50.0};
+    double tf_publish_hz_{100.0};
     double command_timeout_sec_{0.25};
     double odom_timeout_sec_{0.25};
 
@@ -396,6 +442,11 @@ private:
 
     bool has_odom_{false};
     NormalizedOdom latest_odom_{};
+    bool has_tf_pose_{false};
+    Pose2D latest_raw_pose_{};
+    Twist2D latest_raw_twist_{};
+    Pose2D latest_tf_pose_{};
+    double latest_odom_recv_sec_{0.0};
     bool has_wbc_cmd_{false};
     Twist2D latest_wbc_cmd_{};
     double last_wbc_cmd_sec_{0.0};
@@ -413,6 +464,7 @@ private:
     rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr soft_estop_client_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr clear_fault_srv_;
     rclcpp::TimerBase::SharedPtr timer_;
+    rclcpp::TimerBase::SharedPtr tf_timer_;
 };
 
 }  // namespace base_pose_sim

@@ -125,6 +125,23 @@ TEST(VelocityConditionerTest, StandstillLatchScalesMagnitudePastBreakawayWithout
     EXPECT_NEAR(o_late.cmd.vx, 0.09, 1e-3);
 }
 
+TEST(VelocityConditionerTest, YawLeadClampIgnoresOppositeSignFloorScrubbingKick)
+{
+    VelocityConditioner cond;
+    // Ramp up negative yaw command while stationary, then inject opposite-sign +0.086 rad/s
+    // floor-scrubbing kick observed on W2-019 during tangential in-place START_ALIGN.
+    VelocityConditioner::Output out;
+    for (int i = 0; i < 15; ++i)
+    {
+        out = cond.step({0.0, 0.0, -0.25}, true, {0.0, 0.0, 0.0}, true, 1.00 + i * 0.02);
+    }
+    EXPECT_NEAR(out.cmd.wz, -0.10, 1e-3);
+
+    const auto kicked = cond.step({0.0, 0.0, -0.25}, true, {0.0, 0.0, +0.086}, true, 1.32);
+    // Must NOT choke down to (+0.086 - 0.10 = -0.014); must stay steady at -0.10 rad/s!
+    EXPECT_NEAR(kicked.cmd.wz, -0.10, 1e-3);
+}
+
 TEST(VelocityConditionerTest, ReverseMinorAxisNoiseSnappedToZero)
 {
     VelocityConditioner cond;

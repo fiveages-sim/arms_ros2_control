@@ -396,14 +396,14 @@ public:
     struct Params
     {
         double max_speed{0.25};
-        double max_yaw_rate{0.35};
+        double max_yaw_rate{0.20};
         double max_accel{0.50};
         double max_decel{1.20};
-        double max_yaw_accel{0.80};
-        double max_yaw_decel{1.60};
-        // Anti-windup velocity-lead clamp above measured speed (suppresses +54% step overshoot).
+        double max_yaw_accel{0.40};
+        double max_yaw_decel{1.20};
+        // Anti-windup velocity-lead clamp above measured speed (suppresses +54%..+70% step overshoot).
         double max_linear_lead{0.09};
-        double max_yaw_lead{0.16};
+        double max_yaw_lead{0.10};
         // Orthogonal minor-axis clamp (prevents reverse -vx +/-pi atan2 steering hunting).
         double minor_linear_deadband{0.012};
         double minor_yaw_deadband{0.025};
@@ -653,12 +653,16 @@ public:
         }
         if (params_.max_yaw_lead > 0.0 && std::abs(target.wz) > 1e-9)
         {
-            const bool braking = std::abs(target.wz) < std::abs(meas_vel.wz) &&
-                                 target.wz * meas_vel.wz >= 0.0;
-            const double dw = target.wz - meas_vel.wz;
+            // Ignore opposite-sign floor-scrubbing kicks during tangential START_ALIGN so a
+            // brief reverse kick (+0.08 rad/s while commanding -0.20 rad/s) never chokes ch_wz
+            // in half and then step-explodes once the wheels finish aligning.
+            const double eff_meas_wz =
+                (target.wz * meas_vel.wz > 0.0) ? meas_vel.wz : 0.0;
+            const bool braking = std::abs(target.wz) < std::abs(eff_meas_wz);
+            const double dw = target.wz - eff_meas_wz;
             if (!braking && std::abs(dw) > params_.max_yaw_lead)
             {
-                target.wz = meas_vel.wz + std::copysign(params_.max_yaw_lead, dw);
+                target.wz = eff_meas_wz + std::copysign(params_.max_yaw_lead, dw);
             }
         }
 
