@@ -102,6 +102,29 @@ TEST(VelocityConditionerTest, LateralStartAlignHoldsHeadingAgainstOrthogonalDrif
     EXPECT_LT(o3.cmd.vy, o2.cmd.vy);
 }
 
+TEST(VelocityConditionerTest, StandstillLatchScalesMagnitudePastBreakawayWithoutChangingHeading)
+{
+    VelocityConditioner cond;
+    const Twist2D zero_meas{0.0, 0.0, 0.0};
+
+    // Initial tick just above stop_linear_deadband (0.028) but below static breakaway (0.042)
+    const auto o1 = cond.step({0.031, 0.0, 0.0}, true, zero_meas, true, 1.00);
+    EXPECT_TRUE(o1.align_latched);
+    EXPECT_NEAR(std::atan2(o1.cmd.vy, o1.cmd.vx), 0.0, 1e-9);
+
+    // Subsequent WBC ramp to strong diagonal command must NOT freeze magnitude at 0.031 m/s:
+    // heading stays strictly latched at 0 deg while speed ramps up to max_linear_lead (0.09 m/s).
+    VelocityConditioner::Output o_late;
+    for (int i = 1; i <= 25; ++i)
+    {
+        o_late = cond.step({0.20, -0.13, 0.05}, true, zero_meas, true, 1.00 + i * 0.02);
+    }
+    EXPECT_TRUE(o_late.align_latched);
+    EXPECT_NEAR(o_late.cmd.vy, 0.0, 1e-9);
+    EXPECT_NEAR(o_late.cmd.wz, 0.0, 1e-9);
+    EXPECT_NEAR(o_late.cmd.vx, 0.09, 1e-3);
+}
+
 TEST(VelocityConditionerTest, ReverseMinorAxisNoiseSnappedToZero)
 {
     VelocityConditioner cond;
@@ -211,16 +234,84 @@ TEST(PoseStabilizerTest, IdleToMovingTransitionHasNoJump)
     // Pure idle->moving trigger before wheel motion starts: must glide across 8 mm with < 1 mm/tick
     Pose2D prev = held;
     double max_release_step = 0.0;
-    for (int i = 1; i <= 40; ++i)
+    for (int i = 1; i <= 150; ++i)
     {
         const double t = 1.02 + i * 0.011;
         const auto cur = stab.update({0.008, 0.0, 0.0}, false, t);
         max_release_step = std::max(max_release_step, std::abs(cur.x - prev.x));
         prev = cur;
     }
-    EXPECT_LT(max_release_step, 0.0015);
+    EXPECT_LT(max_release_step, 0.0010);
     EXPECT_NEAR(stab.deadbandBlend(), 0.0, 1e-6);
     EXPECT_NEAR(prev.x, 0.008, 0.001);
+}
+
+TEST(PoseStabilizerTest, ComplementaryFilterRejects10HzSlamJumpsWhileTrackingMotion)
+{
+    PoseStabilizer stab;
+    const double dt = 1.0 / 90.0;
+    const double vx = 0.15;
+    const double wz = 0.20;
+    double true_x = 0.0;
+    double true_y = 0.0;
+    double true_yaw = 0.0;
+    stab.update({0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, false, 1.0);
+
+    Pose2D prev{0.0, 0.0, 0.0};
+    double max_tick_step_excess = 0.0;
+    double sq_err_sum = 0.0;
+    int count = 0;
+    for (int i = 1; i <= 360; ++i)  // 4.0 s at 90 Hz
+    {
+        const double t = 1.0 + i * dt;
+        const double mid_yaw = true_yaw + 0.5 * wz * dt;
+        true_x += vx * std::cos(mid_yaw) * dt;
+        true_y += vx * std::sin(mid_yaw) * dt;
+        true_yaw = wrapAnglePi(true_yaw + wz * dt);
+
+        // Alternating +/-4.5 mm discrete 10 Hz SLAM step jumps (every 9 ticks)
+        const double jump = ((i / 9) % 2 == 0) ? 0.0045 : -0.0045;
+        const Pose2D raw{true_x + jump, true_y - 0.8 * jump, true_yaw};
+        const Twist2D twist{vx, 0.0, wz};
+
+        const auto cur = stab.update(raw, twist, false, t);
+        const double step = std::hypot(cur.x - prev.x, cur.y - prev.y);
+        const double true_step = vx * dt;
+        max_tick_step_excess = std::max(max_tick_step_excess, std::abs(step - true_step));
+        if (i >= 45)  // after initial 0.5 s transient
+        {
+            const double err = std::hypot(cur.x - true_x, cur.y - true_y);
+            sq_err_sum += err * err;
+            ++count;
+        }
+        prev = cur;
+    }
+
+    const double rms_err = std::sqrt(sq_err_sum / std::max(1, count));
+    // Raw 10 Hz jump is 9.0 mm peak-to-peak; complementary filter must keep excess step < 0.3 mm
+    // and RMS tracking error vs true motion < 1.0 mm (zero lag!).
+    EXPECT_LT(max_tick_step_excess, 0.0003);
+    EXPECT_LT(rms_err, 0.0010);
+}
+
+TEST(PoseStabilizerTest, ComplementaryFilterCorrectsWheelScaleDriftSmoothly)
+{
+    PoseStabilizer stab;
+    const double dt = 1.0 / 90.0;
+    const double true_vx = 0.15;
+    const double biased_vx = 0.135;  // 10% wheel scale underestimate
+    double true_x = 0.0;
+    stab.update({0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, false, 1.0);
+
+    Pose2D cur{0.0, 0.0, 0.0};
+    for (int i = 1; i <= 450; ++i)  // 5.0 s -> 0.75 m traveled
+    {
+        true_x += true_vx * dt;
+        cur = stab.update({true_x, 0.0, 0.0}, {biased_vx, 0.0, 0.0}, false, 1.0 + i * dt);
+    }
+    // Steady-state lag from 10% velocity bias is (0.015 m/s * 0.35 s) = ~5.25 mm,
+    // and once stopped (remaining at true_x) it converges cleanly without jumping.
+    EXPECT_NEAR(cur.x, true_x, 0.007);
 }
 
 }  // namespace

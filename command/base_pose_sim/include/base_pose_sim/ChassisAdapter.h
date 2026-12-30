@@ -144,20 +144,26 @@ private:
     Pose2D origin_{};
 };
 
-// Continuous deadzone (play operator) + smooth idle/moving low-pass filter for TF pose.
-// Eliminates stationary localization jitter without introducing any step jump when
-// crossing the deadzone boundary or transitioning between idle and motion.
+// Continuous deadzone (play operator) + complementary twist-predicted low-pass filter for TF pose.
+// - While stationary: deadzone holds TF rock-still under +/-7..8 mm 10 Hz LiDAR SLAM jumps.
+// - While moving: integrates smooth wheel-encoder twist for zero-lag physical motion and
+//   applies slow complementary pose correction (move_tau_sec ~ 0.35 s) to reject 10 Hz
+//   SLAM step jumps by >20x while eliminating long-term wheel odometry drift.
 class PoseStabilizer
 {
 public:
     struct Params
     {
         bool enabled{true};
+        bool use_twist_prediction{true};
         double idle_deadband_xy{0.010};    // [m] covers W2-019 +/-7.1 mm peak-to-peak jitter
         double idle_deadband_yaw{0.015};   // [rad] (~0.86 deg)
         double deadband_blend_sec{0.25};   // [s] smooth idle <-> moving deadband ramp
-        double idle_tau_sec{0.30};         // [s] slow pull on excess beyond idle deadband
-        double move_tau_sec{0.015};        // [s] light 90 Hz jitter filter with minimal motion lag
+        double idle_tau_sec{0.35};         // [s] slow pull on excess beyond idle deadband
+        double move_tau_sec{0.35};         // [s] complementary SLAM correction tau while moving
+        double large_error_xy{0.20};       // [m] fast-pull threshold for SLAM relocalization
+        double large_error_yaw{0.35};      // [rad] fast-pull yaw threshold
+        double large_error_tau_sec{0.05};  // [s] catch-up tau when error exceeds threshold
     };
 
     PoseStabilizer() = default;
@@ -182,6 +188,11 @@ public:
     }
 
     Pose2D update(const Pose2D& raw, bool stationary, double now_sec)
+    {
+        return update(raw, Twist2D{}, stationary, now_sec);
+    }
+
+    Pose2D update(const Pose2D& raw, const Twist2D& twist, bool stationary, double now_sec)
     {
         if (!initialized_)
         {
@@ -212,28 +223,51 @@ public:
             blend_ = target_blend;
         }
 
+        // High-frequency physical motion prediction from clean wheel-encoder twist.
+        if (!stationary && params_.use_twist_prediction && dt > 0.0)
+        {
+            const double dyaw = twist.wz * dt;
+            const double mid_yaw = pub_.yaw + 0.5 * dyaw;
+            const double c = std::cos(mid_yaw);
+            const double s = std::sin(mid_yaw);
+            pub_.x += (twist.vx * c - twist.vy * s) * dt;
+            pub_.y += (twist.vx * s + twist.vy * c) * dt;
+            pub_.yaw = wrapAnglePi(pub_.yaw + dyaw);
+        }
+
         const double r_xy = std::max(0.0, params_.idle_deadband_xy) * blend_;
         const double r_yaw = std::max(0.0, params_.idle_deadband_yaw) * blend_;
-        const double tau =
+        const double base_tau =
             std::max(0.0, params_.move_tau_sec + (params_.idle_tau_sec - params_.move_tau_sec) * blend_);
-        const double alpha = (tau > 1e-6 && dt > 0.0) ? (1.0 - std::exp(-dt / tau)) : (dt > 0.0 ? 1.0 : 0.0);
 
         const double ex = raw.x - pub_.x;
         const double ey = raw.y - pub_.y;
         const double dist = std::hypot(ex, ey);
+        const double xy_tau =
+            (params_.large_error_xy > 0.0 && dist > params_.large_error_xy)
+                ? std::min(base_tau, std::max(0.0, params_.large_error_tau_sec))
+                : base_tau;
+        const double alpha_xy =
+            (xy_tau > 1e-6 && dt > 0.0) ? (1.0 - std::exp(-dt / xy_tau)) : (dt > 0.0 ? 1.0 : 0.0);
         if (dist > r_xy && dist > 1e-12)
         {
             const double excess_ratio = (dist - r_xy) / dist;
-            pub_.x += alpha * excess_ratio * ex;
-            pub_.y += alpha * excess_ratio * ey;
+            pub_.x += alpha_xy * excess_ratio * ex;
+            pub_.y += alpha_xy * excess_ratio * ey;
         }
 
         const double eyaw = wrapAnglePi(raw.yaw - pub_.yaw);
         const double abs_yaw = std::abs(eyaw);
+        const double yaw_tau =
+            (params_.large_error_yaw > 0.0 && abs_yaw > params_.large_error_yaw)
+                ? std::min(base_tau, std::max(0.0, params_.large_error_tau_sec))
+                : base_tau;
+        const double alpha_yaw =
+            (yaw_tau > 1e-6 && dt > 0.0) ? (1.0 - std::exp(-dt / yaw_tau)) : (dt > 0.0 ? 1.0 : 0.0);
         if (abs_yaw > r_yaw)
         {
             const double excess_yaw = std::copysign(abs_yaw - r_yaw, eyaw);
-            pub_.yaw = wrapAnglePi(pub_.yaw + alpha * excess_yaw);
+            pub_.yaw = wrapAnglePi(pub_.yaw + alpha_yaw * excess_yaw);
         }
 
         return pub_;
@@ -547,7 +581,33 @@ public:
 
                 if (keep_latch)
                 {
-                    target = align_cmd_;
+                    // Preserve exact latched ICR / 4-corner wheel azimuths (uniform scaling keeps
+                    // atan2(wy, wx) invariant), while allowing magnitude to grow with target so a
+                    // small initial sub-breakaway command (e.g. 0.031 < 0.042 m/s) can never deadlock.
+                    if (latch_lin > 1e-6 && tgt_lin > 1e-6)
+                    {
+                        const double scale = tgt_lin / latch_lin;
+                        target.vx = align_cmd_.vx * scale;
+                        target.vy = align_cmd_.vy * scale;
+                        target.wz = align_cmd_.wz * scale;
+                        if (params_.max_yaw_rate > 0.0 && std::abs(target.wz) > params_.max_yaw_rate)
+                        {
+                            const double yaw_cap_scale = params_.max_yaw_rate / std::abs(target.wz);
+                            target.vx *= yaw_cap_scale;
+                            target.vy *= yaw_cap_scale;
+                            target.wz *= yaw_cap_scale;
+                        }
+                    }
+                    else if (latch_lin <= 1e-6 && std::abs(align_cmd_.wz) > 1e-6 && std::abs(target.wz) > 1e-6)
+                    {
+                        target.vx = 0.0;
+                        target.vy = 0.0;
+                        target.wz = std::copysign(std::abs(target.wz), align_cmd_.wz);
+                    }
+                    else
+                    {
+                        target = align_cmd_;
+                    }
                 }
                 else
                 {

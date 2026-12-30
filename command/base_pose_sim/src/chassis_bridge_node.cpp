@@ -65,11 +65,12 @@ public:
 
         PoseStabilizer::Params stab_params;
         stab_params.enabled = declare_parameter<bool>("tf_stabilizer_enabled", true);
+        stab_params.use_twist_prediction = declare_parameter<bool>("tf_use_twist_prediction", true);
         stab_params.idle_deadband_xy = declare_parameter<double>("tf_idle_deadband_xy", 0.010);
         stab_params.idle_deadband_yaw = declare_parameter<double>("tf_idle_deadband_yaw", 0.015);
         stab_params.deadband_blend_sec = declare_parameter<double>("tf_deadband_blend_sec", 0.25);
-        stab_params.idle_tau_sec = declare_parameter<double>("tf_idle_tau_sec", 0.30);
-        stab_params.move_tau_sec = declare_parameter<double>("tf_move_tau_sec", 0.015);
+        stab_params.idle_tau_sec = declare_parameter<double>("tf_idle_tau_sec", 0.35);
+        stab_params.move_tau_sec = declare_parameter<double>("tf_move_tau_sec", 0.35);
         pose_stabilizer_.configure(stab_params);
 
         VelocityConditioner::Params cond_params;
@@ -248,11 +249,13 @@ private:
             publishStatus("ok");
         }
 
-        const bool stationary =
+        // Use measured wheel twist (not command_active_) for TF pose stationary gating so
+        // standstill START_ALIGN steering does not drop the idle deadband before wheels roll.
+        const bool pose_stationary =
             norm->twist.linearNorm() < stationary_linear_threshold_ &&
-            std::abs(norm->twist.wz) < stationary_angular_threshold_ &&
-            !command_active_;
-        const Pose2D stabilized_pose = pose_stabilizer_.update(norm->pose, stationary, recv_sec);
+            std::abs(norm->twist.wz) < stationary_angular_threshold_;
+        const Pose2D stabilized_pose =
+            pose_stabilizer_.update(norm->pose, norm->twist, pose_stationary, recv_sec);
 
         const rclcpp::Time tf_stamp =
             (msg->header.stamp.sec == 0 && msg->header.stamp.nanosec == 0)
