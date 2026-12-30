@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <vector>
 
 #include "base_pose_sim/ChassisAdapter.h"
 
@@ -131,15 +132,50 @@ TEST(VelocityConditionerTest, YawLeadClampIgnoresOppositeSignFloorScrubbingKick)
     // Ramp up negative yaw command while stationary, then inject opposite-sign +0.086 rad/s
     // floor-scrubbing kick observed on W2-019 during tangential in-place START_ALIGN.
     VelocityConditioner::Output out;
-    for (int i = 0; i < 15; ++i)
+    for (int i = 0; i < 30; ++i)
     {
         out = cond.step({0.0, 0.0, -0.25}, true, {0.0, 0.0, 0.0}, true, 1.00 + i * 0.02);
     }
-    EXPECT_NEAR(out.cmd.wz, -0.10, 1e-3);
+    EXPECT_NEAR(out.cmd.wz, -0.18, 1e-3);
 
-    const auto kicked = cond.step({0.0, 0.0, -0.25}, true, {0.0, 0.0, +0.086}, true, 1.32);
-    // Must NOT choke down to (+0.086 - 0.10 = -0.014); must stay steady at -0.10 rad/s!
-    EXPECT_NEAR(kicked.cmd.wz, -0.10, 1e-3);
+    const auto kicked = cond.step({0.0, 0.0, -0.25}, true, {0.0, 0.0, +0.086}, true, 1.62);
+    // Must NOT choke down to (+0.086 - 0.18 = -0.094); must stay steady at -0.18 rad/s!
+    EXPECT_NEAR(kicked.cmd.wz, -0.18, 1e-3);
+
+    // Mid-motion friction dip (od_wz briefly drops to -0.026 while commanding -0.16) must NOT choke cmd_wz.
+    const auto dipped = cond.step({0.0, 0.0, -0.16}, true, {0.0, 0.0, -0.026}, true, 1.64);
+    EXPECT_NEAR(dipped.cmd.wz, -0.16, 1e-3);
+}
+
+TEST(VelocityConditionerTest, SpinDominantSuppressesLinearDeadbandChatter)
+{
+    VelocityConditioner cond;
+    const Twist2D spinning{0.0, 0.0, -0.15};
+
+    // During in-place rotation, small XY drift commands (0.03..0.075 m/s) must be suppressed
+    // so 4 swerve wheels stay smoothly on the tangent circle without 0 <-> 0.07 m/s chatter.
+    for (int i = 0; i < 20; ++i)
+    {
+        const double vx = (i % 2 == 0) ? 0.035 : 0.075;
+        const auto o = cond.step({vx, 0.02, -0.16}, true, spinning, true, 1.00 + i * 0.02);
+        EXPECT_NEAR(o.cmd.vx, 0.0, 1e-9);
+        EXPECT_NEAR(o.cmd.vy, 0.0, 1e-9);
+        EXPECT_LT(o.cmd.wz, 0.0);
+    }
+
+    // Genuine strong linear demand (>= 0.085 m/s) activates smoothly and stays active down to 0.045 m/s.
+    const auto enter = cond.step({0.12, 0.0, -0.16}, true, spinning, true, 1.42);
+    EXPECT_GT(enter.cmd.vx, 0.0);
+    const auto hold = cond.step({0.06, 0.0, -0.16}, true, {0.06, 0.0, -0.15}, true, 1.44);
+    EXPECT_GT(hold.cmd.vx, 0.0);
+    // Dropping below exit deadband (0.045 m/s) returns cleanly to pure spin.
+    VelocityConditioner::Output exited;
+    for (int i = 1; i <= 10; ++i)
+    {
+        exited = cond.step({0.035, 0.0, -0.16}, true, {0.02, 0.0, -0.15}, true, 1.44 + i * 0.02);
+    }
+    EXPECT_NEAR(exited.cmd.vx, 0.0, 1e-9);
+    EXPECT_NEAR(exited.cmd.vy, 0.0, 1e-9);
 }
 
 TEST(VelocityConditionerTest, ReverseMinorAxisNoiseSnappedToZero)
@@ -294,7 +330,10 @@ TEST(PoseStabilizerTest, ComplementaryFilterRejects10HzSlamJumpsWhileTrackingMot
         const auto cur = stab.update(raw, twist, false, t);
         const double step = std::hypot(cur.x - prev.x, cur.y - prev.y);
         const double true_step = vx * dt;
-        max_tick_step_excess = std::max(max_tick_step_excess, std::abs(step - true_step));
+        if (i >= 25)  // after initial ~0.25 s twist-LPF spin-up from zero
+        {
+            max_tick_step_excess = std::max(max_tick_step_excess, std::abs(step - true_step));
+        }
         if (i >= 45)  // after initial 0.5 s transient
         {
             const double err = std::hypot(cur.x - true_x, cur.y - true_y);
@@ -306,9 +345,56 @@ TEST(PoseStabilizerTest, ComplementaryFilterRejects10HzSlamJumpsWhileTrackingMot
 
     const double rms_err = std::sqrt(sq_err_sum / std::max(1, count));
     // Raw 10 Hz jump is 9.0 mm peak-to-peak; complementary filter must keep excess step < 0.3 mm
-    // and RMS tracking error vs true motion < 1.0 mm (zero lag!).
+    // and RMS tracking error vs true motion < 1.5 mm.
     EXPECT_LT(max_tick_step_excess, 0.0003);
-    EXPECT_LT(rms_err, 0.0010);
+    EXPECT_LT(rms_err, 0.0015);
+}
+
+TEST(PoseStabilizerTest, TwistLpfSuppresses10HzChassisVelocityRipple)
+{
+    PoseStabilizer::Params p_raw;
+    p_raw.twist_lpf_tau_sec = 0.0;
+    PoseStabilizer stab_raw(p_raw);
+    PoseStabilizer stab_lpf;  // default twist_lpf_tau_sec = 0.038 s
+
+    const double dt = 0.01;  // 100 Hz onTfTick
+    const double mean_wz = 0.09;
+    const double ripple_amp = 0.10;
+    const double ripple_hz = 10.5;
+    double true_yaw = 0.0;
+    stab_raw.update({0.0, 0.0, 0.0}, {0.0, 0.0, mean_wz}, false, 0.0);
+    stab_lpf.update({0.0, 0.0, 0.0}, {0.0, 0.0, mean_wz}, false, 0.0);
+
+    std::vector<double> yaw_raw{0.0};
+    std::vector<double> yaw_lpf{0.0};
+    for (int i = 1; i <= 300; ++i)
+    {
+        const double t = i * dt;
+        const double wz_meas = mean_wz + ripple_amp * std::sin(2.0 * M_PI * ripple_hz * t);
+        true_yaw = wrapAnglePi(true_yaw + wz_meas * dt);
+        yaw_raw.push_back(stab_raw.update({0.0, 0.0, true_yaw}, {0.0, 0.0, wz_meas}, false, t).yaw);
+        yaw_lpf.push_back(stab_lpf.update({0.0, 0.0, true_yaw}, {0.0, 0.0, wz_meas}, false, t).yaw);
+    }
+
+    auto calc_acc_rms = [&](const std::vector<double>& y) {
+        double sum_sq = 0.0;
+        int n = 0;
+        for (size_t i = 50; i + 2 < y.size(); ++i)
+        {
+            const double v1 = wrapAnglePi(y[i] - y[i - 1]) / dt;
+            const double v2 = wrapAnglePi(y[i + 1] - y[i]) / dt;
+            const double a = (v2 - v1) / dt;
+            sum_sq += a * a;
+            ++n;
+        }
+        return std::sqrt(sum_sq / std::max(1, n));
+    };
+
+    const double acc_raw = calc_acc_rms(yaw_raw);
+    const double acc_lpf = calc_acc_rms(yaw_lpf);
+    // Twist LPF must cut 10.5 Hz angular acceleration by > 55% while staying within 0.3 deg of true_yaw
+    EXPECT_LT(acc_lpf, 0.45 * acc_raw);
+    EXPECT_NEAR(wrapAnglePi(yaw_lpf.back() - true_yaw), 0.0, 0.005);
 }
 
 TEST(PoseStabilizerTest, ComplementaryFilterCorrectsWheelScaleDriftSmoothly)

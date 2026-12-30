@@ -72,6 +72,7 @@ public:
         stab_params.deadband_blend_sec = declare_parameter<double>("tf_deadband_blend_sec", 0.25);
         stab_params.idle_tau_sec = declare_parameter<double>("tf_idle_tau_sec", 0.35);
         stab_params.move_tau_sec = declare_parameter<double>("tf_move_tau_sec", 0.35);
+        stab_params.twist_lpf_tau_sec = declare_parameter<double>("tf_twist_lpf_tau_sec", 0.038);
         pose_stabilizer_.configure(stab_params);
 
         VelocityConditioner::Params cond_params;
@@ -82,11 +83,15 @@ public:
         cond_params.max_yaw_accel = declare_parameter<double>("max_yaw_accel", 0.40);
         cond_params.max_yaw_decel = declare_parameter<double>("max_yaw_decel", 1.20);
         cond_params.max_linear_lead = declare_parameter<double>("max_linear_lead", 0.09);
-        cond_params.max_yaw_lead = declare_parameter<double>("max_yaw_lead", 0.10);
+        cond_params.max_yaw_lead = declare_parameter<double>("max_yaw_lead", 0.18);
         cond_params.minor_linear_deadband = declare_parameter<double>("minor_linear_deadband", 0.012);
         cond_params.minor_yaw_deadband = declare_parameter<double>("minor_yaw_deadband", 0.025);
         cond_params.stop_linear_deadband = declare_parameter<double>("stop_linear_deadband", 0.028);
         cond_params.stop_yaw_deadband = declare_parameter<double>("stop_yaw_deadband", 0.045);
+        cond_params.spin_linear_enter_deadband =
+            declare_parameter<double>("spin_linear_enter_deadband", 0.085);
+        cond_params.spin_linear_exit_deadband =
+            declare_parameter<double>("spin_linear_exit_deadband", 0.045);
         cond_params.stationary_linear_threshold =
             declare_parameter<double>("stationary_linear_threshold", 0.015);
         cond_params.stationary_angular_threshold =

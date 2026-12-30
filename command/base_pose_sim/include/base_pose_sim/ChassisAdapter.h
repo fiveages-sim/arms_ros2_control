@@ -161,6 +161,7 @@ public:
         double deadband_blend_sec{0.25};   // [s] smooth idle <-> moving deadband ramp
         double idle_tau_sec{0.35};         // [s] slow pull on excess beyond idle deadband
         double move_tau_sec{0.35};         // [s] complementary SLAM correction tau while moving
+        double twist_lpf_tau_sec{0.038};   // [s] light LPF on odom twist (rejects 10.5 Hz W2-019 wz ripple)
         double large_error_xy{0.20};       // [m] fast-pull threshold for SLAM relocalization
         double large_error_yaw{0.35};      // [rad] fast-pull yaw threshold
         double large_error_tau_sec{0.05};  // [s] catch-up tau when error exceeds threshold
@@ -178,6 +179,7 @@ public:
     {
         initialized_ = false;
         pub_ = {};
+        filtered_twist_ = {};
         blend_ = 1.0;
         last_time_sec_ = 0.0;
     }
@@ -197,6 +199,7 @@ public:
         if (!initialized_)
         {
             pub_ = raw;
+            filtered_twist_ = stationary ? Twist2D{} : twist;
             blend_ = stationary ? 1.0 : 0.0;
             last_time_sec_ = now_sec;
             initialized_ = true;
@@ -223,15 +226,33 @@ public:
             blend_ = target_blend;
         }
 
-        // High-frequency physical motion prediction from clean wheel-encoder twist.
+        // Light low-pass filter on wheel-encoder twist suppresses W2-019's 10.5 Hz low-speed
+        // wz oscillation (~3.5 rad/s^2 arm buzz) while preserving smooth physical motion tracking.
+        if (stationary)
+        {
+            filtered_twist_ = {};
+        }
+        else if (params_.twist_lpf_tau_sec > 1e-6 && dt > 0.0)
+        {
+            const double alpha_tw = 1.0 - std::exp(-dt / params_.twist_lpf_tau_sec);
+            filtered_twist_.vx += alpha_tw * (twist.vx - filtered_twist_.vx);
+            filtered_twist_.vy += alpha_tw * (twist.vy - filtered_twist_.vy);
+            filtered_twist_.wz += alpha_tw * (twist.wz - filtered_twist_.wz);
+        }
+        else if (dt > 0.0)
+        {
+            filtered_twist_ = twist;
+        }
+
+        // High-frequency physical motion prediction from filtered wheel-encoder twist.
         if (!stationary && params_.use_twist_prediction && dt > 0.0)
         {
-            const double dyaw = twist.wz * dt;
+            const double dyaw = filtered_twist_.wz * dt;
             const double mid_yaw = pub_.yaw + 0.5 * dyaw;
             const double c = std::cos(mid_yaw);
             const double s = std::sin(mid_yaw);
-            pub_.x += (twist.vx * c - twist.vy * s) * dt;
-            pub_.y += (twist.vx * s + twist.vy * c) * dt;
+            pub_.x += (filtered_twist_.vx * c - filtered_twist_.vy * s) * dt;
+            pub_.y += (filtered_twist_.vx * s + filtered_twist_.vy * c) * dt;
             pub_.yaw = wrapAnglePi(pub_.yaw + dyaw);
         }
 
@@ -277,6 +298,7 @@ private:
     Params params_{};
     bool initialized_{false};
     Pose2D pub_{};
+    Twist2D filtered_twist_{};
     double blend_{1.0};
     double last_time_sec_{0.0};
 };
@@ -401,15 +423,20 @@ public:
         double max_decel{1.20};
         double max_yaw_accel{0.40};
         double max_yaw_decel{1.20};
-        // Anti-windup velocity-lead clamp above measured speed (suppresses +54%..+70% step overshoot).
+        // Anti-windup velocity-lead clamp above measured speed (suppresses +54%..+70% step overshoot
+        // without choking steady yaw during mid-motion floor friction dips).
         double max_linear_lead{0.09};
-        double max_yaw_lead{0.10};
+        double max_yaw_lead{0.18};
         // Orthogonal minor-axis clamp (prevents reverse -vx +/-pi atan2 steering hunting).
         double minor_linear_deadband{0.012};
         double minor_yaw_deadband{0.025};
         // Drop sub-breakaway tail commands (measured static breakaway ~0.045 m/s).
         double stop_linear_deadband{0.028};
         double stop_yaw_deadband{0.045};
+        // Suppress small XY drift pulses during in-place rotation so 4 swerve wheels stay
+        // smoothly aligned on the tangent circle instead of chattering 0 <-> 0.08 m/s.
+        double spin_linear_enter_deadband{0.085};
+        double spin_linear_exit_deadband{0.045};
         // Standstill alignment latch (keeps direction steady for linkhou START_ALIGN 0.003 rad gate).
         double stationary_linear_threshold{0.015};
         double stationary_angular_threshold{0.025};
@@ -440,6 +467,7 @@ public:
         last_cmd_ = {};
         align_latched_ = false;
         align_cmd_ = {};
+        spin_linear_active_ = false;
         has_last_time_ = false;
         last_time_sec_ = 0.0;
         has_nonzero_time_ = false;
@@ -451,6 +479,7 @@ public:
         fault_latched_ = true;
         fault_reason_ = reason;
         align_latched_ = false;
+        spin_linear_active_ = false;
     }
 
     void clearFault()
@@ -458,6 +487,7 @@ public:
         fault_latched_ = false;
         fault_reason_.clear();
         align_latched_ = false;
+        spin_linear_active_ = false;
     }
 
     [[nodiscard]] bool faultLatched() const
@@ -488,6 +518,7 @@ public:
         if (fault_latched_ || !odom_fresh)
         {
             align_latched_ = false;
+            spin_linear_active_ = false;
             last_cmd_ = {};
             const bool publish_zero =
                 has_nonzero_time_ && (now_sec - last_nonzero_sec_ <= params_.zero_burst_duration);
@@ -545,6 +576,42 @@ public:
             if (std::abs(target.wz) < params_.stop_yaw_deadband && target.linearNorm() <= 1e-9)
             {
                 target.wz = 0.0;
+            }
+        }
+
+        // 3b. Hysteresis gate on small linear drift while actively rotating in place so
+        // 4 swerve modules do not repeatedly steer 20-40 deg off tangent and cause yaw surges.
+        {
+            const bool spin_dominant = std::abs(target.wz) >= params_.stop_yaw_deadband;
+            const double cur_lin = target.linearNorm();
+            if (!spin_dominant)
+            {
+                spin_linear_active_ = (cur_lin >= params_.stop_linear_deadband);
+            }
+            else
+            {
+                const double enter_th =
+                    std::max(params_.stop_linear_deadband, params_.spin_linear_enter_deadband);
+                const double exit_th =
+                    std::clamp(params_.spin_linear_exit_deadband, params_.stop_linear_deadband, enter_th);
+                if (!spin_linear_active_)
+                {
+                    if (cur_lin >= enter_th)
+                    {
+                        spin_linear_active_ = true;
+                    }
+                    else
+                    {
+                        target.vx = 0.0;
+                        target.vy = 0.0;
+                    }
+                }
+                else if (cur_lin < exit_th)
+                {
+                    spin_linear_active_ = false;
+                    target.vx = 0.0;
+                    target.vy = 0.0;
+                }
             }
         }
 
@@ -734,6 +801,7 @@ private:
     Twist2D last_cmd_{};
     bool align_latched_{false};
     Twist2D align_cmd_{};
+    bool spin_linear_active_{false};
     bool has_last_time_{false};
     double last_time_sec_{0.0};
     bool has_nonzero_time_{false};
