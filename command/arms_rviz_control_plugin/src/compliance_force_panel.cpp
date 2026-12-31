@@ -801,9 +801,10 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
 
         align_enable_cb_ = new QCheckBox("曲面贴合", group);
         align_enable_cb_->setToolTip(
-            "compliance_align_enable：唯一选中的平移力控轴作为贴合法向。\n"
-            "选 Z 时只绕 X/Y 修正姿态，由旋转位控轴(S=0)跟踪。\n"
-            "未选或选择多个平移力控轴时暂停贴合；失去接触后自动回中。");
+            "compliance_align_enable：启用曲面贴合目标姿态偏置。\n"
+            "贴合方式由下方下拉框选择：法向合力估计或力矩积分。\n"
+            "由旋转位控轴(S=0)跟踪；未选或选择多个平移力控轴时暂停。\n"
+            "关闭贴合/切换任务轴系/重进会话时清零偏置。");
 
         align_max_spin_ = new QDoubleSpinBox(group);
         align_max_spin_->setDecimals(1);
@@ -825,7 +826,17 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         align_release_spin_->setMinimumWidth(
             minTextWidth(monoUiFont(), QString::fromUtf8("10.00 1/s"), 44));
         align_release_spin_->setToolTip(
-            "compliance_align_release：失去接触或力矩消失后偏置的回中速率（默认 1.0）。");
+            "compliance_align_release：力矩积分模式下失接触回中速率 [1/s]；法向合力模式忽略。");
+
+        align_method_combo_ = new QComboBox(group);
+        align_method_combo_->addItem("法向合力估计", "force_normal");
+        align_method_combo_->addItem("力矩积分", "torque_admittance");
+        align_method_combo_->setMinimumWidth(
+            minTextWidth(monoUiFont(), QString::fromUtf8("力矩积分"), 100));
+        align_method_combo_->setToolTip(
+            "compliance_align_method：选择贴合外环控制方式。\n"
+            "法向合力估计：用接触合力/曲面法向作为参考，纯姿态跟踪，不积分力矩。\n"
+            "力矩积分：旧版腕部力矩误差导纳积分，有旋转柔顺和失接触回中。");
 
         align_left_label_ = new QLabel("—", group);
         align_right_label_ = new QLabel("—", group);
@@ -840,15 +851,17 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         align_grid->addWidget(align_max_spin_, 0, 3);
         align_grid->addWidget(new QLabel("回中速率", group), 0, 4);
         align_grid->addWidget(align_release_spin_, 0, 5);
-        align_grid->addWidget(new QLabel("左臂偏置", group), 1, 0);
-        align_grid->addWidget(align_left_label_, 1, 1);
-        align_grid->addWidget(new QLabel("右臂偏置", group), 1, 2);
-        align_grid->addWidget(align_right_label_, 1, 3);
+        align_grid->addWidget(new QLabel("贴合方式", group), 1, 0);
+        align_grid->addWidget(align_method_combo_, 1, 1, 1, 5);
+        align_grid->addWidget(new QLabel("左臂偏置", group), 2, 0);
+        align_grid->addWidget(align_left_label_, 2, 1);
+        align_grid->addWidget(new QLabel("右臂偏置", group), 2, 2);
+        align_grid->addWidget(align_right_label_, 2, 3);
 
         align_hint_label_ = new QLabel(group);
         align_hint_label_->setWordWrap(true);
         align_hint_label_->hide();
-        align_grid->addWidget(align_hint_label_, 2, 0, 1, 6);
+        align_grid->addWidget(align_hint_label_, 3, 0, 1, 6);
 
         group_layout->addLayout(align_grid);
 
@@ -858,6 +871,21 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 this, &ComplianceForcePanel::onUserEdited);
         connect(align_release_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
                 this, &ComplianceForcePanel::onUserEdited);
+        const auto updateAlignMethodUi = [this]() {
+            const bool torque = align_method_combo_ &&
+                align_method_combo_->currentData().toString() == "torque_admittance";
+            if (!align_release_spin_) return;
+            align_release_spin_->setEnabled(torque);
+            align_release_spin_->setToolTip(torque
+                ? "compliance_align_release：力矩积分模式下失接触回中速率 [1/s]"
+                : "compliance_align_release：仅力矩积分模式使用；法向合力模式失接触时保持偏置");
+        };
+        connect(align_method_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this, updateAlignMethodUi](int) {
+                    updateAlignMethodUi();
+                    onUserEdited();
+                });
+        updateAlignMethodUi();
 
         auto* btn_row = new QHBoxLayout();
         btn_row->setSpacing(10);
@@ -1664,11 +1692,15 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             label->setStyleSheet(saturated
                 ? "QLabel { color: #C62828; font-weight: bold; }"
                 : "QLabel { color: #2E7D32; font-weight: bold; }");
-            label->setToolTip(QString("轴角向量 [%1 %2 %3] rad，模长 = 当前让位角%4")
+            const bool torque = msg.align_method == "torque_admittance";
+            label->setToolTip(QString("轴角向量 [%1 %2 %3] rad，模长 = 当前让位角%4\n方式：%5")
                 .arg(bias[0], 0, 'f', 4).arg(bias[1], 0, 'f', 4).arg(bias[2], 0, 'f', 4)
                 .arg(saturated
-                    ? "\n已达偏置上限：环境一直在推，贴合不到位（考虑弹性层或把 TCP 标到接触面中心）"
-                    : ""));
+                    ? (torque
+                        ? "\n已达偏置上限：力矩积分偏置达到上限（可增大 compliance_align_max）"
+                        : "\n已达偏置上限：法向偏差超过可纠正角（必要时增大 compliance_align_max）")
+                    : "")
+                .arg(torque ? "力矩积分" : "法向合力估计"));
         };
         paint(align_left_label_, msg.align_bias_left);
         paint(align_right_label_, msg.align_bias_right);
@@ -1761,7 +1793,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         (void)param_client_->get_parameters(
             {"left_ee_frame", "right_ee_frame", "compliance_teleop_base_frame",
              "compliance_task_frame_left", "compliance_task_frame_right",
-             "compliance_task_quat_left", "compliance_task_quat_right"},
+             "compliance_task_quat_left", "compliance_task_quat_right",
+             "compliance_align_method"},
             [this](std::shared_future<std::vector<rclcpp::Parameter>> future)
             {
                 std::string left_ee = "ee";
@@ -1769,6 +1802,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 std::string base_frame = "base_link";
                 std::string task_left_cfg;
                 std::string task_right_cfg;
+                std::string align_method_cfg = "force_normal";
                 std::vector<double> task_quat_left{0.0, 0.0, 0.0, 1.0};
                 std::vector<double> task_quat_right{0.0, 0.0, 0.0, 1.0};
                 try
@@ -1798,6 +1832,9 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                                  param.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY &&
                                  param.as_double_array().size() == 4)
                             task_quat_right = param.as_double_array();
+                        else if (param.get_name() == "compliance_align_method" &&
+                                 param.get_type() == rclcpp::ParameterType::PARAMETER_STRING)
+                            align_method_cfg = param.as_string();
                     }
                 }
                 catch (const std::exception&)
@@ -1808,7 +1845,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                 QMetaObject::invokeMethod(
                     this,
                     [this, base_frame, left_ee, right_ee,
-                     task_left_cfg, task_right_cfg, task_quat_left, task_quat_right]()
+                     task_left_cfg, task_right_cfg, task_quat_left, task_quat_right,
+                     align_method_cfg]()
                     {
                         if (task_base_frame_ != base_frame) task_frame_options_.clear();
                         task_base_frame_ = base_frame;
@@ -1816,6 +1854,24 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                         task_right_ee_frame_ = right_ee;
                         if (!ui_dirty_)
                         {
+                            if (align_method_combo_)
+                            {
+                                QSignalBlocker b_method(align_method_combo_);
+                                int method_index = align_method_combo_->findData(
+                                    QString::fromStdString(align_method_cfg.empty()
+                                                               ? "force_normal" : align_method_cfg));
+                                if (method_index < 0) method_index = 0;
+                                align_method_combo_->setCurrentIndex(method_index);
+                                const bool torque = align_method_combo_->currentData()
+                                    .toString() == "torque_admittance";
+                                if (align_release_spin_)
+                                {
+                                    align_release_spin_->setEnabled(torque);
+                                    align_release_spin_->setToolTip(torque
+                                        ? "compliance_align_release：力矩积分模式下失接触回中速率 [1/s]"
+                                        : "compliance_align_release：仅力矩积分模式使用；法向合力模式失接触时保持偏置");
+                                }
+                            }
                             selectTaskFrame(0, task_left_cfg);
                             selectTaskFrame(1, task_right_cfg);
                             const auto set_quat = [](std::array<QDoubleSpinBox*, 4>& spins,
@@ -1858,9 +1914,23 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             QSignalBlocker b1(align_enable_cb_);
             QSignalBlocker b2(align_max_spin_);
             QSignalBlocker b3(align_release_spin_);
+            QSignalBlocker b4(align_method_combo_);
             align_enable_cb_->setChecked(msg.align_enabled);
             align_max_spin_->setValue(msg.align_max * kRadToDeg);
             align_release_spin_->setValue(msg.align_release);
+            if (align_method_combo_)
+            {
+                int method_index = align_method_combo_->findData(
+                    QString::fromStdString(msg.align_method.empty()
+                                               ? "force_normal" : msg.align_method));
+                if (method_index < 0) method_index = 0;
+                align_method_combo_->setCurrentIndex(method_index);
+            }
+            const bool torque = msg.align_method == "torque_admittance";
+            align_release_spin_->setEnabled(torque);
+            align_release_spin_->setToolTip(torque
+                ? "compliance_align_release：力矩积分模式下失接触回中速率 [1/s]"
+                : "compliance_align_release：仅力矩积分模式使用；法向合力模式失接触时保持偏置");
             for (int s = 0; s < 2; ++s)
             {
                 selectTaskFrame(s, msg.task_frame[s]);
@@ -1908,6 +1978,9 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
         const bool align_enabled = align_enable_cb_->isChecked();
         const double align_max_deg = align_max_spin_->value();
         const double align_release = align_release_spin_->value();
+        const std::string align_method = align_method_combo_
+            ? align_method_combo_->currentData().toString().toStdString()
+            : std::string("force_normal");
         const auto task_frame_left = task_frame_combo_[0]->currentData().toString().toStdString();
         const auto task_frame_right = task_frame_combo_[1]->currentData().toString().toStdString();
         std::vector<double> task_quat_left{0.0, 0.0, 0.0, 1.0};
@@ -1931,6 +2004,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             rclcpp::Parameter("compliance_task_quat_left", task_quat_left),
             rclcpp::Parameter("compliance_task_quat_right", task_quat_right),
             rclcpp::Parameter("compliance_align_enable", align_enabled),
+            rclcpp::Parameter("compliance_align_method", align_method),
             rclcpp::Parameter("compliance_align_max",
                               align_max_deg * kDegToRad),
             rclcpp::Parameter("compliance_align_release", align_release),
@@ -1940,7 +2014,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
             params,
             [this, selection_left, selection_right, setpoint_left, setpoint_right,
              task_frame_left, task_frame_right, task_quat_left, task_quat_right,
-             align_enabled, align_max_deg,
+             align_enabled, align_method, align_max_deg,
              align_release](std::shared_future<
                 std::vector<rcl_interfaces::msg::SetParametersResult>> future) {
                 bool success = true;
@@ -1965,7 +2039,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                     [this, selection_left, selection_right, setpoint_left,
                      setpoint_right, task_frame_left, task_frame_right,
                      task_quat_left, task_quat_right,
-                     align_enabled, align_max_deg, align_release, success, reason]() {
+                     align_enabled, align_method, align_max_deg, align_release,
+                     success, reason]() {
                         if (!success)
                         {
                             ui_dirty_ = true;
@@ -1985,7 +2060,7 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                             "R=[%.2f %.2f %.2f %.2f %.2f %.2f] "
                             "task_frame_left=%s task_frame_right=%s "
                             "task_quat L=[%.4f %.4f %.4f %.4f] R=[%.4f %.4f %.4f %.4f] "
-                            "align=%s max=%.1fdeg release=%.2f",
+                            "align=%s method=%s max=%.1fdeg release=%.2f",
                             selection_left[0], selection_left[1], selection_left[2],
                             selection_left[3], selection_left[4], selection_left[5],
                             selection_right[0], selection_right[1], selection_right[2],
@@ -1999,8 +2074,8 @@ QLabel[role="hint-pending"] { color: #FB8C00; }
                             task_quat_left[2], task_quat_left[3],
                             task_quat_right[0], task_quat_right[1],
                             task_quat_right[2], task_quat_right[3],
-                            align_enabled ? "on" : "off", align_max_deg,
-                            align_release);
+                            align_enabled ? "on" : "off", align_method.c_str(),
+                            align_max_deg, align_release);
                     },
                     Qt::QueuedConnection);
             });

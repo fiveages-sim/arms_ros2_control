@@ -208,8 +208,9 @@ private:
     std::array<std::array<QDoubleSpinBox*, 4>, 2> task_quat_spin_{};
     std::vector<std::string> task_frame_options_;
 
-    // ── 曲面贴合（力位混合曲面追踪）：力矩驱动的目标姿态偏置外环 ──
+    // ── 曲面贴合（力位混合曲面追踪）：法向合力 / 力矩积分可切换 ──
     QCheckBox* align_enable_cb_{nullptr};
+    QComboBox* align_method_combo_{nullptr};
     QTimer* frame_list_timer_{nullptr};
     bool task_frame_params_queried_{false};
     std::string task_base_frame_{"base"};

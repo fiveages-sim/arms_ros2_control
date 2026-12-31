@@ -39,36 +39,53 @@ inline int alignmentNormalAxis(const Eigen::Vector3d& selection)
     return axis;
 }
 
+// Torque-admittance alignment mode: the selected force axis is the normal
+// axis; alignment only rotates around the two perpendicular axes.
 inline void constrainAlignment(Eigen::Vector3d& value, int normal_axis)
 {
     if (normal_axis >= 0 && normal_axis < 3) value(normal_axis) = 0.0;
     else value.setZero();
 }
 
-// Use the measured sliding direction in base, including its slope. Projecting
-// velocity onto the old tangent plane would hide curvature along the path.
+// Use the measured contact-point sliding direction in base, including its slope.
+// Projecting velocity onto the old tangent plane would hide curvature along the
+// path. Reject standstill and pure normal approach (|vn| > vt, >45 deg), while
+// permitting real ramps/slopes (e.g. 15-40 deg) relative to the prior normal.
 inline Eigen::Matrix3d surfaceCorrection(const Eigen::Vector3d& normal,
                                          const Eigen::Vector3d& force,
                                          const Eigen::Vector3d& velocity,
-                                         double min_force, double dt)
+                                         double min_force, double dt,
+                                         double filter_tau = 0.060,
+                                         double max_rate = 0.8,
+                                         double deadband_rad = 0.0)
 {
     const Eigen::Matrix3d hold = Eigen::Matrix3d::Identity();
-    if (!velocity.allFinite() || !force.allFinite() ||
-        std::abs(force.dot(normal)) < min_force) return hold;
-    const double vn = normal.dot(velocity);
-    const double vt = (velocity - vn * normal).norm();
-    // Ignore standstill and predominantly normal motion during contact acquisition.
-    if (vt < 0.003 || std::abs(vn) > 0.5 * vt) return hold;
+    if (!normal.allFinite() || !velocity.allFinite() || !force.allFinite() ||
+        !(dt > 0.0)) return hold;
+    const double normal_norm = normal.norm();
+    if (normal_norm < 1e-9) return hold;
+    const Eigen::Vector3d n = normal / normal_norm;
+    if (std::abs(force.dot(n)) < min_force) return hold;
+    const double vn = n.dot(velocity);
+    const double vt = (velocity - vn * n).norm();
+    // Ignore standstill (<3 mm/s) and predominantly normal approach (>45 deg).
+    // Note: a 20-35 deg ramp has |vn|/vt = tan(20..35 deg) = 0.36..0.70 relative
+    // to the old normal before n catches up, so the ratio limit must be >= 1.0.
+    if (vt < 0.003 || std::abs(vn) > 1.0 * vt) return hold;
     const Eigen::Vector3d tangent = velocity.normalized();
     Eigen::Vector3d measured = force - tangent * force.dot(tangent);
     if (measured.norm() < min_force) return hold;
     measured.normalize();
-    if (measured.dot(normal) < 0.0) measured = -measured;
-    const Eigen::Vector3d axis = normal.cross(measured);
+    if (measured.dot(n) < 0.0) measured = -measured;
+    const Eigen::Vector3d axis = n.cross(measured);
     const double sine = axis.norm();
     if (sine < 1e-9) return hold;
-    const double angle = std::atan2(sine, normal.dot(measured));
-    const double step = std::min(-std::expm1(-dt / 0.060) * angle, 0.8 * dt);
+    const double angle = std::atan2(sine, std::clamp(n.dot(measured), -1.0, 1.0));
+    const double eff_angle = angle - std::max(0.0, deadband_rad);
+    if (eff_angle <= 0.0) return hold;
+    const double tau = std::max(1e-3, filter_tau);
+    const double rate = std::max(0.0, max_rate);
+    const double step = std::min(-std::expm1(-dt / tau) * eff_angle, rate * dt);
     return Eigen::AngleAxisd(step, axis / sine).toRotationMatrix();
 }
 
@@ -85,6 +102,16 @@ struct AlignmentState
         bias *= std::max(0.0, 1.0 - rate * dt);
     }
 };
+/// 旋转矩阵 -> 轴角向量（|v| = 旋转角）。单位阵返回零向量，避免奇异轴污染遥测。
+inline Eigen::Vector3d rotationVector(const Eigen::Matrix3d& rotation)
+{
+    if (!rotation.allFinite()) return Eigen::Vector3d::Zero();
+    const Eigen::AngleAxisd aa(rotation);
+    if (!std::isfinite(aa.angle()) || aa.angle() < 1e-12) return Eigen::Vector3d::Zero();
+    const Eigen::Vector3d axis = aa.axis();
+    if (!axis.allFinite()) return Eigen::Vector3d::Zero();
+    return aa.angle() * axis;
+}
 
 // 阻尼最小二乘（DLS）：qdot = Jᵀ(JJᵀ + λ²I)⁻¹ v。
 //

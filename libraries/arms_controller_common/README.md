@@ -572,11 +572,34 @@ W2 的软接触配置不能直接套到硬表面。关闭守卫会同时影响�
 
 ### 曲面贴合、逆解与碰撞
 
-- 贴合只修改目标姿态，旋转三轴应设为位控。每臂的力位轴、贴合指令、力矩和偏置遥测
+- 贴合只修改目标姿态，旋转三轴应设为位控。每臂的力位轴、贴合指令和偏置遥测
   共用 `compliance_task_frame_left/right`（默认 `base`）。面板角度用度，参数用 rad。
-  `surface` 用实测滑动方向去除摩擦分量，法向更新上限为 0.8 rad/s。
-  增大 `align_torque_deadband` 忽略小力矩，增大 `align_rotational_damping` 减慢偏转。
-  `align_max` 限幅，法向力低于 1 N 或反馈无效时按 `align_release` 回中。
+  贴合外环由 `compliance_align_method` 选择两种模式：
+  - `force_normal`（默认）：纯力法向姿态跟踪（不积分腕部力矩）：`surface` 用估计法向，其他任务系用
+  滤波后的接触合力方向作为参考法向，做全 3D 最短轴对齐（不再限制单轴；
+  `compliance_align_curvature_direction` 仅为兼容保留，已忽略）。步进用**目标姿态**
+  误差（转到参考即停，不会因实测滞后/不可达而积分 windup）；完成用**实测姿态**误差。
+  - `torque_admittance`：旧版腕部力矩误差导纳积分，失接触按 `compliance_align_release` 回中。
+  RViz 面板的「贴合方式」下拉框写 `compliance_align_method`，状态消息回传 `align_method`。
+  `surface` 用实测滑动方向去除摩擦分量，法向更新上限 0.8 rad/s。运动中冻结参考
+  法向；目标与实测都到位且实测线/角速度足够小后若切向力仍超阈值，参考法向朝时间窗
+  平均的力方向做阻尼更新（每轮 25%、单轮 ≤1.15°、累计 ≤3.4°、最多 4 轮），收敛或到
+  上限后锁存冻结参考；路径回放期间整个贴合外环冻结，避免 refine 把直线拉弯；
+  `compliance_surface_orientation_align_freeze=true` 可在起点对准后永久冻结更新
+  （仍叠加已有 bias）；`compliance_surface_orientation_align_during_path=true`
+  可让路径回放期间继续更新贴合外环（配合 `task_frame=surface` 持续估计法向，
+  保持切线姿态）。非 `surface` 任务系切向力仅触发 refine，锁存后按角度+稳定
+  时间判定完成，不再因摩擦切向力超阈永不报 done。
+  偏置按 `compliance_surface_orientation_align_max_rate` 限速、按 `align_max` 限幅；
+  姿态旋转时用接触力矩估计接触点并在捕获参考时快照冻结（`contact_offset` 可手动
+  覆盖）；目标位置按捕获锚点与平滑的目标姿态计算
+  $(R_{\text{anchor,target}}-R_{\text{target}})r$ 平移（不用实测姿态，避免噪声/振动
+  经杠杆回灌位置目标），使旋转绕接触点而非 TCP。建立锚点同时把内部目标沿力控轴
+  重定位到当前实测 TCP，消除“力轴目标偏移 × 任务轴转动”泄漏到位置轴的切向甩动
+  （否则 10° 转动可甩出约 20 mm 并摩擦自激）。
+  接触丢失时保持偏置，关闭/切换任务系/重进会话时清零。贴合完成判定 = 实测角度 ≤
+  `..._deadband` + 切向力 ≤ `..._tangential_force_tol` + 连续满足 `..._hold_time`
+  （稳定后阈值有 1.5× 滞回）。
 - QP 在求解中处理关节速度和下一拍位置，DLS 事后截断可能改变末端方向。
   `hybrid_joint_limit_margin` 收紧关节范围，M6 CCS 腕部还需核对
   `|q6| + |q7| ≤ wrist_coupling_max`。冗余方向可用于回避限位。
@@ -622,7 +645,8 @@ RViz 将每个嵌套矩阵解析为一条路径，裸行和单层数组归入同
 零圆角时逐段停车，`path_corner_dwell` 增加顶点停留，`path_jerk` 为零用梯形，
 正值启用双 S 规划。非零圆角允许连续过渡，切向不连续的圆弧接缝可能退回停车。
 开链多圈往返。梯形按时长缩放时速度除以 k，加速度除以 k²，保持三角或梯形区间，
-再校验速度上限。回放从当前目标衔接起点，入段跳过跟踪滞后检查。
+再校验速度上限。回放从当前目标衔接起点（存在平移力控轴时改用当前实测位置，
+避免把力控接近积累的力轴目标偏差跑成一段无效入段），入段跳过跟踪滞后检查。
 正式回放只统计位控轴，持续落后且实测速度不足才报警，避免正常伺服延迟导致误停。
 
 ### 历史调参数据

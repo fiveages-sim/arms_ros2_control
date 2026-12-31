@@ -23,6 +23,18 @@ namespace arms_controller_common
         constexpr double kTorqueSetpointLimit = 5.0;  // Nm, per axis
         // 曲面贴合：力小于此值时不做对准（力方向/接触点估计不可靠）。
         constexpr double kAlignMinForce = 1.0;        // N
+        // 复测：实测力方向会随工具转动/接触点移动而漂移，全量追着它转
+        // 会发散（多轮越转越远）。改为阻尼更新（只改残差的一部分）+ 轮数
+        // 与累计修正角双重上限，收敛或到上限后冻结参考并锁存。
+        constexpr int kAlignMaxRefines = 4;
+        constexpr double kAlignRefineBlend = 0.25;           // 每轮修正残差的比例（小步、多轮更流畅）
+        constexpr double kAlignRefineMaxStep = 0.02;         // 单轮复测最大修正角 [rad] ≈1.15°
+        constexpr double kAlignRefineTotalCap = 0.06;        // 累计修正角上限 [rad] ≈3.4°
+        // 接触点估计（M = r × F）与绕接触点旋转的位置补偿。
+        constexpr double kAlignContactPointTau = 1.5;        // 法方程遗忘时间常数 [s]
+        constexpr double kAlignContactPointRidge = 0.02;     // 岭正则（相对 |F|^2）
+        constexpr double kAlignContactPointMaxNorm = 0.40;   // 接触点估计模长上限 [m]（长工件可达 30cm+）
+        constexpr double kAlignPositionBiasMax = 0.30;       // 目标位置补偿上限 [m]
         // 路径回放守卫：目标超前实测超过该距离并持续该时长 → 判定"跟不上"，
         // 停回放（否则目标会一路跑完而机器人卡在原地）。
         constexpr double kPathTrackErrorLimit = 0.02;  // m
@@ -97,6 +109,28 @@ namespace arms_controller_common
                     {
                         result.successful = false;
                         result.reason = name + " requires six finite positive doubles";
+                        return result;
+                    }
+                    continue;
+                }
+                if (name == "compliance_align_method")
+                {
+                    if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_STRING)
+                    {
+                        result.successful = false;
+                        result.reason = "compliance_align_method must be a string";
+                        return result;
+                    }
+                    const std::string method = lowerAscii(trimAscii(parameter.as_string()));
+                    const bool valid = method.empty() || method == "force_normal" ||
+                        method == "force" || method == "normal" ||
+                        method == "contact_force" || method == "torque_admittance" ||
+                        method == "torque" || method == "torque_integration" ||
+                        method == "admittance";
+                    if (!valid)
+                    {
+                        result.successful = false;
+                        result.reason = "compliance_align_method must be force_normal or torque_admittance";
                         return result;
                     }
                     continue;
@@ -405,14 +439,125 @@ namespace arms_controller_common
             get_double("compliance_hybrid_force_stall_time", hybrid_force_stall_time_));
         hybrid_force_stall_release_ = std::max(0.0,
             get_double("compliance_hybrid_force_stall_release", hybrid_force_stall_release_));
+        AlignmentMethod align_method = align_method_;
+        {
+            std::string method_str =
+                align_method_ == AlignmentMethod::kTorqueAdmittance
+                    ? "torque_admittance" : "force_normal";
+            get_string("compliance_align_method", method_str);
+            const std::string lower = lowerAscii(trimAscii(method_str));
+            if (lower.empty() || lower == "force_normal" || lower == "force" ||
+                lower == "normal" || lower == "contact_force")
+                align_method = AlignmentMethod::kForceNormal;
+            else if (lower == "torque_admittance" || lower == "torque" ||
+                     lower == "torque_integration" || lower == "admittance")
+                align_method = AlignmentMethod::kTorqueAdmittance;
+            else if (node_)
+            {
+                static rclcpp::Clock kAlignMethodClock(RCL_STEADY_TIME);
+                RCLCPP_WARN_THROTTLE(
+                    node_->get_logger(), kAlignMethodClock, 5000,
+                    "COMPLIANCE: invalid compliance_align_method '%s'; keeping %s",
+                    method_str.c_str(),
+                    align_method_ == AlignmentMethod::kTorqueAdmittance
+                        ? "torque_admittance" : "force_normal");
+            }
+        }
         const bool align_enabled = get_bool("compliance_align_enable", align_enabled_);
-        if (align_enabled != align_enabled_)
-            for (auto& a : arms_) a.alignment.reset();
+        const bool surface_orientation_align = get_bool(
+            "compliance_surface_orientation_align", surface_orientation_align_);
+        if (align_enabled != align_enabled_ ||
+            surface_orientation_align != surface_orientation_align_ ||
+            align_method != align_method_)
+        {
+            for (auto& a : arms_) a.resetSurfaceAlignmentState();
+        }
+        align_method_ = align_method;
         align_enabled_ = align_enabled;
+        surface_orientation_align_ = surface_orientation_align;
+        surface_orientation_align_freeze_ = get_bool(
+            "compliance_surface_orientation_align_freeze",
+            surface_orientation_align_freeze_);
+        surface_orientation_align_during_path_ = get_bool(
+            "compliance_surface_orientation_align_during_path",
+            surface_orientation_align_during_path_);
+        surface_seed_from_task_quat_ = get_bool(
+            "compliance_surface_seed_from_task_quat",
+            surface_seed_from_task_quat_);
+        surface_normal_filter_tau_ = std::clamp(
+            get_double("compliance_surface_normal_filter_tau",
+                       surface_normal_filter_tau_), 0.01, 5.0);
+        surface_normal_max_rate_ = std::clamp(
+            get_double("compliance_surface_normal_max_rate",
+                       surface_normal_max_rate_), 0.01, 5.0);
+        surface_axes_fixed_ = get_bool(
+            "compliance_surface_axes_fixed", surface_axes_fixed_);
         align_max_       = std::max(0.0, get_double("compliance_align_max", align_max_));
         align_release_   = std::max(0.0, get_double("compliance_align_release", align_release_));
         align_torque_deadband_ = get_double("compliance_align_torque_deadband", align_torque_deadband_);
         align_rotational_damping_ = get_double("compliance_align_rotational_damping", align_rotational_damping_);
+        // 旧力矩贴合环的积分增益：保留声明以兼容旧脚本/配置，纯力法向环不使用。
+        (void)get_double("compliance_align_integral_gain", 0.0);
+        surface_orientation_align_max_rate_ = std::clamp(
+            get_double("compliance_surface_orientation_align_max_rate",
+                       surface_orientation_align_max_rate_), 0.0, 5.0);
+        surface_orientation_align_deadband_ = std::clamp(
+            get_double("compliance_surface_orientation_align_deadband",
+                       surface_orientation_align_deadband_), 0.0, 0.5);
+        surface_orientation_align_max_ = std::clamp(
+            get_double("compliance_surface_orientation_align_max",
+                       surface_orientation_align_max_), 0.0, kPi);
+        surface_orientation_align_tangential_force_tol_ = std::clamp(
+            get_double("compliance_surface_orientation_align_tangential_force_tol",
+                       surface_orientation_align_tangential_force_tol_), 0.0, 20.0);
+        surface_orientation_align_min_force_ = std::clamp(
+            get_double("compliance_surface_orientation_align_min_force",
+                       surface_orientation_align_min_force_), 0.01, 20.0);
+        surface_orientation_align_travel_limit_ = std::clamp(
+            get_double("compliance_surface_orientation_align_travel_limit",
+                       surface_orientation_align_travel_limit_), 0.0, 1.0);
+        surface_orientation_align_hold_time_ = std::clamp(
+            get_double("compliance_surface_orientation_align_hold_time",
+                       surface_orientation_align_hold_time_), 0.0, 10.0);
+        surface_orientation_align_settle_time_ = std::clamp(
+            get_double("compliance_surface_orientation_align_settle_time",
+                       surface_orientation_align_settle_time_), 0.0, 2.0);
+        surface_orientation_align_approach_gain_ = std::clamp(
+            get_double("compliance_surface_orientation_align_approach_gain",
+                       surface_orientation_align_approach_gain_), 0.05, 10.0);
+        surface_orientation_align_pivot_ = get_bool(
+            "compliance_surface_orientation_align_pivot_compensation",
+            surface_orientation_align_pivot_);
+        {
+            std::vector<double> curvature{0.0, 0.0, 0.0};
+            get_array("compliance_align_curvature_direction", curvature);
+            align_curvature_direction_ << curvature[0], curvature[1], curvature[2];
+        }
+        {
+            std::vector<double> offset{0.0, 0.0, 0.0};
+            get_array("compliance_surface_orientation_align_contact_offset", offset);
+            if (offset.size() >= 3 && std::isfinite(offset[0]) &&
+                std::isfinite(offset[1]) && std::isfinite(offset[2]))
+            {
+                align_contact_offset_ << std::clamp(offset[0], -0.3, 0.3),
+                    std::clamp(offset[1], -0.3, 0.3),
+                    std::clamp(offset[2], -0.3, 0.3);
+            }
+        }
+        {
+            std::vector<double> tool_axis{0.0, 0.0, 0.0};
+            get_array("compliance_align_tool_axis", tool_axis);
+            if (tool_axis.size() >= 3 && std::isfinite(tool_axis[0]) &&
+                std::isfinite(tool_axis[1]) && std::isfinite(tool_axis[2]))
+            {
+                const Eigen::Vector3d axis(tool_axis[0], tool_axis[1], tool_axis[2]);
+                const double norm = axis.norm();
+                if (norm > 1e-6)
+                    align_tool_axis_ = axis / norm;
+                else
+                    align_tool_axis_.setZero();
+            }
+        }
         {
             // 任务轴系（力控/位控轴）：base / ee / quat / 静态 TF；左右臂独立。
             get_string("compliance_teleop_base_frame", teleop_base_frame_);
@@ -510,6 +655,7 @@ namespace arms_controller_common
         hybrid_force_xmax_ang_ = get_double("compliance_hybrid_force_xmax_ang", hybrid_force_xmax_ang_);
         hybrid_force_xmax_margin_ratio_ = std::clamp(
             get_double("compliance_hybrid_force_xmax_margin_ratio", hybrid_force_xmax_margin_ratio_), 0.0, 0.9);
+        free_drag_unlimited_ = get_bool("compliance_free_drag_unlimited", free_drag_unlimited_);
 
         hybrid_joint_vmax_         = get_double("compliance_hybrid_joint_vmax", hybrid_joint_vmax_);
         hybrid_joint_limit_margin_ = get_double("compliance_hybrid_joint_limit_margin", hybrid_joint_limit_margin_);
@@ -540,6 +686,20 @@ namespace arms_controller_common
         teleop_enable_ = get_bool("compliance_teleop_enable", teleop_enable_);
         // 力/位姿参考系由机型 .info 的 baseFrame 提供（见 Ocs2ArmController）。
         get_string("compliance_teleop_base_frame", teleop_base_frame_);
+        {
+            double path_vmax = 0.0;
+            if (!hybrid_cart_vmax_.empty())
+            {
+                path_vmax = std::abs(hybrid_cart_vmax_.front());
+                for (int i = 1; i < 3 && i < static_cast<int>(hybrid_cart_vmax_.size()); ++i)
+                    path_vmax = std::min(path_vmax, std::abs(hybrid_cart_vmax_[i]));
+            }
+            const std::string base =
+                teleop_base_frame_.empty() ? std::string("base_link") : teleop_base_frame_;
+            std::lock_guard<std::mutex> lk(path_config_mutex_);
+            path_vmax_cached_ = path_vmax;
+            path_base_frame_cached_ = base;
+        }
         ft_timeout_sec_ = get_double("compliance_ft_timeout_sec", ft_timeout_sec_);
         get_string("compliance_gravity_frame", gravity_frame_);
 
@@ -636,8 +796,13 @@ namespace arms_controller_common
                     }
                 }
             }
-            if (previous != selection && task_frame_[static_cast<size_t>(s)] == "surface")
-                surface_frame_ready_[static_cast<size_t>(s)] = false;
+            if (previous != selection)
+            {
+                // 贴合法向轴/力控轴改变：旧方向的偏置不再适用。
+                arms_[s].resetSurfaceAlignmentState();
+                if (task_frame_[static_cast<size_t>(s)] == "surface")
+                    surface_frame_ready_[static_cast<size_t>(s)] = false;
+            }
             task_selection_prev_[s] = selection;
         }
     }
@@ -682,19 +847,24 @@ namespace arms_controller_common
             const std::string lower = lowerAscii(requested);
             const bool surface_mode = lower == "surface";
             if (surface_mode && surface_frame_ready_[index]) continue;
-            const bool dynamic_ee = lower == "ee" || surface_mode;
+            const bool surface_seed_quat =
+                surface_mode && surface_seed_from_task_quat_;
+            const bool dynamic_ee = (lower == "ee") ||
+                (surface_mode && !surface_seed_quat);
             Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
             bool resolved = true;
             if (taskFrameIsBase(s))
             {
                 rotation = Eigen::Matrix3d::Identity();
             }
-            else if (lower == "quat")
+            else if (lower == "quat" || surface_seed_quat)
             {
                 const auto& q = task_quat_[index];
                 const Eigen::Quaterniond quat(q[3], q[0], q[1], q[2]);
                 if (quat.coeffs().allFinite() && quat.norm() > 1e-9)
                     rotation = quat.normalized().toRotationMatrix();
+                else
+                    resolved = false;
             }
             else if (dynamic_ee)
             {
@@ -774,6 +944,14 @@ namespace arms_controller_common
                 task_frame_rotation_[index] = rotation;
                 if (!dynamic_frame) task_frame_changed_[index] = true;
             }
+            if (surface_mode && surface_axes_fixed_ &&
+                align_method_ == AlignmentMethod::kForceNormal)
+            {
+                // 力法向模式的固定任务轴系版本：surface 的法向估计从种子姿态开始，
+                // 后续只更新 surface_normal_rotation_，不再转动受控轴系。
+                // 力矩积分模式保持旧行为：surface 任务系随法向旋转。
+                surface_normal_rotation_[index] = task_frame_rotation_[index];
+            }
         }
     }
 
@@ -795,26 +973,151 @@ namespace arms_controller_common
         rotate6(a.v_des_filt);
         rotate6(a.v_pos_prev);
         rotate6(a.v_pos_filt);
-        a.workspace_position_reference =
-            old_to_new * a.workspace_position_reference;
+        // workspace_position_reference 存 base 系参考点，不随任务系旋转。
         a.workspace_rot_travel = old_to_new * a.workspace_rot_travel;
     }
 
-    void StateCompliance::updateSurfaceTaskFrame(int side, int normal_axis, double dt)
+    void StateCompliance::updateSurfaceTaskFrame(
+        int side, int normal_axis, const EndEffectorPose& cur, double dt)
     {
         const auto index = static_cast<size_t>(side);
-        const auto& a = arms_[index];
-        if (normal_axis < 0 || !a.force_feedback_valid) return;
+        auto& a = arms_[index];
+        const bool fixed_surface_axes =
+            surface_axes_fixed_ && align_method_ == AlignmentMethod::kForceNormal;
+        auto reset_surface_meas_filters = [&a]() {
+            a.surface_normal_force_prev_valid = false;
+            a.surface_normal_force_rate = 0.0;
+            a.surface_normal_meas_filt_valid = false;
+            a.surface_normal_pos_prev.setZero();
+            a.surface_normal_pos_front.setZero();
+            a.surface_normal_pos_back.setZero();
+            a.surface_normal_force_filt.setZero();
+        };
+        if (normal_axis < 0 || !a.force_feedback_valid)
+        {
+            reset_surface_meas_filters();
+            return;
+        }
         const Eigen::Vector3d f_eff = force_feedback_sign_ * a.wrench_filt.head<3>();
-        if (!f_eff.allFinite() || f_eff.norm() < kAlignMinForce) return;
+        if (!f_eff.allFinite() || f_eff.norm() < kAlignMinForce)
+        {
+            reset_surface_meas_filters();
+            return;
+        }
 
-        const Eigen::Matrix3d old_R = task_frame_rotation_[index];
-        if (std::abs(old_R.col(normal_axis).dot(f_eff)) < kAlignMinForce) return;
+        const Eigen::Matrix3d old_R = fixed_surface_axes
+            ? surface_normal_rotation_[index]
+            : task_frame_rotation_[index];
+        const double fn = std::abs(old_R.col(normal_axis).dot(f_eff));
+        if (fn < kAlignMinForce)
+        {
+            reset_surface_meas_filters();
+            return;
+        }
         surface_frame_ready_[index] = true;
+
+        // 实际接触点位姿与速度：p_c = p_tcp + R·r_local，v_c = v_tcp + ω × (R·r_local)。
+        Eigen::Vector3d p_contact = cur.position;
+        Eigen::Vector3d v_contact = a.measured_velocity.head<3>();
+        if (surface_orientation_align_pivot_ && cur.rotationMatrix.allFinite())
+        {
+            const bool contact_offset_manual =
+                align_contact_offset_.squaredNorm() > 1e-12;
+            if (contact_offset_manual || a.surface_orientation_pivot_valid)
+            {
+                const Eigen::Vector3d& r_local = contact_offset_manual
+                    ? align_contact_offset_ : a.surface_orientation_pivot_offset;
+                const Eigen::Vector3d r_base = cur.rotationMatrix * r_local;
+                p_contact += r_base;
+                if (a.measured_velocity.allFinite())
+                    v_contact += a.measured_velocity.tail<3>().cross(r_base);
+            }
+        }
+
+        // 按弧长更新的双极空间弦切向滤波（L1=5 mm, L2=18 mm）：
+        // 在 10 mm/s 慢速滑动下，短时间速度微分只跨 1~2 mm，会把 ±0.4 mm 的粘滑/力环
+        // 微抖放大成 ±10° 假坡度导致工具前后摇摆；空间弦跨度 ~13 mm，既把亚毫米
+        // 微抖压低 6~8 倍，又能与速度无关地在进入斜坡 15 mm 内快速跟踪真实坡度。
+        constexpr double kChordFrontLen = 0.005;  // m
+        constexpr double kChordBackLen  = 0.018;  // m
+        constexpr double kChordMinSpan  = 0.0045; // m (~0.35*(L2-L1))
+        if (!a.surface_normal_meas_filt_valid || !p_contact.allFinite())
+        {
+            a.surface_normal_pos_prev = p_contact;
+            a.surface_normal_pos_front = p_contact;
+            a.surface_normal_pos_back = p_contact;
+            a.surface_normal_force_filt = f_eff;
+            a.surface_normal_meas_filt_valid = p_contact.allFinite();
+            return;
+        }
+
+        const double ds = (p_contact - a.surface_normal_pos_prev).norm();
+        a.surface_normal_pos_prev = p_contact;
+        if (std::isfinite(ds) && ds > 1e-7 && ds < 0.05)
+        {
+            const double alpha_f = -std::expm1(-ds / kChordFrontLen);
+            const double alpha_b = -std::expm1(-ds / kChordBackLen);
+            a.surface_normal_pos_front += alpha_f * (p_contact - a.surface_normal_pos_front);
+            a.surface_normal_pos_back  += alpha_b * (p_contact - a.surface_normal_pos_back);
+            a.surface_normal_force_filt += alpha_f * (f_eff - a.surface_normal_force_filt);
+        }
+
+        // 1) 加速度/角加速度门控：起停、变向、姿态快速调整时的载体惯性力
+        //    (-m·a_com) 会直接混入 FT 读数，瞬态加减速期间冻结法向更新。
+        constexpr double kMaxLinAccel = 0.08;  // m/s²
+        constexpr double kMaxAngAccel = 0.40;  // rad/s²
+        if (a.measured_acceleration.allFinite() &&
+            (a.measured_acceleration.head<3>().norm() > kMaxLinAccel ||
+             a.measured_acceleration.tail<3>().norm() > kMaxAngAccel))
+            return;
+
+        // 2) 冲击导数门控：过滤碰撞/脱离瞬态。
+        if (a.surface_normal_force_prev_valid && dt > 1e-6)
+        {
+            const double alpha_df = -std::expm1(-dt / 0.15);
+            const double df_dt = (fn - a.surface_normal_force_prev) / dt;
+            a.surface_normal_force_rate +=
+                alpha_df * (df_dt - a.surface_normal_force_rate);
+        }
+        a.surface_normal_force_prev = fn;
+        a.surface_normal_force_prev_valid = true;
+        if (std::abs(a.surface_normal_force_rate) > std::max(15.0, 3.0 * fn))
+            return;
+
+        // 3) 力环稳态门控：当法向力大幅偏离设定值（失接触下砸或过压弹起）时，
+        //    法向导纳速度属于力恢复瞬态而非斜面坡度，冻结法向更新阻断正反馈。
+        const auto& sp = force_setpoint_[index];
+        const double f_des_mag = normal_axis < static_cast<int>(sp.size())
+            ? std::abs(sp[static_cast<size_t>(normal_axis)]) : 0.0;
+        if (f_des_mag > 1e-3)
+        {
+            const double fn_task = std::abs(
+                task_frame_rotation_[index].col(normal_axis).dot(f_eff));
+            const double ferr_tol = std::max(2.0, 0.45 * f_des_mag);
+            if (std::abs(fn_task - f_des_mag) > ferr_tol) return;
+        }
+
+        // 空间弦长度足够且当前确在滑动时，用空间弦方向构造平滑切向速度送入 surfaceCorrection。
+        const Eigen::Vector3d chord =
+            a.surface_normal_pos_front - a.surface_normal_pos_back;
+        const double chord_len = chord.norm();
+        const double v_speed = v_contact.allFinite() ? v_contact.norm() : 0.0;
+        if (chord_len < kChordMinSpan || v_speed < 0.003) return;
+        const Eigen::Vector3d v_chord = (chord / chord_len) * v_speed;
+
+        // 0.012 rad (≈0.7°) 死区进一步抑制平面滑行的亚度微摆，同时保持斜坡跟踪精度。
         const Eigen::Matrix3d correction = compliance_detail::surfaceCorrection(
-            old_R.col(normal_axis), f_eff, a.measured_velocity.head<3>(), kAlignMinForce, dt);
+            old_R.col(normal_axis), a.surface_normal_force_filt, v_chord,
+            kAlignMinForce, dt, surface_normal_filter_tau_,
+            surface_normal_max_rate_, 0.012);
         if (correction.isIdentity(1e-12)) return;
         const Eigen::Matrix3d new_R = correction * old_R;
+        if (fixed_surface_axes)
+        {
+            // 只更新姿态法向估计，保持力/位控任务轴系冻结。
+            surface_normal_rotation_[index] = new_R;
+            return;
+        }
         rotateTaskFrameState(side, new_R.transpose() * old_R);
         task_frame_rotation_[index] = new_R;
     }
@@ -838,7 +1141,7 @@ namespace arms_controller_common
         a.workspace_axis_active.fill(false);
         a.workspace_rot_travel.setZero();
         a.workspace_rot_prev_valid = false;
-        a.alignment.reset();
+        a.resetSurfaceAlignmentState();
         pending_retarget_[index] = true;
         if (node_)
         {
@@ -1270,23 +1573,26 @@ namespace arms_controller_common
                     }
 
                     std::string detail;
-                    for (int s = first; s <= last; ++s)
                     {
-                        PathSettings& st = path_settings_[static_cast<size_t>(s)];
-                        if (!req->frame_id.empty()) st.frame_id = req->frame_id;
-                        st.speed = req->speed;
-                        st.accel = req->accel;
-                        st.lat_accel = req->lat_accel;
-                        st.duration = req->duration;
-                        st.loops = std::max(1, static_cast<int>(req->loops));
-                        if (!detail.empty()) detail += "；";
-                        detail += std::string(kArmName[s]) + " frame=" +
-                                  (st.frame_id.empty() ? std::string("<未设置>") : st.frame_id) +
-                                  " speed=" + std::to_string(st.speed) +
-                                  " accel=" + std::to_string(st.accel) +
-                                  " lat_accel=" + std::to_string(st.lat_accel) +
-                                  " duration=" + std::to_string(st.duration) +
-                                  " loops=" + std::to_string(st.loops);
+                        std::lock_guard<std::mutex> lk(path_config_mutex_);
+                        for (int s = first; s <= last; ++s)
+                        {
+                            PathSettings& st = path_settings_[static_cast<size_t>(s)];
+                            if (!req->frame_id.empty()) st.frame_id = req->frame_id;
+                            st.speed = req->speed;
+                            st.accel = req->accel;
+                            st.lat_accel = req->lat_accel;
+                            st.duration = req->duration;
+                            st.loops = std::max(1, static_cast<int>(req->loops));
+                            if (!detail.empty()) detail += "；";
+                            detail += std::string(kArmName[s]) + " frame=" +
+                                      (st.frame_id.empty() ? std::string("<未设置>") : st.frame_id) +
+                                      " speed=" + std::to_string(st.speed) +
+                                      " accel=" + std::to_string(st.accel) +
+                                      " lat_accel=" + std::to_string(st.lat_accel) +
+                                      " duration=" + std::to_string(st.duration) +
+                                      " loops=" + std::to_string(st.loops);
+                        }
                     }
                     res->success = true;
                     res->message = "轨迹设置已更新：" + detail;
@@ -2058,22 +2364,28 @@ namespace arms_controller_common
             waist_ff_vel_filt_.resize(0);
         }
 
-        // 量纲自检：腰自己的速度盒是 waist_lift_rate_，实测值不可能远超它
-        // （真机上曾出现过 57 倍的 deg/s 被当成 rad/s → 指令指数发散）。
+        // 量纲自检：腰自己的速度盒是 waist_lift_rate_，换算到关节侧后
+        // 实测值不可能远超它（真机上曾出现过 57 倍的 deg/s 被当成 rad/s →
+        // 指令指数发散）。注意接口原始值是电机侧 rad/s（含 int16 量化台阶），
+        // 必须先乘 waist_ff_vel_scale_ 再与关节侧门限比较，否则量化噪声
+        // (约 0.15~0.7 电机 rad/s) 会被误判超限，导致前馈每个周期都被丢弃。
         {
             const double plausible =
                 5.0 * std::max(0.02, std::abs(waist_lift_rate_));
-            const double peak = qdot_w.cwiseAbs().maxCoeff();
-            if (!std::isfinite(peak) || peak > plausible)
+            const double raw_peak = qdot_w.cwiseAbs().maxCoeff();
+            const double joint_peak =
+                raw_peak * std::abs(waist_ff_vel_scale_);
+            if (!std::isfinite(raw_peak) || joint_peak > plausible)
             {
                 static rclcpp::Clock kScaleClock(RCL_STEADY_TIME);
                 RCLCPP_ERROR_THROTTLE(
                     node_ ? node_->get_logger() : rclcpp::get_logger("compliance"),
                     kScaleClock, 2000,
-                    "COMPLIANCE waist ff: 腰速接口值 %.4f 超出合理范围"
-                    "（上限 %.4f rad/s）—— 量纲/标度不对，本周期不补偿。"
-                    " 用 compliance_waist_ff_vel_scale 修正（当前 %.6f）",
-                    peak, plausible, waist_ff_vel_scale_);
+                    "COMPLIANCE waist ff: 腰速接口值 %.4f（换算后 %.4f）"
+                    "超出合理范围（上限 %.4f rad/s）—— 量纲/标度不对，"
+                    "本周期不补偿。用 compliance_waist_ff_vel_scale 修正"
+                    "（当前 %.6f）",
+                    raw_peak, joint_peak, plausible, waist_ff_vel_scale_);
                 return;
             }
         }
@@ -2485,7 +2797,22 @@ namespace arms_controller_common
             path_feedback_timer_.reset();
         }
         path_action_server_.reset();
-        for (auto& s : path_goal_slots_) s.handle.reset();
+        {
+            std::lock_guard<std::mutex> lk(path_goal_mutex_);
+            for (auto& s : path_goal_slots_)
+            {
+                if (s.handle && s.handle->is_active())
+                {
+                    auto result = std::make_shared<PathAction::Result>();
+                    result->success = false;
+                    result->state = "aborted";
+                    result->message = "退出 COMPLIANCE 状态";
+                    result->elapsed = 0.0;
+                    s.handle->abort(result);
+                }
+                s.handle.reset();
+            }
+        }
         for (auto& p : path_progress_) p.active.store(false, std::memory_order_relaxed);
         for (auto& c : path_cancel_requested_) c.store(false, std::memory_order_relaxed);
 
@@ -2523,7 +2850,7 @@ namespace arms_controller_common
                 a.zero_cal_sum.fill(0.0);
                 a.zero_cal_samples = 0;
                 a.force_integral.setZero();
-                a.alignment.reset();
+                a.resetSurfaceAlignmentState();
                 a.wrench_filt.setZero();
                 a.v_des_filt.setZero();
             }
@@ -2755,6 +3082,21 @@ namespace arms_controller_common
         return true;
     }
 
+    bool StateCompliance::isFreeDragMode(int side) const
+    {
+        if (!free_drag_unlimited_) return false;
+        const auto index = static_cast<size_t>(side == 0 ? 0 : 1);
+        const auto& selection = task_selection_[index];
+        const auto& setpoint = force_setpoint_[index];
+        if (selection.size() < 6) return false;
+        for (size_t i = 0; i < 6; ++i)
+        {
+            if (selection[i] < 0.5) return false;
+            if (i < setpoint.size() && std::abs(setpoint[i]) > 1e-6) return false;
+        }
+        return true;
+    }
+
     bool StateCompliance::checkMeasuredWorkspace()
     {
         bool needed = false;
@@ -2794,8 +3136,21 @@ namespace arms_controller_common
                 return stopForWorkspaceViolation(std::string(kArmName[s]) + ": invalid measured TCP pose");
 
             // 力控/位控轴在固定任务轴系中解释；旋转增量也累计到任务轴系。
-            const Eigen::Matrix3d R_t_b = taskFrameRotation(s).transpose();
-            const Eigen::Vector3d pose_position_task = R_t_b * pose.position;
+            const Eigen::Matrix3d R_b_t = taskFrameRotation(s);
+            const Eigen::Matrix3d R_t_b = R_b_t.transpose();
+
+            // 6 轴零力自由拖动（示教模式）：持续随当前位置重锚，不施加 ±xmax 笼子，
+            // 退出自由拖动切回单轴力控时自动以当前位姿作为新参考点。
+            if (isFreeDragMode(s))
+            {
+                a.workspace_position_reference = pose.position;
+                a.workspace_rot_prev = pose.rotationMatrix;
+                a.workspace_rot_prev_valid = true;
+                a.workspace_rot_travel.setZero();
+                a.force_disp.setZero();
+                a.workspace_axis_active.fill(false);
+                continue;
+            }
 
             // 累加实测旋转增量，避免跨 ±π 时行程折返。
             if (a.workspace_rot_prev_valid)
@@ -2820,13 +3175,40 @@ namespace arms_controller_common
                     return stopForWorkspaceViolation("force workspace limits must be finite and positive");
                 if (!a.workspace_axis_active[i])
                 {
-                    // 启用沿：平移记任务轴系参考坐标，旋转把该轴自己的行程清零。
-                    if (i < 3) a.workspace_position_reference(i) = pose_position_task(i);
+                    // 启用沿：平移轴记录 base 系参考点（使该轴当前位移为 0；
+                    // 若别的平移轴已激活，只沿本轴移动参考点，不影响已激活轴）；
+                    // 旋转轴把自己的行程清零。
+                    if (i < 3)
+                    {
+                        const Eigen::Vector3d axis_base =
+                            R_b_t.col(static_cast<Eigen::Index>(i));
+                        bool other_pos_active = false;
+                        for (size_t k = 0; k < 3; ++k)
+                        {
+                            if (k != i && a.workspace_axis_active[k])
+                                other_pos_active = true;
+                        }
+                        if (!other_pos_active)
+                        {
+                            a.workspace_position_reference = pose.position;
+                        }
+                        else
+                        {
+                            const double cur = axis_base.dot(
+                                pose.position - a.workspace_position_reference);
+                            a.workspace_position_reference += axis_base * cur;
+                        }
+                    }
                     else a.workspace_rot_travel(i - 3) = 0.0;
                 }
                 double displacement;
                 if (i < 3)
-                    displacement = pose_position_task(i) - a.workspace_position_reference(i);
+                {
+                    const Eigen::Vector3d axis_base =
+                        R_b_t.col(static_cast<Eigen::Index>(i));
+                    displacement = axis_base.dot(
+                        pose.position - a.workspace_position_reference);
+                }
                 else displacement = a.workspace_rot_travel(i - 3);
                 // Check previously active axes before accepting a disable/retarget request.
                 if (!std::isfinite(displacement) || std::abs(displacement) > limit + 1e-9)
@@ -2972,6 +3354,7 @@ namespace arms_controller_common
                         kinematics_->computeSingleEndEffectorPose(state_actual, kArmName[s]);
                     arms_[s].target_valid = true;
                     arms_[s].pos_integral.setZero();
+                    arms_[s].resetSurfaceAlignmentState();
                     // 轴属性变了：路径回放会继续覆盖 target，必须一起停。
                     cancelPath(s == 0, "柔顺轴切换");
                 }
@@ -3088,8 +3471,13 @@ namespace arms_controller_common
             };
             for (int s = 0; s < 2; ++s)
             {
-                pub_pose(arms_[s].cmd_pose, arms_[s].pose_pub);
-                pub_pose(arms_[s].target_valid ? arms_[s].target : arms_[s].cmd_pose,
+                // 发布实测关节正运动学位姿（而非指令位姿 cmd_pose）：
+                // 拖动示教采样、到位判据与轨迹分析必须以真实世界坐标为准，
+                // 避免指令领先量（servo_max_lead）引入数毫米的示教/终点误差。
+                const EndEffectorPose& actual_pose =
+                    arms_[s].measured_prev_valid ? arms_[s].measured_prev : arms_[s].cmd_pose;
+                pub_pose(actual_pose, arms_[s].pose_pub);
+                pub_pose(arms_[s].target_valid ? arms_[s].target : actual_pose,
                          arms_[s].target_pub);
             }
         }
@@ -3157,13 +3545,40 @@ namespace arms_controller_common
                 msg.torque_setpoint_limit = kTorqueSetpointLimit;
                 // 曲面贴合遥测：让面板能在不额外读写参数的情况下显示当前让位角。
                 msg.control_frame = msg.task_frame;  // 兼容旧版状态订阅者
-                msg.align_enabled = align_enabled_;
-                msg.align_max = align_max_;
-                msg.align_release = align_release_;
-                for (int k = 0; k < 3; ++k)
+                msg.align_enabled = align_enabled_ ||
+                    (align_method_ == AlignmentMethod::kForceNormal &&
+                     surface_orientation_align_);
+                msg.align_method = align_method_ == AlignmentMethod::kTorqueAdmittance
+                    ? "torque_admittance" : "force_normal";
+                if (align_method_ == AlignmentMethod::kTorqueAdmittance)
                 {
-                    msg.align_bias_left[k] = arms_[0].alignment.bias(k);
-                    msg.align_bias_right[k] = arms_[1].alignment.bias(k);
+                    msg.align_max = align_max_;
+                }
+                else
+                {
+                    msg.align_max =
+                        align_enabled_ && surface_orientation_align_
+                            ? std::min(align_max_, surface_orientation_align_max_)
+                            : (align_enabled_ ? align_max_ : surface_orientation_align_max_);
+                }
+                msg.align_release = align_release_;
+                msg.left_force_align_done =
+                    align_method_ == AlignmentMethod::kForceNormal &&
+                    arms_[0].surface_orientation_aligned;
+                msg.right_force_align_done =
+                    align_method_ == AlignmentMethod::kForceNormal &&
+                    arms_[1].surface_orientation_aligned;
+                for (int s = 0; s < 2; ++s)
+                {
+                    // 遥测轴角向量：两种模式都输出任务轴系下的轴角偏置。
+                    const Eigen::Vector3d bias_task =
+                        align_method_ == AlignmentMethod::kTorqueAdmittance
+                            ? arms_[static_cast<size_t>(s)].alignment.bias
+                            : taskFrameRotation(s).transpose() *
+                                compliance_detail::rotationVector(
+                                    arms_[static_cast<size_t>(s)].surface_orientation_bias);
+                    auto& dst = s == 0 ? msg.align_bias_left : msg.align_bias_right;
+                    for (int k = 0; k < 3; ++k) dst[k] = bias_task(k);
                 }
                 if (kinematics_)
                 {
@@ -3238,7 +3653,15 @@ namespace arms_controller_common
             constexpr double two_pi = 6.2831853071795864769;
             const double horizon = servo_delay_ + 1.0 / (two_pi * servo_bandwidth_hz_);
             const double alpha = -std::expm1(-dt / horizon);
+            const Eigen::Matrix<double, 6, 1> prev_vel = a.measured_velocity;
             a.measured_velocity += alpha * (delta / dt - a.measured_velocity);
+            const double alpha_acc = -std::expm1(-dt / 0.08);
+            a.measured_acceleration += alpha_acc *
+                ((a.measured_velocity - prev_vel) / dt - a.measured_acceleration);
+        }
+        else
+        {
+            a.measured_acceleration.setZero();
         }
         a.measured_prev = cur;
         a.measured_prev_valid = true;
@@ -3254,7 +3677,20 @@ namespace arms_controller_common
         const int normal_axis = compliance_detail::alignmentNormalAxis(
             Eigen::Vector3d(S(0), S(1), S(2)));
         if (task_frame_[task_side] == "surface")
-            updateSurfaceTaskFrame(task_side, normal_axis, dt);
+        {
+            // 起点原地贴合：surface 法向由 task_quat 种子给出；此时枢轴补偿
+            // 会让 TCP 产生切向平移，若 updateSurfaceTaskFrame 也工作就会把
+            // 种子法向带偏。非路径段且处于 seed 模式时冻结 surface 法向，
+            // 等路径回放（during_path=true）再开始随运动更新。
+            const bool hold_seeded_normal =
+                align_method_ == AlignmentMethod::kForceNormal &&
+                surface_seed_from_task_quat_ && !a.path_active &&
+                (align_enabled_ || surface_orientation_align_);
+            if (hold_seeded_normal)
+                surface_frame_ready_[static_cast<size_t>(task_side)] = true;
+            else
+                updateSurfaceTaskFrame(task_side, normal_axis, cur, dt);
+        }
 
         // 力控/位控轴在该侧任务轴系中解释；IK/雅可比/碰撞仍在 base 系。
         const Eigen::Matrix3d R_b_t = taskFrameRotation(task_side);
@@ -3299,7 +3735,14 @@ namespace arms_controller_common
                     .toRotationMatrix();
             R_pose_target = (R_b_t * R_cmd_align * R_t_b) * R_pose_target;
         }
-        if (node_ && (align_enabled_ || align_cmd.squaredNorm() > 1e-12) &&
+        // 记录未叠加贴合偏置的目标姿态（含 align_cmd）。
+        const Eigen::Matrix3d R_pose_target_base = R_pose_target;
+        // 本周期用于位置补偿的接触点偏移（TCP/局部系）；接触无效时保持上次值。
+        Eigen::Vector3d align_contact_r_local = Eigen::Vector3d::Zero();
+        bool align_contact_r_valid = false;
+        const bool force_align_active = align_enabled_ ||
+            (align_method_ == AlignmentMethod::kForceNormal && surface_orientation_align_);
+        if (node_ && (force_align_active || align_cmd.squaredNorm() > 1e-12) &&
             (S(3) > 0.5 || S(4) > 0.5 || S(5) > 0.5))
         {
             static rclcpp::Clock kAlignWarnClock(RCL_STEADY_TIME);
@@ -3310,64 +3753,729 @@ namespace arms_controller_common
                 "axis tracks, but rx/ry/rz are not S=0. Set compliance_task_selection_%s[3..5]=0.",
                 kArmName[is_left ? 0 : 1], is_left ? "left" : "right");
         }
-        if (align_enabled_)
+        if (force_align_active)
         {
-            // Constrain stored state too: switching force axes must not retain
-            // a previous bias or integral around the newly selected normal.
-            compliance_detail::constrainAlignment(a.alignment.bias, normal_axis);
-            compliance_detail::constrainAlignment(a.alignment.integral, normal_axis);
-            const double normal_force = normal_axis >= 0
-                ? std::abs(wrench_task(normal_axis)) : 0.0;
-            if (!ft_ok || normal_force < kAlignMinForce)
+            if (align_method_ == AlignmentMethod::kTorqueAdmittance)
             {
-                // 未标定/无接触：偏置按回中速率衰减（弹簧卸力后自然回位）。
-                a.alignment.release(align_release_, dt);
+                // 力矩积分模式（旧版行为）：腕部力矩误差 -> 导纳积分 -> 任务轴系
+                // 轴角偏置。该模式保留旋转柔顺性，失接触按 align_release 回中；
+                // 不做力法向捕获和枢轴位置补偿。
+                a.surface_orientation_aligned = false;
+                a.surface_orientation_stable_time = 0.0;
+                a.surface_orientation_refine_time = 0.0;
+                a.surface_orientation_refine_avg.setZero();
+                a.surface_orientation_refine_count = 0;
+                a.surface_orientation_refine_done = false;
+                a.surface_orientation_refine_total = 0.0;
+                a.surface_orientation_position_bias.setZero();
+                align_contact_r_local.setZero();
+                align_contact_r_valid = false;
+
+                compliance_detail::constrainAlignment(a.alignment.bias, normal_axis);
+                compliance_detail::constrainAlignment(a.alignment.integral, normal_axis);
+                const double normal_force = normal_axis >= 0
+                    ? std::abs(wrench_task(normal_axis)) : 0.0;
+                if (!ft_ok || normal_force < kAlignMinForce)
+                {
+                    // 未标定/无接触：偏置按回中速率衰减（弹簧卸力后自然回位）。
+                    a.alignment.release(align_release_, dt);
+                }
+                else
+                {
+                    Eigen::Vector3d w_align = Eigen::Vector3d::Zero();
+                    const double leak = std::max(0.0, 1.0 - hybrid_force_ki_leak_ * dt);
+                    a.alignment.integral *= leak;
+                    const Eigen::Vector3d previous_integral = a.alignment.integral;
+                    const auto& setpoint = forceSetpointFor(is_left);
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const int i = k + 3;
+                        const double M_des = i < static_cast<int>(setpoint.size())
+                                                 ? setpoint[i] : 0.0;
+                        if (k == normal_axis) continue;
+                        const double t_err = M_des - force_feedback_sign_ * wrench_task(i);
+                        const double db = align_torque_deadband_;
+                        const double t_eff = std::abs(t_err) > db
+                            ? t_err - std::copysign(db, t_err) : 0.0;
+                        const double D = align_rotational_damping_;
+                        if (std::abs(t_err) >= db)
+                            a.alignment.integral(k) += hybrid_force_ki_ * dt * t_eff;
+                        a.alignment.integral(k) = std::clamp(
+                            a.alignment.integral(k), -hybrid_force_ki_max_, hybrid_force_ki_max_);
+                        w_align(k) = (t_eff + a.alignment.integral(k)) / D;
+                    }
+                    constexpr double max_rate = 0.08;  // rad/s, bound large torque transients
+                    const double speed = w_align.norm();
+                    if (speed > max_rate) w_align *= max_rate / speed;
+                    a.alignment.bias += w_align * dt;
+                    const double n = a.alignment.bias.norm();
+                    if (n > align_max_) a.alignment.bias *= align_max_ / n;
+                    if (speed > max_rate || n > align_max_)
+                        a.alignment.integral = previous_integral;
+                }
+                const double bias_norm = a.alignment.bias.norm();
+                if (bias_norm > 1e-9)
+                {
+                    const Eigen::Matrix3d R_bias_align =
+                        Eigen::AngleAxisd(bias_norm, a.alignment.bias / bias_norm)
+                            .toRotationMatrix();
+                    R_pose_target = (R_b_t * R_bias_align * R_t_b) * R_pose_target;
+                }
             }
             else
             {
-                Eigen::Vector3d w_align = Eigen::Vector3d::Zero();
-                const double leak = std::max(0.0, 1.0 - hybrid_force_ki_leak_ * dt);
-                a.alignment.integral *= leak;
-                const Eigen::Vector3d previous_integral = a.alignment.integral;
-                const auto& setpoint = forceSetpointFor(is_left);
-                for (int k = 0; k < 3; ++k)
-                {
-                    const int i = k + 3;
-                    const double M_des = i < static_cast<int>(setpoint.size())
-                                             ? setpoint[i] : 0.0;
-                    if (k == normal_axis) continue;
-                    const double t_err = M_des - force_feedback_sign_ * wrench_task(i);
-                    const double db = align_torque_deadband_;
-                    const double t_eff = std::abs(t_err) > db
-                        ? t_err - std::copysign(db, t_err) : 0.0;
-                    const double D = align_rotational_damping_;
-                    if (std::abs(t_err) >= db)
-                        a.alignment.integral(k) += hybrid_force_ki_ * dt * t_eff;
-                    a.alignment.integral(k) = std::clamp(
-                        a.alignment.integral(k), -hybrid_force_ki_max_, hybrid_force_ki_max_);
-                    w_align(k) = (t_eff + a.alignment.integral(k)) / D;
-                }
-                // 接触时保留贴合偏置，失接触后回中。
-                constexpr double max_rate = 0.08;  // rad/s, bound large torque transients
-                const double speed = w_align.norm();
-                if (speed > max_rate) w_align *= max_rate / speed;
-                a.alignment.bias += w_align * dt;
-                const double n = a.alignment.bias.norm();
-                if (n > align_max_) a.alignment.bias *= align_max_ / n;
-                // Avoid accumulating extra torque while rate or bias is saturated.
-                if (speed > max_rate || n > align_max_)
-                    a.alignment.integral = previous_integral;
-            }
-            const double bias_norm = a.alignment.bias.norm();
-            if (bias_norm > 1e-9)
+            // 路径回放期间默认冻结贴合外环：路径要求姿态/位置严格按显式轨迹走，
+            // 若回放中继续步进/复测参考法向，姿态偏置会把直线拉弯并把接触点带走。
+            // 需要沿曲面保持切线姿态时，可设置
+            // compliance_surface_orientation_align_during_path=true（配合
+            // task_frame=surface 连续估计法向）；脚本也可用
+            // compliance_surface_orientation_align_freeze 在起点对完成后永久冻结。
+            const bool align_during_path =
+                a.path_active && surface_orientation_align_during_path_ &&
+                !surface_orientation_align_freeze_;
+            if (((!a.path_active && !surface_orientation_align_freeze_) ||
+                 align_during_path))
             {
-                const Eigen::Matrix3d R_bias_align =
-                    Eigen::AngleAxisd(bias_norm, a.alignment.bias / bias_norm).toRotationMatrix();
-                R_pose_target = (R_b_t * R_bias_align * R_t_b) * R_pose_target;
+            // 纯力法向姿态跟踪：不积分腕部力矩。接触点不在 TCP 时 M ≈ d×F，
+            // 其方向与真正的倾角方向无关，积分会绕错误轴转到脱离接触。
+            // 这里改用法向估计（surface 任务系用估计法向，其他任务系用滤波后的
+            // 接触合力方向）作为参考法向，按实测工具轴与参考法向的偏差积分
+            // 目标姿态偏置（全 3D 最短轴，不再限单轴）：限速、有界、运动中
+            // 冻结参考，既不会绕错轴，也不会因实时力方向反馈而过冲/来回震荡。
+            const bool is_surface_task =
+                lowerAscii(trimAscii(task_frame_[static_cast<size_t>(task_side)])) == "surface";
+            const double normal_force = normal_axis >= 0
+                ? std::abs(wrench_task(normal_axis)) : 0.0;
+            const bool contact_ok =
+                normal_axis >= 0 &&
+                (!is_surface_task ||
+                 surface_frame_ready_[static_cast<size_t>(task_side)]) &&
+                zero_cal_done_[static_cast<size_t>(task_side)] && ft_active &&
+                normal_force >= surface_orientation_align_min_force_;
+            if (!contact_ok)
+            {
+                // 失接触：偏置保留；持续失接触才重新捕获参考法向，避免单拍
+                // 扰动把已冻结的基准法向清掉又反复重捕（来回震荡）。短时
+                // 接触跌落不重置 refine 次数上限，避免绕过上限反复“动一下”。
+                a.surface_orientation_contact_time = 0.0;
+                a.surface_orientation_refine_time = 0.0;
+                a.surface_orientation_refine_avg.setZero();
+                a.surface_orientation_contact_lost_time += dt;
+                if (a.surface_orientation_contact_lost_time >= 0.2)
+                {
+                    a.surface_orientation_normal_valid = false;
+                    a.surface_orientation_refine_count = 0;
+                    a.surface_orientation_refine_done = false;
+                    a.surface_orientation_refine_total = 0.0;
+                    a.surface_orientation_contact_H.setZero();
+                    a.surface_orientation_contact_g.setZero();
+                    a.surface_orientation_contact_point.setZero();
+                    a.surface_orientation_contact_point_valid = false;
+                    a.surface_orientation_capture_axis.setZero();
+                    a.surface_orientation_pivot_offset.setZero();
+                    a.surface_orientation_pivot_valid = false;
+                    a.surface_orientation_pivot_bias_anchor = a.surface_orientation_bias;
+                    a.surface_orientation_position_bias_anchor =
+                        a.surface_orientation_position_bias;
+                    a.surface_orientation_pivot_anchor_valid = false;
+                }
             }
+            else
+            {
+                a.surface_orientation_contact_lost_time = 0.0;
+            }
+
+            // 参考法向的首次捕获只要求力已进入设定值附近（避免在接近冲击段
+            // 采样），不再要求严格的末端静止门限：力控稳态微动/测量噪声会让
+            // motion_settled 长期不成立，导致永远不捕获/不复测（表现为不收敛）。
+            // 到位后的复测靠“目标已停 + 时间窗口平均”来保证稳定。
+            const auto& align_setpoint = forceSetpointFor(is_left);
+            const double force_des_axis =
+                normal_axis >= 0 &&
+                        normal_axis < static_cast<int>(align_setpoint.size())
+                    ? align_setpoint[static_cast<size_t>(normal_axis)] : 0.0;
+            const double force_err_axis = normal_axis >= 0
+                ? force_des_axis - force_feedback_sign_ * wrench_task(normal_axis) : 0.0;
+            const bool force_ready = normal_axis >= 0 &&
+                std::abs(force_err_axis) <=
+                    std::max(1.5, 0.3 * std::abs(force_des_axis));
+
+            bool angle_ok = false;
+            bool tangential_ok = false;
+            bool live_converged = false;
+            double angle_meas = 0.0;
+            double f_tan_meas = 0.0;
+
+            if (contact_ok)
+            {
+                // 工具自身法向轴（EE 局部系）：显式配置 compliance_align_tool_axis
+                // 时使用配置向量，否则默认取与任务系力控轴同编号的基向量。
+                Eigen::Vector3d tool_axis_local = Eigen::Vector3d::Zero();
+                if (align_tool_axis_.squaredNorm() > 1e-6)
+                    tool_axis_local = align_tool_axis_.normalized();
+                else
+                    tool_axis_local(static_cast<Eigen::Index>(normal_axis)) = 1.0;
+
+                // 目标工具轴（base 系，含当前偏置）：步进用目标误差，目标转到
+                // 参考法向就停，不会因实测滞后/不可达而目标积分发散。
+                const Eigen::Vector3d target_tool_axis =
+                    ((a.surface_orientation_bias * R_pose_target_base) * tool_axis_local)
+                        .normalized();
+                // 实测工具轴（base 系）：用于完成判定和复测窗口（确保实测已
+                // 真正跟上、静止后再测力方向，避免追着瞬态/滞后跑）。
+                const Eigen::Vector3d actual_tool_axis =
+                    (cur.rotationMatrix * tool_axis_local).normalized();
+
+                // 接触点（TCP 系）估计：外部接触力矩 M = r × F，写成
+                // -[F]× R_actual · r_local = M。按时间累积法方程（带遗忘与岭正则）：
+                // 沿 F 的分量在单一姿态不可观，先取最小范数；工具转动后 F 在 TCP 系
+                // 方向变化，该分量逐渐可解。估计用于姿态旋转时让工具绕接触点而非
+                // TCP 转：否则大角度贴合会把接触点沿面扫出追踪区域/直接脱离接触。
+                {
+                    const Eigen::Vector3d f_base = a.wrench_filt.head<3>();
+                    const Eigen::Vector3d m_base = a.wrench_filt.tail<3>();
+                    const double f_norm = f_base.norm();
+                    if (f_base.allFinite() && m_base.allFinite() &&
+                        f_norm >= surface_orientation_align_min_force_)
+                    {
+                        Eigen::Matrix3d skew_f;
+                        skew_f << 0.0, -f_base.z(), f_base.y(),
+                                  f_base.z(), 0.0, -f_base.x(),
+                                  -f_base.y(), f_base.x(), 0.0;
+                        const Eigen::Matrix3d A = -skew_f * cur.rotationMatrix;
+                        const double decay =
+                            std::exp(-dt / kAlignContactPointTau);
+                        a.surface_orientation_contact_H =
+                            decay * a.surface_orientation_contact_H +
+                            A.transpose() * A +
+                            (kAlignContactPointRidge * f_norm * f_norm) *
+                                Eigen::Matrix3d::Identity();
+                        a.surface_orientation_contact_g =
+                            decay * a.surface_orientation_contact_g +
+                            A.transpose() * m_base;
+                        Eigen::LDLT<Eigen::Matrix3d> ldlt(
+                            a.surface_orientation_contact_H);
+                        const Eigen::Vector3d r_est =
+                            ldlt.solve(a.surface_orientation_contact_g);
+                        if (ldlt.info() == Eigen::Success && r_est.allFinite() &&
+                            r_est.norm() <= kAlignContactPointMaxNorm)
+                        {
+                            if (!a.surface_orientation_contact_point_valid)
+                                a.surface_orientation_contact_point = r_est;
+                            else
+                            {
+                                const double a_r = std::min(1.0, dt / 0.2);
+                                a.surface_orientation_contact_point =
+                                    (1.0 - a_r) * a.surface_orientation_contact_point +
+                                    a_r * r_est;
+                            }
+                            a.surface_orientation_contact_point_valid = true;
+                        }
+                    }
+                }
+                if (is_surface_task && a.surface_orientation_contact_point_valid &&
+                    !a.surface_orientation_pivot_valid)
+                {
+                    // surface 任务系：首次有效接触时快照枢轴，之后冻结。
+                    // 不要实时跟踪 RLS 估计：沿 F 分量在转动 10° 量级时仍严重病态，
+                    // 估计会在 100 mm 量级来回跳，经 (I-R)r 放大成切向位置指令抖动。
+                    a.surface_orientation_pivot_offset =
+                        a.surface_orientation_contact_point;
+                    a.surface_orientation_pivot_valid = true;
+                }
+                const bool contact_offset_manual =
+                    align_contact_offset_.squaredNorm() > 1e-12;
+                const Eigen::Vector3d contact_r_local =
+                    contact_offset_manual ? align_contact_offset_
+                                          : a.surface_orientation_pivot_offset;
+                const bool contact_r_valid =
+                    surface_orientation_align_pivot_ &&
+                    (contact_offset_manual || a.surface_orientation_pivot_valid);
+                align_contact_r_local = contact_r_local;
+                align_contact_r_valid = contact_r_valid;
+                if (is_surface_task &&
+                    !a.surface_orientation_pivot_anchor_valid)
+                {
+                    // surface 任务：从首次有效接触起记录锚点（当前贴合偏置 + 位置偏置）。
+                    // 位置补偿按贴合偏置增量平滑计算，路径段与静止段统一且连续。
+                    a.surface_orientation_pivot_bias_anchor =
+                        a.surface_orientation_bias;
+                    a.surface_orientation_position_bias_anchor =
+                        a.surface_orientation_position_bias;
+                    a.surface_orientation_pivot_anchor_valid = true;
+                    // 非路径段：力控接近后存储目标仍停在接触前位置（力轴上可差
+                    // 几十~上百 mm）。动态任务轴系转动时，这段力轴偏移会投影
+                    // 到位置轴，被位置环当成切向误差 → 转动越大 TCP 越被甩
+                    // 出去。静止对齐锚点建立时把目标沿力轴重定位到当前 TCP。
+                    if (!a.path_active && normal_axis >= 0)
+                    {
+                        const Eigen::Vector3d force_axis_base =
+                            R_b_t.col(static_cast<Eigen::Index>(normal_axis)).normalized();
+                        const double rebase = (cur.position -
+                            (tgt.position + a.surface_orientation_position_bias))
+                                .dot(force_axis_base);
+                        a.target.position += rebase * force_axis_base;
+                        tgt.position += rebase * force_axis_base;
+                        a.target_valid = true;
+                    }
+                }
+
+                // 实时法向估计（仅用于停止窗口内捕获/复测参考法向，不直接驱动每拍目标）。
+                // 法向是“轴”而不是带符号的向量：取与当前工具轴同向的符号，
+                // 避免 180° 翻转导致轴角奇异。
+                Eigen::Vector3d live_normal = Eigen::Vector3d::Zero();
+                bool live_valid = false;
+                if (is_surface_task)
+                {
+                    const Eigen::Matrix3d& R_surface = surface_axes_fixed_
+                        ? surface_normal_rotation_[static_cast<size_t>(task_side)]
+                        : task_frame_rotation_[static_cast<size_t>(task_side)];
+                    live_normal = R_surface
+                                      .col(static_cast<Eigen::Index>(normal_axis)).normalized();
+                    live_valid = live_normal.allFinite() && live_normal.norm() > 0.5;
+                }
+                else
+                {
+                    const Eigen::Vector3d f_base = a.wrench_filt.head<3>();
+                    if (f_base.allFinite() &&
+                        f_base.norm() >= surface_orientation_align_min_force_)
+                    {
+                        live_normal = f_base.normalized();
+                        live_valid = true;
+                    }
+                }
+                if (live_valid && live_normal.dot(actual_tool_axis) < 0.0)
+                    live_normal = -live_normal;
+
+                Eigen::Vector3d n_hat = live_normal;
+                bool n_valid = live_valid;
+
+                if (!is_surface_task)
+                {
+                    // 非 surface 任务系：接触 + 力 + 运动都稳定后捕获参考法向；
+                    // 转动过程中冻结参考法向（不让实时力方向拖着走，避免过冲/震荡）。
+                    if (!a.surface_orientation_normal_valid)
+                    {
+                        if (live_valid && force_ready)
+                        {
+                            const double blend = std::min(1.0, dt / 0.1);
+                            // 捕获窗口内要求工具姿态基本不动（避免边转边捕导致
+                            // 参考/接触点偏、启动乱动）；姿态漂移超阈值则重开窗口。
+                            bool capture_ok = true;
+                            if (a.surface_orientation_contact_time <= 0.0)
+                            {
+                                a.surface_orientation_normal_base = live_normal;
+                                a.surface_orientation_capture_axis = actual_tool_axis;
+                                a.surface_orientation_contact_time = dt;
+                            }
+                            else
+                            {
+                                const double drift = std::atan2(
+                                    a.surface_orientation_capture_axis
+                                        .cross(actual_tool_axis).norm(),
+                                    std::clamp(a.surface_orientation_capture_axis
+                                                   .dot(actual_tool_axis),
+                                               -1.0, 1.0));
+                                if (drift > 0.02)
+                                {
+                                    a.surface_orientation_normal_base = live_normal;
+                                    a.surface_orientation_capture_axis = actual_tool_axis;
+                                    a.surface_orientation_contact_time = dt;
+                                    capture_ok = false;
+                                }
+                                else
+                                {
+                                    a.surface_orientation_normal_base =
+                                        (1.0 - blend) * a.surface_orientation_normal_base +
+                                        blend * live_normal;
+                                    a.surface_orientation_contact_time += dt;
+                                }
+                            }
+                            if (capture_ok &&
+                                a.surface_orientation_contact_time >=
+                                    surface_orientation_align_settle_time_)
+                            {
+                                const double norm =
+                                    a.surface_orientation_normal_base.norm();
+                                if (norm > 1e-6)
+                                {
+                                    a.surface_orientation_normal_base /= norm;
+                                    a.surface_orientation_normal_valid = true;
+                                    a.surface_orientation_refine_count = 0;
+                                    a.surface_orientation_refine_time = 0.0;
+                                    a.surface_orientation_refine_done = false;
+                                    a.surface_orientation_refine_total = 0.0;
+                                    // 捕获时快照接触点偏移作为枢轴，贴合全程冻结；
+                                    // 锚点记录当前贴合偏置，位置补偿由平滑的偏置增量计算。
+                                    a.surface_orientation_pivot_offset =
+                                        a.surface_orientation_contact_point;
+                                    a.surface_orientation_pivot_valid =
+                                        a.surface_orientation_contact_point_valid;
+                                    a.surface_orientation_pivot_bias_anchor =
+                                        a.surface_orientation_bias;
+                                    a.surface_orientation_position_bias_anchor =
+                                        a.surface_orientation_position_bias;
+                                    a.surface_orientation_pivot_anchor_valid = true;
+                                    // 同 surface 分支：静止贴合时消掉力控接近积累的力轴目标偏移。
+                                    if (!a.path_active && normal_axis >= 0)
+                                    {
+                                        const Eigen::Vector3d force_axis_base =
+                                            R_b_t.col(static_cast<Eigen::Index>(normal_axis)).normalized();
+                                        const double rebase = (cur.position -
+                                            (tgt.position + a.surface_orientation_position_bias))
+                                                .dot(force_axis_base);
+                                        a.target.position += rebase * force_axis_base;
+                                        tgt.position += rebase * force_axis_base;
+                                        a.target_valid = true;
+                                    }
+                                    const double captured_angle = std::atan2(
+                                        actual_tool_axis.cross(a.surface_orientation_normal_base).norm(),
+                                        std::clamp(
+                                            actual_tool_axis.dot(a.surface_orientation_normal_base),
+                                            -1.0, 1.0));
+                                    if (node_)
+                                    {
+                                        const Eigen::Vector3d contact_dbg =
+                                            contact_offset_manual
+                                                ? align_contact_offset_
+                                                : (a.surface_orientation_pivot_valid
+                                                       ? a.surface_orientation_pivot_offset
+                                                       : Eigen::Vector3d::Zero());
+                                        RCLCPP_INFO(
+                                            node_->get_logger(),
+                                            "COMPLIANCE %s: force-normal reference captured "
+                                            "(angle=%.2f deg from tool axis, |F|=%.2f N, "
+                                            "contact=[%.0f %.0f %.0f] mm%s)",
+                                            kArmName[is_left ? 0 : 1],
+                                            captured_angle * 180.0 / kPi,
+                                            std::abs(wrench_task(normal_axis)),
+                                            contact_dbg.x() * 1000.0,
+                                            contact_dbg.y() * 1000.0,
+                                            contact_dbg.z() * 1000.0,
+                                            contact_offset_manual ? " manual" : "");
+                                    }
+                                }
+                                else
+                                {
+                                    a.surface_orientation_contact_time = 0.0;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            a.surface_orientation_contact_time = 0.0;
+                            a.surface_orientation_normal_base.setZero();
+                        }
+                    }
+                    if (a.surface_orientation_normal_valid)
+                    {
+                        n_hat = a.surface_orientation_normal_base;
+                        if (n_hat.dot(actual_tool_axis) < 0.0) n_hat = -n_hat;
+                        n_valid = true;
+                    }
+                    else
+                    {
+                        n_valid = false;
+                    }
+                }
+
+                if (n_valid)
+                {
+                    // 全 3D 最短轴对齐（e × n），不再限制单轴。
+                    // 目标误差：驱动目标姿态步进（单调收敛到参考，无积分 windup）。
+                    const Eigen::Vector3d target_err_axis =
+                        target_tool_axis.cross(n_hat);
+                    const double target_sin = target_err_axis.norm();
+                    const double target_angle = target_sin > 1e-9
+                        ? std::atan2(target_sin,
+                                     std::clamp(target_tool_axis.dot(n_hat), -1.0, 1.0))
+                        : 0.0;
+                    // 实测误差：用于完成判定和复测窗口（确认实测跟上再测力方向）。
+                    const Eigen::Vector3d actual_err_axis =
+                        actual_tool_axis.cross(n_hat);
+                    const double actual_sin = actual_err_axis.norm();
+                    const double actual_angle = actual_sin > 1e-9
+                        ? std::atan2(actual_sin,
+                                     std::clamp(actual_tool_axis.dot(n_hat), -1.0, 1.0))
+                        : 0.0;
+                    angle_meas = actual_angle;
+
+                    // 切向力：任务轴系里垂直于力控轴的分量模长（与坐标系无关）。
+                    double f_tan_sq = 0.0;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        if (k == normal_axis) continue;
+                        const double fk = wrench_task(k);
+                        f_tan_sq += fk * fk;
+                    }
+                    f_tan_meas = std::sqrt(std::max(0.0, f_tan_sq));
+
+                    // 已经在稳定/已贴合阶段时给阈值 1.5x 滞回，避免测量噪声
+                    // 在边界抖动导致稳定计时反复清零（表现为 done/lost 交替）。
+                    const bool holding_good =
+                        a.surface_orientation_stable_time > 0.0 ||
+                        a.surface_orientation_aligned ||
+                        a.surface_orientation_refine_done;
+                    const double angle_tol = surface_orientation_align_deadband_ *
+                        (holding_good ? 1.5 : 1.0);
+                    const double tan_tol =
+                        surface_orientation_align_tangential_force_tol_ *
+                        (holding_good ? 1.5 : 1.0);
+                    angle_ok = target_angle <= angle_tol && actual_angle <= angle_tol;
+                    tangential_ok = f_tan_meas <= tan_tol;
+
+                    if (target_angle > angle_tol && target_sin > 1e-9)
+                    {
+                        // 按目标误差比例接近：目标转到参考就停，步长小、无冲过。
+                        const double rate = std::min(
+                            surface_orientation_align_max_rate_,
+                            surface_orientation_align_approach_gain_ * target_angle);
+                        const double step = std::min(target_angle, rate * dt);
+                        const Eigen::Vector3d step_axis = target_err_axis / target_sin;
+                        const double bias_limit =
+                            align_enabled_ && surface_orientation_align_
+                                ? std::min(align_max_, surface_orientation_align_max_)
+                                : (align_enabled_ ? align_max_
+                                                  : surface_orientation_align_max_);
+                        const Eigen::Matrix3d R_step =
+                            Eigen::AngleAxisd(step, step_axis).toRotationMatrix();
+                        const Eigen::Matrix3d old_bias =
+                            a.surface_orientation_bias;
+                        Eigen::Matrix3d new_bias = R_step * old_bias;
+                        const Eigen::AngleAxisd aa(new_bias);
+                        if (aa.angle() > bias_limit)
+                            new_bias = Eigen::AngleAxisd(
+                                bias_limit, aa.axis()).toRotationMatrix();
+                        a.surface_orientation_bias = new_bias;
+                    }
+
+                    // 到位后复测实时法向：切向力仍超阈值时，把参考法向向窗口
+                    // 平均后的力方向做阻尼更新（每轮只改残差 25%，单轮 ≤1.15°，
+                    // 累计 ≤3.4°，最多 4 轮），小步多轮更流畅；收敛或到上限后
+                    // 锁存冻结参考，不再反复追。
+                    // 复测的到位/静止条件：目标已到达参考；实测不要求进入死区
+                    // （否则姿态被接触力矩顶住时会一直等，表现为“补偿一点、停一段”），
+                    // 只要大致跟上（≤4×deadband）且角速度已很小即可开始平均。
+                    const bool refine_pose_ready =
+                        target_angle <= angle_tol &&
+                        actual_angle <=
+                            surface_orientation_align_deadband_ * 4.0 &&
+                        a.measured_velocity.head<3>().norm() < 0.005 &&
+                        a.measured_velocity.tail<3>().norm() < 0.02;
+                    if (!is_surface_task)
+                    {
+                        if (a.surface_orientation_refine_done)
+                        {
+                            live_converged = true;
+                        }
+                        else if (refine_pose_ready && live_valid)
+                        {
+                            const double blend = std::min(1.0, dt / 0.1);
+                            if (a.surface_orientation_refine_time <= 0.0)
+                                a.surface_orientation_refine_avg = live_normal;
+                            else
+                                a.surface_orientation_refine_avg =
+                                    (1.0 - blend) * a.surface_orientation_refine_avg +
+                                    blend * live_normal;
+                            a.surface_orientation_refine_time += dt;
+                            if (a.surface_orientation_refine_time >=
+                                surface_orientation_align_settle_time_)
+                            {
+                                Eigen::Vector3d live_avg =
+                                    a.surface_orientation_refine_avg;
+                                if (live_avg.allFinite() && live_avg.norm() > 1e-6)
+                                {
+                                    live_avg.normalize();
+                                    if (live_avg.dot(actual_tool_axis) < 0.0)
+                                        live_avg = -live_avg;
+                                    const double live_sin =
+                                        actual_tool_axis.cross(live_avg).norm();
+                                    const double live_angle = live_sin > 1e-9
+                                        ? std::atan2(live_sin,
+                                                     std::clamp(actual_tool_axis.dot(live_avg),
+                                                                -1.0, 1.0))
+                                        : 0.0;
+                                    const double residual_tol =
+                                        surface_orientation_align_deadband_ * 1.5;
+                                    const bool need_refine =
+                                        f_tan_meas > tan_tol &&
+                                        live_angle > residual_tol;
+                                    const bool can_refine =
+                                        need_refine &&
+                                        a.surface_orientation_refine_count < kAlignMaxRefines &&
+                                        a.surface_orientation_refine_total <
+                                            kAlignRefineTotalCap;
+                                    if (can_refine)
+                                    {
+                                        const double ref_angle = std::atan2(
+                                            n_hat.cross(live_avg).norm(),
+                                            std::clamp(n_hat.dot(live_avg), -1.0, 1.0));
+                                        double blend_eff = kAlignRefineBlend;
+                                        if (blend_eff * ref_angle > kAlignRefineMaxStep)
+                                            blend_eff = kAlignRefineMaxStep /
+                                                std::max(ref_angle, 1e-9);
+                                        Eigen::Vector3d ref_new =
+                                            (1.0 - blend_eff) * n_hat +
+                                            blend_eff * live_avg;
+                                        if (ref_new.norm() > 1e-6)
+                                        {
+                                            ref_new.normalize();
+                                            const double applied = std::atan2(
+                                                n_hat.cross(ref_new).norm(),
+                                                std::clamp(n_hat.dot(ref_new), -1.0, 1.0));
+                                            ++a.surface_orientation_refine_count;
+                                            a.surface_orientation_refine_total += applied;
+                                            a.surface_orientation_normal_base = ref_new;
+                                            a.surface_orientation_refine_time = 0.0;
+                                            a.surface_orientation_stable_time = 0.0;
+                                            a.surface_orientation_aligned = false;
+                                            angle_ok = false;
+                                            if (node_)
+                                            {
+                                                RCLCPP_INFO(
+                                                    node_->get_logger(),
+                                                    "COMPLIANCE %s: force-normal refine #%d "
+                                                    "(residual=%.2f deg, apply=%.2f deg, "
+                                                    "total=%.2f deg, |Ftan|=%.2f N)",
+                                                    kArmName[is_left ? 0 : 1],
+                                                    a.surface_orientation_refine_count,
+                                                    live_angle * 180.0 / kPi,
+                                                    applied * 180.0 / kPi,
+                                                    a.surface_orientation_refine_total *
+                                                        180.0 / kPi,
+                                                    f_tan_meas);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            a.surface_orientation_refine_time = 0.0;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        a.surface_orientation_refine_done = true;
+                                        live_converged = true;
+                                        if (need_refine && node_)
+                                        {
+                                            RCLCPP_WARN(
+                                                node_->get_logger(),
+                                                "COMPLIANCE %s: force-normal refine stopped "
+                                                "(rounds=%d, total=%.2f deg, residual=%.2f deg, "
+                                                "|Ftan|=%.2f N); freezing reference",
+                                                kArmName[is_left ? 0 : 1],
+                                                a.surface_orientation_refine_count,
+                                                a.surface_orientation_refine_total *
+                                                    180.0 / kPi,
+                                                live_angle * 180.0 / kPi, f_tan_meas);
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    a.surface_orientation_refine_time = 0.0;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            a.surface_orientation_refine_time = 0.0;
+                        }
+                    }
+                    else
+                    {
+                        live_converged = true;
+                    }
+                }
+            }
+
+            // 判定贴合完成：实测角度 <= deadband + 接触连续稳定 hold_time。
+            // surface 任务系仍要求切向力 <= 阈值；非 surface 任务系的切向力只用于
+            // 触发 refine 复测（真实接触的摩擦/剪切会让总切向力长期超过 0.15 N，
+            // 若作为硬条件，refine 锁存后永远不报 done，脚本只能超时）。refine
+            // 收敛或锁存后，以“目标法向对齐 + 实测跟到位 + 稳定时间”判定完成。
+            const bool aligned_now = contact_ok && angle_ok &&
+                (is_surface_task ? tangential_ok : live_converged);
+            if (aligned_now)
+            {
+                a.surface_orientation_stable_time += dt;
+                if (!a.surface_orientation_aligned &&
+                    a.surface_orientation_stable_time >=
+                        surface_orientation_align_hold_time_)
+                {
+                    a.surface_orientation_aligned = true;
+                    if (node_)
+                    {
+                        RCLCPP_INFO(
+                            node_->get_logger(),
+                            "COMPLIANCE %s: force-normal alignment done "
+                            "(angle=%.2f deg, deadband=%.2f deg, |Ftan|=%.2f N, "
+                            "tol=%.2f N, stable>=%.1f s)",
+                            kArmName[is_left ? 0 : 1],
+                            angle_meas * 180.0 / kPi,
+                            surface_orientation_align_deadband_ * 180.0 / kPi,
+                            f_tan_meas,
+                            surface_orientation_align_tangential_force_tol_,
+                            surface_orientation_align_hold_time_);
+                    }
+                }
+            }
+            else
+            {
+                a.surface_orientation_stable_time = 0.0;
+                if (a.surface_orientation_aligned)
+                {
+                    a.surface_orientation_aligned = false;
+                    if (node_)
+                    {
+                        RCLCPP_INFO(
+                            node_->get_logger(),
+                            "COMPLIANCE %s: force-normal alignment lost "
+                            "(contact=%d angle=%.2f deg |Ftan|=%.2f N)",
+                            kArmName[is_left ? 0 : 1], contact_ok ? 1 : 0,
+                            angle_meas * 180.0 / kPi, f_tan_meas);
+                    }
+                }
+            }
+
+            // 绕接触点旋转的位置补偿（base 系目标位置偏置）：
+            // 以捕获锚点为基准、按**贴合偏置增量**计算（平滑且兼容变姿态路径）：
+            //   bias_pos = bias_anchor + (R_bias_anchor - R_bias) * R_target_base * r_local
+            // 静止/常姿态路径时等价于 (R_anchor_target - R_target_now) * r_local；
+            // 路径回放期间若 align_during_path=true，姿态转动同样绕接触点进行，
+            // 不会把接触点扫偏或压入斜面；路径启动时清零并重锚，路径结束时无跳变。
+            if (contact_ok && align_contact_r_valid &&
+                a.surface_orientation_pivot_anchor_valid)
+            {
+                Eigen::Vector3d bias_pos =
+                    a.surface_orientation_position_bias_anchor +
+                    (a.surface_orientation_pivot_bias_anchor -
+                     a.surface_orientation_bias) *
+                        (R_pose_target_base * align_contact_r_local);
+                const double pb_norm = bias_pos.norm();
+                if (pb_norm > kAlignPositionBiasMax)
+                    bias_pos *= kAlignPositionBiasMax / pb_norm;
+                a.surface_orientation_position_bias = bias_pos;
+            }
+            } // !a.path_active || align_during_path
+            // 接触丢失时保留当前姿态/位置偏置，不回弹；切换任务系/重进会话/开关贴合时清零。
+            R_pose_target = a.surface_orientation_bias * R_pose_target;
+            // 统一叠加枢轴位置补偿（路径启动时已清零并重锚：!align_during_path 时恒为 0，
+            // align_during_path 时绕接触点补偿，且路径结束瞬间连续无跳变）。
+            tgt.position += a.surface_orientation_position_bias;
+            }  // force-normal branch
         }
-        // 仅偏置目标姿态，目标位置保持不变；接触点由实际接触环境决定，
-        // 控制器只按任务轴系与力控轴决定旋转方向。
+        else
+        {
+            a.surface_orientation_aligned = false;
+            a.surface_orientation_stable_time = 0.0;
+            a.surface_orientation_refine_time = 0.0;
+            a.surface_orientation_refine_avg.setZero();
+            a.surface_orientation_refine_count = 0;
+            a.surface_orientation_refine_done = false;
+            a.surface_orientation_refine_total = 0.0;
+        }
+        // 偏置目标姿态，并在贴合时叠加绕接触点的目标位置补偿；
+        // 控制器只按任务轴系与选中的力控轴决定旋转轴/方向。
         tgt.setRotation(R_pose_target);
 
         // 姿态误差使用实测姿态闭环。
@@ -3405,19 +4513,24 @@ namespace arms_controller_common
                 if (!servo_guard_enabled_ || !a.servo_limited) a.pos_integral(i) += ki_dt * dp(i);
                 a.pos_integral(i) = std::clamp(
                     a.pos_integral(i), -hybrid_pos_ki_max_, hybrid_pos_ki_max_);
-                // 低速时逐渐减弱阻尼。
+                // 阻尼只作用于相对目标前馈的速度误差（v_ee - v_ff），
+                // 避免巡航段把路径速度前馈 target_twist_task 抵消掉而引入额外滞后。
                 const double vmax_i = i < static_cast<int>(hybrid_cart_vmax_.size())
                                           ? hybrid_cart_vmax_[i] : 0.05;
+                const double v_fb_err = v_ee_fb_task(i) - target_twist_task(i);
                 const double fade = std::clamp(
-                    std::abs(v_ee_fb_task(i)) / std::max(vmax_i / 3.0, 1e-3), 0.0, 1.0);
-                const double gain = servo_guard_enabled_ ? std::min(K / (1.0 + D), servoOuterRate()) : K / (1.0 + D);
+                    std::abs(v_fb_err) / std::max(vmax_i / 3.0, 1e-3), 0.0, 1.0);
+                const double gain = servo_guard_enabled_
+                    ? std::min(K / (1.0 + D), servoPositionOuterRate())
+                    : K / (1.0 + D);
                 // 目标速度前馈：路径回放时由 PathPlan 解析给出（切向 × 弧长速度）。
                 // 开环项，不改变闭环极点；恒速段把 v/K 的跟随滞后直接消掉。
-                const double v_p = target_twist_task(i) + gain * dp(i) + a.pos_integral(i);
-                const double damp = hybrid_pos_vel_damping_ * fade * v_ee_fb_task(i);
-                v_des(i) = (v_p * damp > 0.0)
-                    ? v_p - std::clamp(damp, -std::abs(v_p), std::abs(v_p))
-                    : v_p;
+                const double v_fb_ctrl = gain * dp(i) + a.pos_integral(i);
+                const double damp = hybrid_pos_vel_damping_ * fade * v_fb_err;
+                const double v_fb_damped = (v_fb_ctrl * damp > 0.0)
+                    ? v_fb_ctrl - std::clamp(damp, -std::abs(v_fb_ctrl), std::abs(v_fb_ctrl))
+                    : v_fb_ctrl;
+                v_des(i) = target_twist_task(i) + v_fb_damped;
             }
 
             // 用 AngleAxis 计算姿态误差，并转到固定任务轴系。
@@ -3437,21 +4550,26 @@ namespace arms_controller_common
                 if (!servo_guard_enabled_ || !a.servo_limited) a.pos_integral(i+3) += ki_dt * rotvec(i);
                 a.pos_integral(i+3) = std::clamp(
                     a.pos_integral(i+3), -hybrid_pos_ki_max_, hybrid_pos_ki_max_);
-                // 平移与旋转分别计算阻尼衰减。
+                // 旋转轴同样只对相对目标角速度前馈的误差施加速度阻尼。
                 const double vmax_i = i+3 < static_cast<int>(hybrid_cart_vmax_.size())
                                           ? hybrid_cart_vmax_[i+3] : 0.3;
+                const double v_fb_err = v_ee_fb_task(i + 3) - target_twist_task(i + 3);
                 const double fade = std::clamp(
-                    std::abs(v_ee_fb_task(i+3)) / std::max(vmax_i / 6.0, 1e-3), 0.0, 1.0);
-                const double gain = servo_guard_enabled_ ? std::min(K / (1.0 + D), servoOuterRate()) : K / (1.0 + D);
-                const double v_p = target_twist_task(i + 3) + gain * rotvec(i) + a.pos_integral(i + 3);
-                const double damp = hybrid_pos_vel_damping_ * fade * v_ee_fb_task(i+3);
-                v_des(i+3) = (v_p * damp > 0.0)
-                    ? v_p - std::clamp(damp, -std::abs(v_p), std::abs(v_p))
-                    : v_p;
+                    std::abs(v_fb_err) / std::max(vmax_i / 6.0, 1e-3), 0.0, 1.0);
+                const double gain = servo_guard_enabled_
+                    ? std::min(K / (1.0 + D), servoPositionOuterRate())
+                    : K / (1.0 + D);
+                const double v_fb_ctrl = gain * rotvec(i) + a.pos_integral(i + 3);
+                const double damp = hybrid_pos_vel_damping_ * fade * v_fb_err;
+                const double v_fb_damped = (v_fb_ctrl * damp > 0.0)
+                    ? v_fb_ctrl - std::clamp(damp, -std::abs(v_fb_ctrl), std::abs(v_fb_ctrl))
+                    : v_fb_ctrl;
+                v_des(i + 3) = target_twist_task(i + 3) + v_fb_damped;
             }
         }
 
         // Force axes: v = (F_err + I) / D
+        const bool free_drag = isFreeDragMode(task_side);
         {
             for (int i = 0; i < 6; ++i) {
                 if (S(i) < 0.5) {
@@ -3497,30 +4615,46 @@ namespace arms_controller_common
                 if (diag_due) { diag_f_contact[i] = in_contact; }
 
                 // 用累积行程比判断停滞，避免伺服延迟误触发。
+                // 6 轴零力自由拖动时不做停滞锁死（人手停顿或遇限位换向很常见）。
                 const double xmax_i = i < 3 ? hybrid_force_xmax_lin_ : hybrid_force_xmax_ang_;
                 const double cmd_travel = std::abs(a.force_vdisp(i));
                 const double ach_travel = std::abs(a.force_disp(i));
-                a.force_stall_time[i] =
-                    cmd_travel > 5e-3 * xmax_i &&
-                    ach_travel < hybrid_force_realize_tol_ * cmd_travel
-                        ? a.force_stall_time[i] + dt : 0.0;
-                a.force_axis_stalled[i] = a.force_stall_time[i] >= hybrid_force_stall_time_;
-                if (a.force_axis_stalled[i])
+                if (free_drag)
                 {
-                    if (node_)
+                    a.force_stall_time[i] = 0.0;
+                    a.force_axis_stalled[i] = false;
+                }
+                else
+                {
+                    a.force_stall_time[i] =
+                        cmd_travel > 5e-3 * xmax_i &&
+                        ach_travel < hybrid_force_realize_tol_ * cmd_travel
+                            ? a.force_stall_time[i] + dt : 0.0;
+                    a.force_axis_stalled[i] = a.force_stall_time[i] >= hybrid_force_stall_time_;
+                    if (a.force_axis_stalled[i])
                     {
-                        static rclcpp::Clock kStallWarnClock(RCL_STEADY_TIME);
-                        RCLCPP_WARN_THROTTLE(node_->get_logger(), kStallWarnClock, 2000,
-                            "COMPLIANCE %s: force axis %ld no response (cmd %.4f %s, meas %.4f) "
-                            "— holding; check contact/TCP or use S=0.",
-                            kArmName[is_left ? 0 : 1], static_cast<long>(i),
-                            cmd_travel, i < 3 ? "m" : "rad", ach_travel);
+                        if (node_)
+                        {
+                            static rclcpp::Clock kStallWarnClock(RCL_STEADY_TIME);
+                            RCLCPP_WARN_THROTTLE(node_->get_logger(), kStallWarnClock, 2000,
+                                "COMPLIANCE %s: force axis %ld no response (cmd %.4f %s, meas %.4f) "
+                                "— holding; check contact/TCP or use S=0.",
+                                kArmName[is_left ? 0 : 1], static_cast<long>(i),
+                                cmd_travel, i < 3 ? "m" : "rad", ach_travel);
+                        }
+                        // 虚拟位移缓慢回退 → 行程比恢复 → 自动重试。
+                        a.force_vdisp(i) *= std::max(0.0, 1.0 - hybrid_force_stall_release_ * dt);
                     }
-                    // 虚拟位移缓慢回退 → 行程比恢复 → 自动重试。
-                    a.force_vdisp(i) *= std::max(0.0, 1.0 - hybrid_force_stall_release_ * dt);
                 }
 
-                if (!in_contact)
+                if (free_drag)
+                {
+                    // 零力自由拖动：纯阻尼导纳，清零积分避免松手后惯性滑行/回弹。
+                    a.force_integral(i) = 0.0;
+                    if (diag_due) { diag_f_realized[i] = true; diag_f_integral[i] = 0.0; }
+                    v_des(i) = f_eff / std::max(D, 1e-3);
+                }
+                else if (!in_contact)
                 {
                     // 自由段：积分一律清零，绝不允许带着偏置接触。
                     a.force_integral(i) = 0.0;
@@ -3700,16 +4834,41 @@ namespace arms_controller_common
             ramp_position_group(3, 6);
         }
 
+        // 绕接触点旋转的力控轴运动学前馈（关键解耦项）：
+        // 位置轴通过 tgt.position += bias_pos 补偿枢轴平移，但力控轴（S=1）
+        // 忽略 tgt.position；若工具存在切向杠杆 r_local（如 10 cm 胶棒），
+        // 仅绕 TCP 旋转会直接把尖端按 ω×(R·r_local) 扎进表面或抬离表面，
+        // 引发力环↔法向环 0.5 Hz 震荡。这里把与最终角速度指令严格同步的
+        // TCP 枢轴补偿速度直接叠加到平移力控轴，保证姿态旋转不影响接触力。
+        if (force_align_active && align_contact_r_valid && !free_drag)
+        {
+            const Eigen::Vector3d omega_des_base = R_b_t * v_des.tail<3>();
+            const Eigen::Vector3d r_base = cur.rotationMatrix * align_contact_r_local;
+            const Eigen::Vector3d v_pivot_task = R_t_b * (-omega_des_base.cross(r_base));
+            for (int i = 0; i < 3; ++i)
+            {
+                if (S(i) < 0.5) continue;
+                const double vmax = i < static_cast<int>(hybrid_cart_vmax_.size())
+                    ? std::max(std::abs(hybrid_cart_vmax_[i]), 1e-6) : 0.05;
+                v_des(i) = std::clamp(v_des(i) + v_pivot_task(i), -vmax, vmax);
+            }
+        }
+
         // 按虚拟行程限制向外运动，实测越界另行检查。
         for (int i = 0; i < 6; ++i) {
-            if (S(i) < 0.5)
+            if (S(i) < 0.5 || free_drag)
             {
                 a.force_disp(i) = 0.0; a.force_vdisp(i) = 0.0;
                 a.force_disp_pinned[i] = false;
                 a.force_axis_stalled[i] = false; a.force_stall_time[i] = 0.0;
                 continue;
             }
-            const double xmax = i < 3 ? hybrid_force_xmax_lin_ : hybrid_force_xmax_ang_;
+            double xmax = i < 3 ? hybrid_force_xmax_lin_ : hybrid_force_xmax_ang_;
+            // 贴合准备/对准阶段可额外收紧力控虚拟行程（不影响实测位移安全限位）。
+            if (i < 3 && surface_orientation_align_travel_limit_ > 0.0)
+            {
+                xmax = std::min(xmax, surface_orientation_align_travel_limit_);
+            }
             const double margin = hybrid_force_xmax_margin_ratio_ * xmax;
             const double proposed = a.force_vdisp(i) + v_des(i) * dt;
             a.force_disp_pinned[i] = false;
@@ -3774,9 +4933,8 @@ namespace arms_controller_common
                 if (scale < 1.0 - 1e-9)
                 {
                     v_des(i) *= scale;
-                    // 让下一周期的 realized / 积分闸看到真实指令，否则它会按未
-                    // 压减的速度去判「饱和 / 没响应」，把积分误锁死。
-                    a.v_des_filt(i) = v_des(i);
+                    // 让下一周期的 realized / 积分闸按同比例看到缩减，同时不把枢轴前馈混进 v_des_filt。
+                    a.v_des_filt(i) *= scale;
                 }
             }
         }
@@ -3950,13 +5108,17 @@ namespace arms_controller_common
         // 收尾会就地修正 qdot（限位逃逸、盒钳制），所以用副本。
         Eigen::VectorXd qdot = qdot_in;
 
-        // 利用冗余自由度避开关节限位。
+        // 利用冗余自由度避开关节限位、肘部伸直奇异与 6/7 轴腕部耦合边界。
+        // 仅在自碰撞约束未激活时执行，避免与碰撞退让冲突。
         double diag_limit_escape = 0.0;
         double diag_limit_escape_scale = 0.0;
         if (hybrid_inverse_method_ == "QP" &&
-            hybrid_joint_limit_avoidance_gain_ > 0.0)
+            hybrid_joint_limit_avoidance_gain_ > 0.0 &&
+            collision_active_rows_ == 0)
         {
-            constexpr double kActivation = 0.8;
+            // 0.6 起步：例如 M6 CCS 肘关节 j4∈[-2.48,-0.02] 在 q4>-0.51 rad(-29°)
+            // 即开始在 6D 精确零空间内轻柔弯曲防伸直奇异，同时保持末端 6D 速度不变。
+            constexpr double kActivation = 0.6;
             Eigen::VectorXd center_velocity = Eigen::VectorXd::Zero(n);
             for (Eigen::Index i = 0;
                  i < n && i < a.joint_lower.size() && i < a.joint_upper.size(); ++i)
@@ -3973,6 +5135,26 @@ namespace arms_controller_common
                 if (activation > 0.0)
                     center_velocity(i) = -std::copysign(
                         hybrid_joint_limit_avoidance_gain_ * activation, normalized);
+            }
+
+            // 6/7 轴耦合限位 |q6|+|q7| <= lim：进入 75% 边界时同步在零空间向内回退。
+            if (n >= 2 && wrist_coupling_max_ > hybrid_joint_limit_margin_)
+            {
+                const Eigen::Index i6 = n - 2;
+                const Eigen::Index i7 = n - 1;
+                const double q6 = hold_positions_[offset + static_cast<size_t>(i6)];
+                const double q7 = hold_positions_[offset + static_cast<size_t>(i7)];
+                const double lim = wrist_coupling_max_ - hybrid_joint_limit_margin_;
+                const double s = std::abs(q6) + std::abs(q7);
+                constexpr double kCouplingAct = 0.75;
+                if (lim > 1e-6 && s > kCouplingAct * lim)
+                {
+                    const double act = std::clamp(
+                        (s / lim - kCouplingAct) / (1.0 - kCouplingAct), 0.0, 1.0);
+                    const double pull = hybrid_joint_limit_avoidance_gain_ * act;
+                    if (std::abs(q6) > 1e-6) center_velocity(i6) -= std::copysign(pull, q6);
+                    if (std::abs(q7) > 1e-6) center_velocity(i7) -= std::copysign(pull, q7);
+                }
             }
 
             if (center_velocity.squaredNorm() > 1e-12)
@@ -4303,6 +5485,11 @@ namespace arms_controller_common
                 }
                 else fdbg[0] = '\0';
             }
+            const Eigen::Vector3d align_bias_diag =
+                align_method_ == AlignmentMethod::kTorqueAdmittance
+                    ? a.alignment.bias
+                    : R_t_b * compliance_detail::rotationVector(
+                        a.surface_orientation_bias);
             char buf[1280];
             std::snprintf(buf, sizeof(buf),
                 "[COMPLIANCE diag] %s err=[%s %s %s %s %s %s] | "
@@ -4330,7 +5517,7 @@ namespace arms_controller_common
                 diag_f_err[0], diag_f_err[1], diag_f_err[2], diag_f_err[3], diag_f_err[4], diag_f_err[5],
                 diag_f_eff[0], diag_f_eff[1], diag_f_eff[2], diag_f_eff[3], diag_f_eff[4], diag_f_eff[5],
                 fd[0], fd[1], fd[2], fd[3], fd[4], fd[5],
-                a.alignment.bias(0), a.alignment.bias(1), a.alignment.bias(2));
+                align_bias_diag(0), align_bias_diag(1), align_bias_diag(2));
             RCLCPP_INFO(node_->get_logger(), "%s", buf);
         }
 
@@ -4686,6 +5873,13 @@ namespace arms_controller_common
                (arms_[0].joint_count > 0 || arms_[1].joint_count > 0);
     }
 
+    double StateCompliance::servoPositionOuterRate() const
+    {
+        // 位控轴不经过力传感器/导纳输出低通滤波器，不应叠加它们的延迟。
+        return compliance_detail::servoOuterRate(
+            servo_delay_, servo_bandwidth_hz_, servo_bandwidth_ratio_, 0.0);
+    }
+
     double StateCompliance::servoOuterRate() const
     {
         auto filter_delay = [](double alpha) {
@@ -4782,6 +5976,7 @@ namespace arms_controller_common
                     const Vec6 next_lead_task = to_task_frame(R_t_b, next_lead);
                     const Vec6 increment_task = to_task_frame(R_t_b, increment[s]);
                     const auto& selection = task_selection_[s];
+                    const bool free_drag = isFreeDragMode(s);
                     for (int i = 0; i < 6; ++i)
                     {
                         if (i >= static_cast<int>(selection.size()) ||
@@ -4795,9 +5990,12 @@ namespace arms_controller_common
                         if (next_lead_task(i) < lo - 1e-10 || next_lead_task(i) > hi + 1e-10)
                             reduction = std::min(reduction, compliance_detail::commandLeadScale(
                                 lead_task[s](i), delta, guard_lead));
-                        const double travel_limit = i < 3 ? hybrid_force_xmax_lin_ : hybrid_force_xmax_ang_;
-                        reduction = std::min(reduction, compliance_detail::commandLeadScale(
-                            arms_[s].force_vdisp(i), increment_task(i), travel_limit));
+                        if (!free_drag)
+                        {
+                            const double travel_limit = i < 3 ? hybrid_force_xmax_lin_ : hybrid_force_xmax_ang_;
+                            reduction = std::min(reduction, compliance_detail::commandLeadScale(
+                                arms_[s].force_vdisp(i), increment_task(i), travel_limit));
+                        }
                     }
                 }
                 if (reduction >= 1.0 - 1e-9) break;
@@ -4824,11 +6022,13 @@ namespace arms_controller_common
             const Vec6 increment_task = to_task_frame(
                 taskFrameRotation(s).transpose(), increment[s]);
             const auto& selection = task_selection_[s];
+            const bool free_drag = isFreeDragMode(s);
             for (int i = 0; i < 6; ++i)
             {
                 if (i >= static_cast<int>(selection.size()) ||
                     selection[i] < 0.5) continue;
-                a.force_vdisp(i) += increment_task(i);
+                if (free_drag) a.force_vdisp(i) = 0.0;
+                else a.force_vdisp(i) += increment_task(i);
                 if (a.servo_limited)
                 {
                     a.v_des_filt(i) = increment_task(i) / dt;
@@ -4875,11 +6075,17 @@ namespace arms_controller_common
             state.rightArmJoints = q_all.tail(static_cast<Eigen::Index>(arms_[1].joint_count));
         if (measured)
         {
-            for (auto& entry : state.auxiliaryJoints)
+            state.auxiliaryJoints.clear();
+            const size_t n_aux = std::min(pos_if.size(), controller_joint_names_.size());
+            const size_t arm_end = arm_offset_ + arms_[0].joint_count + arms_[1].joint_count;
+            state.auxiliaryJoints.reserve(n_aux);
+            for (size_t j = 0; j < n_aux; ++j)
             {
-                const auto it = std::find(controller_joint_names_.begin(), controller_joint_names_.end(), entry.first);
-                const auto j = static_cast<size_t>(std::distance(controller_joint_names_.begin(), it));
-                if (j < pos_if.size()) entry.second = pos_if[j].get().get_optional().value_or(entry.second);
+                if (j >= arm_offset_ && j < arm_end) continue;
+                const double fallback = j < hold_positions_.size() ? hold_positions_[j] : 0.0;
+                state.auxiliaryJoints.emplace_back(
+                    controller_joint_names_[j],
+                    pos_if[j].get().get_optional().value_or(fallback));
             }
         }
         return state;
@@ -4909,6 +6115,8 @@ namespace arms_controller_common
 
         geometry_msgs::msg::TransformStamped tf_sensor_from_tcp;
         geometry_msgs::msg::TransformStamped tf_world_from_sensor;
+        Eigen::Matrix3d R_ws = Eigen::Matrix3d::Identity();
+        bool have_r_ws = false;
         try
         {
             // Tool CoM is normally expressed in the TCP frame.  Some models
@@ -4932,19 +6140,73 @@ namespace arms_controller_common
             }
             if (!have_tool_tf) return false;
 
-            try
+            // 优先用实时 Pinocchio FK 计算 base <- sensor（与关节采样同拍，
+            // 消除手臂快速旋转时的 TF 滞后假重力），再叠加 world <- base 的外参 TF。
+            if (kinematicsAvailable())
             {
-                tf_world_from_sensor =
-                    tf_buffer_->lookupTransform(gravity_frame_, sensor_frame,
-                                                tf2::TimePointZero);
+                try
+                {
+                    const RobotState state = makeRobotState(/*measured=*/true);
+                    const auto sensor_pose = kinematics_->computeFramePose(state, sensor_frame);
+                    if (sensor_pose.rotationMatrix.allFinite())
+                    {
+                        const std::string base_frame =
+                            teleop_base_frame_.empty() ? std::string("base_link") : teleop_base_frame_;
+                        Eigen::Matrix3d R_wb = Eigen::Matrix3d::Identity();
+                        std::string ref_frame = base_frame;
+                        if (gravity_frame_ != base_frame && !gravity_frame_.empty())
+                        {
+                            try
+                            {
+                                const auto tf_wb = tf_buffer_->lookupTransform(
+                                    gravity_frame_, base_frame, tf2::TimePointZero);
+                                const auto& q_wb = tf_wb.transform.rotation;
+                                R_wb = Eigen::Quaterniond(q_wb.w, q_wb.x, q_wb.y, q_wb.z)
+                                           .normalized().toRotationMatrix();
+                                ref_frame = tf_wb.header.frame_id;
+                                tf_world_from_sensor.header.stamp = tf_wb.header.stamp;
+                            }
+                            catch (const tf2::TransformException&)
+                            {
+                                // world <- base 不可用时回退到 base_frame（水平地面假设）
+                            }
+                        }
+                        R_ws = R_wb * sensor_pose.rotationMatrix;
+                        const Eigen::Quaterniond q_ws(R_ws);
+                        tf_world_from_sensor.header.frame_id = ref_frame + "(FK)";
+                        tf_world_from_sensor.child_frame_id = sensor_frame;
+                        tf_world_from_sensor.transform.rotation.x = q_ws.x();
+                        tf_world_from_sensor.transform.rotation.y = q_ws.y();
+                        tf_world_from_sensor.transform.rotation.z = q_ws.z();
+                        tf_world_from_sensor.transform.rotation.w = q_ws.w();
+                        have_r_ws = true;
+                    }
+                }
+                catch (const std::exception&)
+                {
+                    // sensor_frame 不在 Pinocchio 模型里时回退到完整 TF 查询
+                }
             }
-            catch (const tf2::TransformException& error)
+
+            if (!have_r_ws)
             {
-                status += "reference TF " + gravity_frame_ + " <- " + sensor_frame +
-                    ": " + error.what() + "; trying base_link; ";
-                tf_world_from_sensor =
-                    tf_buffer_->lookupTransform("base_link", sensor_frame,
-                                                tf2::TimePointZero);
+                try
+                {
+                    tf_world_from_sensor =
+                        tf_buffer_->lookupTransform(gravity_frame_, sensor_frame,
+                                                    tf2::TimePointZero);
+                }
+                catch (const tf2::TransformException& error)
+                {
+                    status += "reference TF " + gravity_frame_ + " <- " + sensor_frame +
+                        ": " + error.what() + "; trying base_link; ";
+                    tf_world_from_sensor =
+                        tf_buffer_->lookupTransform("base_link", sensor_frame,
+                                                    tf2::TimePointZero);
+                }
+                const auto& q_ws = tf_world_from_sensor.transform.rotation;
+                R_ws = Eigen::Quaterniond(q_ws.w, q_ws.x, q_ws.y, q_ws.z).toRotationMatrix();
+                have_r_ws = true;
             }
         }
         catch (const tf2::TransformException& error)
@@ -4964,9 +6226,6 @@ namespace arms_controller_common
                              tf_sensor_from_tcp.transform.translation.z);
         const Eigen::Vector3d com_s = R_st * com_tcp + t_st;
 
-        const auto& q_ws = tf_world_from_sensor.transform.rotation;
-        Eigen::Matrix3d R_ws =
-            Eigen::Quaterniond(q_ws.w, q_ws.x, q_ws.y, q_ws.z).toRotationMatrix();
         const Eigen::Vector3d F_world(0.0, 0.0, -mass * gravity_accel_);
         const Eigen::Vector3d F_s = R_ws.transpose() * F_world;
         const Eigen::Vector3d tau_s = com_s.cross(F_s);
@@ -4980,31 +6239,31 @@ namespace arms_controller_common
                                    const std::string& sensor_frame,
                                    const std::array<double, 6>& wrench_ee) const
     {
-        // 转换到基座系并平移力矩参考点。
+        // 转换到基座系并平移力矩参考点：
+        // 优先用同一份实时关节快照的 Pinocchio FK 计算 sensor 与 tcp，
+        // 避免异步 TF(TimePointZero) 与实时 FK 混用导致运动中 (p_sensor-p_tcp)×F 假力矩。
         if (side_index < 0 || side_index > 1 || !kinematics_)
             throw std::runtime_error("COMPLIANCE wrench transform requires arm kinematics");
         const RobotState state = makeRobotState(/*measured=*/true);
         const auto tcp = kinematics_->computeSingleEndEffectorPose(state, kArmName[side_index]);
         Eigen::Matrix<double, 6, 1> wrench;
         for (int i = 0; i < 6; ++i) wrench(i) = wrench_ee[i];
-        if (tf_buffer_)
+        try
         {
-            try
-            {
-                return compliance_detail::transformWrench(
-                    *tf_buffer_, teleop_base_frame_.empty() ? "base_link" : teleop_base_frame_,
-                    sensor_frame, tcp.position, wrench);
-            }
-            catch (const tf2::TransformException&) {}
+            const auto sensor = kinematics_->computeFramePose(state, sensor_frame);
+            const Eigen::Vector3d force = sensor.rotationMatrix * wrench.head<3>();
+            Eigen::Matrix<double, 6, 1> result;
+            result << force, sensor.rotationMatrix * wrench.tail<3>() +
+                (sensor.position - tcp.position).cross(force);
+            return result;
         }
-        // Exact sensor frame only: another frame can have a different origin/rotation.
-        // FK and TCP are both expressed in the planning model's base frame.
-        const auto sensor = kinematics_->computeFramePose(state, sensor_frame);
-        const Eigen::Vector3d force = sensor.rotationMatrix * wrench.head<3>();
-        Eigen::Matrix<double, 6, 1> result;
-        result << force, sensor.rotationMatrix * wrench.tail<3>() +
-            (sensor.position - tcp.position).cross(force);
-        return result;
+        catch (const std::exception&)
+        {
+            if (!tf_buffer_) throw;
+        }
+        return compliance_detail::transformWrench(
+            *tf_buffer_, teleop_base_frame_.empty() ? "base_link" : teleop_base_frame_,
+            sensor_frame, tcp.position, wrench);
     }
 
     bool StateCompliance::stampedPoseToBase(
@@ -5013,8 +6272,12 @@ namespace arms_controller_common
     {
         if (!tf_buffer_) return false;
 
-        const std::string target_frame = teleop_base_frame_.empty()
-                                             ? "base_link" : teleop_base_frame_;
+        std::string target_frame;
+        {
+            std::lock_guard<std::mutex> lk(path_config_mutex_);
+            target_frame = path_base_frame_cached_;
+        }
+        if (target_frame.empty()) target_frame = "base_link";
         if (msg.header.frame_id == target_frame)
         {
             pose_base = msg.pose;
@@ -5096,7 +6359,16 @@ namespace arms_controller_common
 
         // ── 轨迹设置回退：消息里「空 / 0」的字段用 /<arm>_compliance_path_settings
         //    存的值补上（消息永远优先，所以不设设置 = 旧行为）。
-        const PathSettings& st = path_settings_[is_left ? 0 : 1];
+        // 在锁下快照跨线程共享的配置，避免与控制线程 updateParam() / 服务回调竞争。
+        PathSettings st;
+        double path_vmax = 0.0;
+        std::string base_frame;
+        {
+            std::lock_guard<std::mutex> lk(path_config_mutex_);
+            st = path_settings_[is_left ? 0 : 1];
+            path_vmax = path_vmax_cached_;
+            base_frame = path_base_frame_cached_;
+        }
         const std::string frame =
             msg.header.frame_id.empty() ? st.frame_id : msg.header.frame_id;
 
@@ -5194,12 +6466,8 @@ namespace arms_controller_common
         limits.jerk = path_jerk_;
         // 轨迹速度不得超过控制器自己的平移速度上限（否则 QP 会整组缩放，
         // 前馈与实际速度不一致 —— 前馈是开环量，必须与规划速度严格一致）。
-        double path_vmax = 0.0;
-        if (!hybrid_cart_vmax_.empty())
+        if (path_vmax > 0.0)
         {
-            path_vmax = std::abs(hybrid_cart_vmax_.front());
-            for (int i = 1; i < 3 && i < static_cast<int>(hybrid_cart_vmax_.size()); ++i)
-                path_vmax = std::min(path_vmax, std::abs(hybrid_cart_vmax_[i]));
             // 硬上限：duration 反解之后 PathPlan 还会再检查一次（超了就拒绝）
             limits.max_speed = path_vmax;
             if (limits.speed > 0.0) limits.speed = std::min(limits.speed, path_vmax);
@@ -5210,8 +6478,9 @@ namespace arms_controller_common
         if (!reason.empty()) return reject(reason);
 
         // 路径已接受：先把「将要跑的轨迹」画到 RViz（圆弧按真实几何采样）。
-        // 放在这里而不是控制线程，是因为这一步只读 plan、不发任何控制量。
-        publishPathPreview(is_left, plan, frame);
+        // plan 内的全部角点已转到控制参考系 base_frame，预览 marker 必须用 base_frame，
+        // 不能用输入消息的原始 frame_id（否则跨坐标系下发时预览会画偏）。
+        publishPathPreview(is_left, plan, base_frame);
 
         {
             std::lock_guard<std::mutex> lk(path_mutex_);
@@ -5303,9 +6572,31 @@ namespace arms_controller_common
             a.path_t0 = time.seconds();
             a.path_t_last = 0.0;
 
-            // 从当前目标衔接路径起点。
+            // 从当前目标衔接路径起点；但存在平移力控轴时 a.target 的力轴
+            // 分量不被位置环跟踪（力控接近后可与实测相差几十 mm），若仍从
+            // a.target 起步，入段会先跑一大段无效的“力轴目标”；用当前实测
+            // 位置作为入段起点，路径从机器人实际所在处直接开始。
+            const auto& sel_for_prologue = taskSelectionFor(is_left);
+            bool has_force_translation_axis = false;
+            for (int i = 0; i < 3; ++i)
+            {
+                if (i < static_cast<int>(sel_for_prologue.size()) &&
+                    sel_for_prologue[static_cast<size_t>(i)] > 0.5)
+                    has_force_translation_axis = true;
+            }
             const Eigen::Vector3d goal = a.path.start_position();
-            const Eigen::Vector3d from = a.target_valid ? a.target.position : current.position;
+            const Eigen::Vector3d from = has_force_translation_axis
+                ? current.position
+                : (a.target_valid
+                       ? (a.target.position + a.surface_orientation_position_bias)
+                       : current.position);
+            // 路径启动时把起点贴合残留的枢轴位置偏置交接给入段起点并清零重锚：
+            // 路径段若开启 align_during_path 则从 0 起按偏置增量绕接触点补偿，
+            // 未开启时全程为 0，路径结束瞬间与终点目标完全连续无跳变。
+            a.surface_orientation_position_bias.setZero();
+            a.surface_orientation_position_bias_anchor.setZero();
+            a.surface_orientation_pivot_bias_anchor = a.surface_orientation_bias;
+            a.surface_orientation_pivot_anchor_valid = false;
             const Eigen::Quaterniond from_q =
                 a.target_valid ? a.target.quaternion : current.quaternion;
             a.path_prologue_distance = (goal - from).norm();
@@ -5387,7 +6678,7 @@ namespace arms_controller_common
         const double t = std::max(raw_t, 0.0);
 
         // 持续落后且实测速度不足时终止回放。
-        const double eff_rate = std::max(servoOuterRate(), 0.1);
+        const double eff_rate = std::max(servoPositionOuterRate(), 0.1);
         const double ramp_lag = a.path.speed() / eff_rate;
         const double track_limit = std::max({kPathTrackErrorLimit,
                                              kPathTrackLeadTime * a.path.accel(),
@@ -5395,8 +6686,11 @@ namespace arms_controller_common
         auto commitTarget = [&](bool guard) -> void {
             ++a.target_updates;
             const Eigen::Matrix3d R_t_b = taskFrameRotation(is_left ? 0 : 1).transpose();
-            // 只统计位控轴的跟踪误差（固定任务轴系）。
-            Eigen::Vector3d delta = R_t_b * (a.target.position - current.position);
+            // 只统计位控轴的跟踪误差（固定任务轴系）。路径期间若开启贴合枢轴
+            // 补偿，实际跟踪目标为 a.target.position + surface_orientation_position_bias，
+            // 必须按实际目标比较，避免姿态调整被误判为“跟不上”。
+            Eigen::Vector3d delta = R_t_b * (
+                a.target.position + a.surface_orientation_position_bias - current.position);
             int counted = 0;
             const auto& selection = taskSelectionFor(is_left);
             for (int i = 0; i < 3; ++i)

@@ -531,9 +531,10 @@ ros2 topic pub /fsm_command std_msgs/msg/Int32 "data: 2" -1
 
 | 控件 | 含义 | 写 | 读 |
 |------|------|----|----|
-| 曲面贴合 | 力矩驱动的目标姿态偏置 | `compliance_align_enable` | `align_enabled` |
+| 曲面贴合 | 启用曲面贴合目标姿态偏置 | `compliance_align_enable` | `align_enabled` |
+| 贴合方式 | `法向合力估计` / `力矩积分` 二选一 | `compliance_align_method` | `align_method` |
 | 最大偏置角 | 可纠正的最大倾角 [°]（默认 15） | `compliance_align_max` [rad] | `align_max` |
-| 回中速率 | 失去接触后的回中速率 [1/s] | `compliance_align_release` | `align_release` |
+| 回中速率 | 仅力矩积分模式：失接触后的偏置回中速率 [1/s] | `compliance_align_release` | `align_release` |
 | 左臂偏置、右臂偏置 | 当前让位角 [°]（绿色正常 / 红色 = 已顶到上限） | — | `align_bias_left/right` |
 
 悬停偏置读数可看到轴角向量；分组下方提示行会在旋转轴仍为力控（S=1）时变红警告。
@@ -864,20 +865,83 @@ approach_limit = min(force_vmax,
 | 层 | 输入 | 开关 | 用途 |
 |----|------|------|------|
 | ① 标称偏转 | 你给的角度 `compliance_align_cmd_rpy`（任务轴系 RPY [rad]，默认 `base`） | 恒生效（为 0 时无影响） | 工件倾角已知时**直接命令**工具倾多少 |
-| ② 力矩外环 | 实测力矩误差 → 导纳 → 轴角偏置 θ_bias（有界） | `compliance_align_enable`（默认 `false`） | 只修 ① 之后的残余贴合误差 |
+| ② 贴合外环 | 由 `compliance_align_method` 选择：法向合力估计 / 力矩积分 | `compliance_align_enable`（法向模式也可用 `compliance_surface_orientation_align`） | 自动修正 ① 之后的残余贴合误差 |
+
+`compliance_align_method` 取值：
+- `force_normal`（默认）：纯力法向姿态跟踪，不积分腕部力矩，不依赖 $M=d\times F$ 的方向；
+  支持接触点枢轴补偿、参考法向冻结、限速有界和阻尼复测。失去接触时保持偏置。
+- `torque_admittance`：旧版腕部力矩误差导纳积分，保留旋转柔顺性；失接触时按
+  `compliance_align_release` 回中，不做接触点位置补偿。
+
+RViz 面板的「贴合方式」下拉框对应 `compliance_align_method`；控制器的 `align_method`
+状态字段会回传当前模式，脚本也可以通过 `ros2 param set` 切换。
 
 ```
-目标姿态 R_tgt  ←① R_a·R(cmd)·R_aᵀ·R_tgt        （任务轴系，绕目标位置旋转）
-                ←② R_a·R(θ_bias)·R_aᵀ·上一步   （任务轴系，力矩误差驱动，|θ_bias|≤align_max）
+目标姿态 R_tgt  ←① R_bt·R(cmd)·R_btᵀ·R_tgt        （任务轴系 RPY，标称偏转）
+                ←② R_bias · 上一步                 （base 系旋转，|θ_bias|≤align_max）
                 → 位控轴(S=0) 用 K·Δx 跟踪
 ```
 
-`R_a` 是该臂任务轴系到 base 的旋转。以下量与力位控制共用 `compliance_task_frame_left/right`，默认 `base`。
+`R_bt` 是该臂任务轴系到 base 的旋转。以下量与力位控制共用 `compliance_task_frame_left/right`，默认 `base`。
 - `compliance_align_cmd_rpy` / `/left|right_align_cmd` 的 RPY 轴；
-- 贴合外环力矩误差、`alignment.bias/integral` 的积分轴与 `align_bias_*` 遥测轴；
+- `align_bias_*` 遥测轴（任务轴系轴角向量）；
 - 贴合法向取唯一选中的平移力控轴。
 
-两层都只偏置**目标姿态**，目标位置保持不变；任务轴系与选中的力控轴只决定旋转轴/方向。接触点由实际接触环境决定，控制器不假设也不估算接触点。
+以下先说明默认的 `force_normal` 模式；`torque_admittance` 仍使用原来的腕部力矩导纳积分。
+`force_normal` 模式**不积分腕部力矩**：接触点不在 TCP 时 $M=d\times F$，其方向与真实倾角无关，
+积分会绕错误轴转到脱离接触。它改为：
+
+- **法向估计**：`surface` 任务系取估计法向（见上节）；其他任务系（如 `left_tcp_offset`）
+  取滤波后的接触合力方向（base 系，取与当前工具轴同向的符号）。非 `surface` 任务系在
+  接触力接近设定值后，稳定 `compliance_surface_orientation_align_settle_time`
+  （默认 0.3 s）窗口平均捕获参考法向；**转动过程中冻结参考法向**（不让实时合力拖着走，
+  避免过冲/震荡）。**步进按目标姿态误差计算**（目标转到参考法向即停，不会因实测滞后/
+  不可达而积分 windup）；**完成判定用实测姿态误差**，且要等目标与实测都进入容差并
+  稳定一个 `settle_time` 窗口（线速度 < 5 mm/s、角速度 < 0.02 rad/s）后才复测实时力方向。
+  若切向力仍超阈值，把参考法向朝窗口平均后的力方向做**阻尼更新**（每轮只改残差 25%，
+  单轮 ≤1.15°，累计 ≤3.4°，最多 4 轮），收敛或到上限后锁存冻结参考。阻尼更新上限刻意
+  压小：转动/位置补偿引起的滑动摩擦会把合力方向带偏，多轮追着合力转会把接触点带跑
+  （实测曾累计追转 17° 仍不收敛）；锁存后不再改变参考、也不再被切向力抖动阻断 done
+  （日志仍打印 |Ftan|）。失接触/切换轴系/改力控轴/开关贴合时重置。
+  路径回放期间冻结整个贴合外环（不更新参考/偏置），已有偏置仍叠加到路径目标上，
+  避免回放中 refine 改变姿态把直线拉弯。脚本还可用
+  `compliance_surface_orientation_align_freeze=true` 在起点对准完成后永久冻结外环
+  （仍继续把已有 bias 叠加到目标姿态），实现“只在起点贴合、后续移动不再贴合”。
+  非 `surface` 任务系的切向力阈值只触发 refine 复测；refine 收敛或锁存后以
+  “目标法向对齐 + 实测跟到位 + 稳定时间”判定 `force_align_done`，避免摩擦导致
+  总切向力长期超阈而永远不完成。
+- **旋转轴**：全 3D 最短轴 $\hat e\times\hat n$，不限单轴，曲面法向不在某固定平面内
+  也能贴合；`compliance_align_curvature_direction` 仅为兼容保留，已不再限制旋转轴。
+- **绕接触点旋转（切向防滑）**：由滤波后的接触力矩估计接触点在 TCP 系的位置
+  （$M=r\times F$，带遗忘与岭正则的递推最小二乘；沿 $F$ 的分量在单一姿态不可观，
+  先取最小范数）。**枢轴在捕获参考法向时快照一次并全程冻结**：转动 10° 量级时法
+  方程在沿 $F$ 方向仍严重病态，实时跟踪 RLS 估计会在 100 mm 量级跳动，经
+  $(I-R)r$ 放大为切向位置指令抖动，所以不做实时更新。目标位置补偿以捕获锚点为
+  基准、按**目标姿态**（限速步进产生的平滑指令）计算：
+  $\text{bias}_{\text{pos}} = \text{bias}_0 +
+  (R_{\text{anchor,target}} - R_{\text{target}})\,r_{\text{local}}$；
+  不能用实测姿态，否则实测角度噪声/结构振动会经杠杆 $r$ 在 500 Hz 直接回灌位置
+  目标形成正反馈抖动。稳态实测=目标时接触点精确保持不动（补偿上限 0.30 m，接触点
+  估计模长上限 0.40 m）。**建立锚点时会先把内部目标沿力控轴重定位到当前实测 TCP**：
+  力控接近后旧目标与实测在力轴上可差几十~上百 mm，动态任务轴系一转，这段力轴偏移
+  会投影到位置轴而被位置环当成切向误差，实测 10° 转动会甩出约 20 mm 并摩擦自激；
+  重定位后转动不再带动力轴长杠杆。估计值打印在 `reference captured` 日志的
+  `contact=[x y z] mm`；也可用 `compliance_surface_orientation_align_contact_offset`
+  （TCP 系 [m]，非零时覆盖自动估计）。已知真实接触点时手动指定是把切向滑移压到
+  最小的最直接方式。
+- **限速/有界**：步进速率按角度误差比例减小：
+  $\min(\text{max\_rate},\ \text{approach\_gain}\cdot\theta)$（近似一阶收敛，接近目标时
+  减速，避免等速冲过），且总偏置角不超过上限（`compliance_align_enable` 下为
+  `compliance_align_max`，仅 `compliance_surface_orientation_align` 下为
+  `compliance_surface_orientation_align_max`）。
+- **贴合完成判定**（`/compliance_force_status` 的 `left_force_align_done` /
+  `right_force_align_done`）：实测角度误差 ≤
+  `compliance_surface_orientation_align_deadband`、任务轴系切向力 ≤
+  `compliance_surface_orientation_align_tangential_force_tol`，且连续满足 ≥
+  `compliance_surface_orientation_align_hold_time`（进入稳定/已贴合后阈值放宽 1.5×
+  滞回，避免边界抖动导致 done/lost 交替）。
+
+两层都通过偏置**目标姿态**实现；任务轴系与选中的力控轴只决定旋转轴/方向。开启枢轴补偿时，目标位置还会叠加绕接触点的平移补偿（见上）；关闭时目标位置保持不变。
 
 标称偏转有两个入口，**按需选一个**：
 
@@ -896,40 +960,59 @@ ros2 topic pub -r 100 /left_align_cmd std_msgs/msg/Float64MultiArray "{data: [0.
 
 话题一旦收到过合法消息（3 个有限值）就**覆盖**参数值，直到重新进入 COMPLIANCE（`enter()` 会清掉，回落到参数默认）。没有超时失效：流停了就保持最后的倾角。
 
-它和 `align_enabled` 无关：只想要固定/流式倾角时不打开力矩环；想让力矩环再自动修残余时打开 `compliance_align_enable`，两者叠加（都在**任务轴系**下；默认 base）。
+它和 `align_enabled` 无关：只想要固定/流式倾角时不打开贴合；想让法向环再自动修残余时打开 `compliance_align_enable`（或 `compliance_surface_orientation_align`），两者叠加（都在**任务轴系**下；默认 base）。
 
 为什么这样才鲁棒：
 
-- **位控轴永远有增益**（$K\Delta x$）。环境给增益（弹性接触）→ 力矩误差被闭合，贴合成功；
-- 环境不给增益（刚性/无 $k_\theta$）→ 偏置只是**有界地错**（`align_max`，默认 15°），**不会 windup、不会越顶越狠**；
-- 力矩消失或失去接触后由 `align_release` 自动回中（弹簧卸力后自然回位）；
-- **不加回弹项**：偏置本身就是"该姿态需要的让位量"，加弹簧会跟积分抢权限（可纠正量会被压到 $k_{i,max}/(D\cdot K)$ 量级）；有界 + 无接触回中已经够稳；
-- 选择 Z 力控时，贴合外环只保留 X、Y 轴偏置和积分。切换力控轴时清除新法向上的历史分量。
-- 接触时，力矩外环对偏置的更新限速为 0.08 rad/s。达到速率或偏置上限时暂停新增积分，保留积分泄漏。该限制不改变路径回放速度。
-- 未选或选择多个平移力控轴时无法确定唯一贴合法向，清除贴合偏置和积分；平移力控仍照常执行。
-- 所选法向上的实测力绝对值小于 `kAlignMinForce`（1 N）或未完成校准时不做对准，偏置按回弹速率回中。
+- **位控轴永远有增益**（$K\Delta x$），偏置是目标姿态而不是速度/力指令；环境给增益就收敛。
+- 偏置有界（`align_max`，默认 15°）；法向环只按限速朝当前法向估计步进，不累积力矩误差，**不会因 $d\times F$ 绕错误轴 windup**。
+- 不依赖接触点位置/物体质量/腕部力矩；接触丢失时保持当前偏置（不回弹），避免失接触瞬间姿态回退。
+- 实测法向力小于 `compliance_surface_orientation_align_min_force`（默认 1 N；脚本轻压对准时可降到 0.1 N）或未完成校准时不做对准（`force_align_done=false`）。
+- 可用 `compliance_surface_orientation_align_travel_limit`（默认 0=不额外限制）在贴合准备/对准阶段收紧力控轴虚拟行程；它与 `compliance_hybrid_force_xmax_lin` 不同，后者同时是实测位移安全限位，不应为贴合锁位而设到 1 mm。
+- 未选或选择多个平移力控轴时无法确定唯一贴合法向，暂停对准；平移力控仍照常执行。
+- 关闭/开启贴合、切换任务轴系、重新清零传感器及重新进入 COMPLIANCE 时清零偏置和完成状态。
+- 该环只改目标姿态，不改变目标位置，也不改变路径回放速度。
 
 **要求：`rx/ry/rz` 用 `S=0`。** 外环负责偏置，位控负责跟踪；若这三轴仍是 `S=1`，外环偏置的目标位姿没有任何位控轴去跟，会打节流 WARN 提醒。曲面追踪时，路径/遥操作照常给 `target`，外环只叠加姿态偏置。
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
-| `compliance_align_cmd_rpy` | `[0, 0, 0]` | 标称偏转（任务轴系 RPY [rad]，默认 `base`），开环叠加，力矩环只修残余 |
-| `compliance_align_enable` | `false` | 启用贴合外环（力矩轴需 `S=0`） |
-| `compliance_align_max` | `0.26` | 姿态偏置上限 [rad]（15°）——决定最大可纠正的倾角 |
-| `compliance_align_release` | `1.0` | 无接触时偏置的回中速率 [1/s]（弹簧卸力后自动回位） |
+| `compliance_align_cmd_rpy` | `[0, 0, 0]` | 标称偏转（任务轴系 RPY [rad]，默认 `base`），开环叠加 |
+| `compliance_align_method` | `force_normal` | 贴合方式：`force_normal` 法向合力估计；`torque_admittance` 力矩积分导纳 |
+| `compliance_align_enable` | `false` | 启用贴合外环（旋转轴需 `S=0`）；RViz「曲面贴合」写此参数 |
+| `compliance_surface_orientation_align` | `false` | 同一套法向跟踪的独立开关（脚本用）；与上面任一为真即启用 |
+| `compliance_align_max` | `0.26` | 姿态偏置上限 [rad]（15°） |
+| `compliance_surface_orientation_align_max_rate` | `0.15` | 法向跟踪最大角速度 [rad/s] |
+| `compliance_surface_orientation_align_deadband` | `0.01` | 贴合完成角度容差 [rad]（≈0.57°） |
+| `compliance_surface_orientation_align_max` | `1.0` | 纯法向环偏置上限 [rad]（仅该开关启用时） |
+| `compliance_surface_orientation_align_tangential_force_tol` | `0.15` | 贴合完成切向力上限 [N] |
+| `compliance_surface_orientation_align_min_force` | `1.0` | 贴合接触判定最小法向力 [N]；轻压/锁位对准可设 0.1 |
+| `compliance_surface_orientation_align_travel_limit` | `0.0` | 贴合准备/对准阶段力控轴虚拟行程上限 [m]；0=仅用 `compliance_hybrid_force_xmax_lin`；锁位对准脚本设 0.001 |
+| `compliance_surface_orientation_align_hold_time` | `2.0` | 贴合完成连续满足时间 [s] |
+| `compliance_surface_orientation_align_settle_time` | `0.3` | 捕获参考法向前需要的稳定接触时间 [s] |
+| `compliance_surface_orientation_align_approach_gain` | `0.8` | 比例接近增益 [1/s]：速率 = min(max_rate, gain×角度误差) |
+| `compliance_surface_orientation_align_contact_offset` | `[0, 0, 0]` | 手动接触点偏移（TCP 系 [m]）；全 0 时由力矩/力自动估计 |
+| `compliance_surface_orientation_align_pivot_compensation` | `true` | 是否在姿态旋转时绕接触点平移目标位置（关闭则绕 TCP 旋转） |
+| `compliance_surface_orientation_align_freeze` | `false` | 冻结贴合外环更新但保留并叠加当前 bias（脚本起点对准后冻结用） |
+| `compliance_surface_orientation_align_during_path` | `false` | 路径回放期间仍更新贴合外环（配合 `task_frame=surface` 持续估计法向，保持切线姿态） |
+| `compliance_align_curvature_direction` | `[0, 0, 0]` | 已弃用（仅为兼容保留，已忽略）；贴合始终全 3D 最短轴对齐 |
+| `compliance_align_release` / `compliance_align_torque_deadband` / `compliance_align_rotational_damping` / `compliance_align_integral_gain` | — | 仅在 `compliance_align_method=torque_admittance` 生效：回中速率、力矩死区、旋转导纳阻尼、积分增益兼容项 |
 
 在手臂页选择力控/贴合轴系并配置贴合外环，点击 **应用设定**。面板同时显示
 左右臂当前让位角并提示旋转轴是否已改为位控。也可以直接 `ros2 param set`：
 
 ```bash
 ros2 param set /ocs2_arm_controller compliance_align_enable true
+ros2 param set /ocs2_arm_controller compliance_align_method torque_admittance
 ros2 param set /ocs2_arm_controller compliance_align_max 0.26      # 15°
-ros2 param set /ocs2_arm_controller compliance_align_release 1.0
+# 切回默认的力法向估计：
+ros2 param set /ocs2_arm_controller compliance_align_method force_normal
 ```
 
-遥测：`/compliance_force_status` 的 `control_frame[0/1]`（左/右有效任务轴系） / `align_enabled` / `align_max` /
+遥测：`/compliance_force_status` 的 `control_frame[0/1]`（左/右有效任务轴系） / `align_enabled` / `align_method` / `align_max` /
 `align_release` / `align_bias_left[3]` / `align_bias_right[3]`（任务轴系
-轴角向量，模长即让位角）；`task_frame[0/1]` 与 `task_quat_left/right` 报告固定任务轴系。
+轴角向量，模长即让位角） / `left_force_align_done` / `right_force_align_done`；
+`task_frame[0/1]` 与 `task_quat_left/right` 报告固定任务轴系。
 `force_measured_left/right` 与 `force_setpoint_*` 都在各自任务轴系下。
 
 ### 曲面追踪配置服务
@@ -976,13 +1059,13 @@ FK；两种方式都失败或结果非有限时转入 HOLD。
 - **斜面法向轴控制**：把任务轴系的 Z（或 X/Y）对齐斜面法向，勾选对应力控轴（如 `Fz`），
   切向两轴保持位控，即可沿斜面法向力控并在斜面内定位/滑动。法向由固定任务轴系给出，
   不依赖末端朝向；末端姿态仍可由贴合/位控单独控制。
-- **纯反馈曲面连续控制**：`compliance_task_frame_left/right = ee` + `compliance_align_enable =
-  true`，选唯一平移力控轴（如 `Fz`）作为工具
-  法向，旋转轴 `S=0`。贴合外环用力矩反馈连续调整工具姿态使工具面贴合曲面，任务轴系随
-  当前 EE 姿态同步旋转，因此力控轴会跟随工具法向连续变化，不需要预先知道斜面/曲面法向。
-  要求工具与曲面有可产生力矩误差的接触（平面/多接触面），且 `compliance_align_max` 足够大
-  （曲面倾角大时增大，如 60°~90°）；单点尖端且接触点在 TCP 时力矩近似为零，无法由此
-  反馈判断法向，需要改用固定四元数标定或 `surface` 模式。
+- **纯反馈曲面连续控制**：`compliance_task_frame_left/right = ee`（或动态 TF，如
+  `left_tcp_offset`）+ `compliance_align_enable = true`，选唯一平移力控轴（如 `Fx`）作为
+  贴合法向，旋转轴 `S=0`。法向环用滤波后的接触合力方向（base 系）按限速把目标力控轴
+  朝该方向旋转，不积分腕部力矩；任务轴系随当前 EE 姿态同步旋转，力控轴会跟随工具法向
+  连续变化。适合平面/斜面和可产生接触力的曲面；接触点偏移不影响合力方向。
+  （旧版的 `compliance_align_curvature_direction` 单轴限制已取消：曲面法向不一定在
+  固定平面内，外环始终按实测工具轴与参考法向做全 3D 最短轴对齐。）
 - **带移动摩擦的纯反馈曲面法向**：`compliance_task_frame_* = surface` 时，唯一选中的平移
   力控轴作为法向轴。用滤波后的实测末端线速度方向 $\hat t$ 去除滑动摩擦分量，
   $f_\perp=f-(f\cdot\hat t)\hat t$。保留速度的坡度分量，才能跟踪沿行进方向变化的法向。
@@ -993,7 +1076,7 @@ FK；两种方式都失败或结果非有限时转入 HOLD。
   行程与 workspace 参考并重捕获目标（`pending_retarget`），下一次控制周期生效；`ee` 模式
   随姿态连续旋转时只把按轴保存的向量状态做坐标旋转，不重置会话。
 - 自定义 TF 不可用时打节流 WARN 并保留上一次有效旋转。
-- 在 RViz 的「力控/贴合轴系」中选择基座、末端、曲面法向、固定四元数或 TF 帧。仅选择固定四元数时显示 x/y/z/w。选择曲面法向后，如需力矩反馈修正姿态，再勾选「曲面贴合」，点击「应用设定」。
+- 在 RViz 的「力控/贴合轴系」中选择基座、末端、曲面法向、固定四元数或 TF 帧。仅选择固定四元数时显示 x/y/z/w。需要自动修正姿态时，再勾选「曲面贴合」，在「贴合方式」中选择「法向合力估计」或「力矩积分」，点击「应用设定」。
 - 服务 `/set_task_axis_frame`（`arms_ros2_control_msgs/srv/SetTaskAxisFrame`，与
   `/set_surface_tracking` 同级别、控制器常驻）供 headless 启动/脚本设置任务轴系，
   不切换 FSM：
@@ -1023,10 +1106,10 @@ ros2 service call /set_task_axis_frame arms_ros2_control_msgs/srv/SetTaskAxisFra
 `task_frame` 的同值字段。原先力控用 base、贴合用 ee 的配置，升级后两者默认都用 base。
 如果改选 ee，力控方向也会随工具旋转。复用旧的 RPY 指令前，请核对坐标系和力控方向。
 
-贴合外环使用独立的力矩积分。失去接触、FT 失效或尚未完成校准时，
-该积分清零，姿态偏置按 `compliance_align_release` 平滑回中。
-关闭／开启贴合、重新清零传感器及重新进入 COMPLIANCE 会重置贴合偏置和积分。
-关闭贴合后恢复原始目标位姿，由现有位置控制限速／加速度处理跟踪过程。
+`force_normal` 贴合外环不积分腕部力矩：接触丢失时保持当前法向偏置（避免回弹造成反复接触），
+关闭／开启贴合、切换任务轴系、重新清零传感器、取消/重选力控轴及重新进入 COMPLIANCE
+会重置偏置和完成状态。`torque_admittance` 模式则按原有导纳积分运行，失接触时按
+`compliance_align_release` 回中。关闭贴合后恢复原始目标位姿，由现有位置控制限速／加速度处理跟踪过程。
 
 ### 鲁棒导纳：响应守卫
 
@@ -1526,7 +1609,7 @@ ros2 param set /ocs2_arm_controller compliance_zero_cal_duration 5.0
 | `jlim` | 本周期被限位钳制的关节（`idx@hi/lo`；`coupling` = 6/7 轴 L1 耦合投影生效） | 非空 → 目标超出可达空间，关节顶限位 |
 | `f_err`/`f_eff` | 力轴误差 / 死区后误差（N、N·m） | 静止无接触时 \|f_err\|>deadband → 零力残差（重新校零或加大死区） |
 | `fdisp` | 力控轴行程 **指令/实测**（m / rad）。指令侧涨而实测侧不涨 = 发了但没动；`!` = 指令行程顶到软限位；`?` = 已确认停滞（保持、不升级） | 出现 `?` 或 `!` 且 `f_err` 持续大 = 该轴已无调整能力（环境不给增益 / 几何增益变号 / 行程用尽） |
-| `align` | 贴合外环的姿态偏置轴角向量 [rad]（模长 = 当前让位角） | 持续增长到 `\|align\|=align_max` = 环境一直在推、贴合不到位；恒为 0 = 没有力矩误差或未启用 |
+| `align` | 纯力法向姿态偏置轴角向量 [rad]（模长 = 当前让位角） | 顶到 `\|align\|=align_max` = 法向偏差超过可纠正上限；恒为 0 = 未启用或已对准 |
 | `tcp_gap` | 实测末端 vs 当前缓存指令末端的平移／旋转距离（m/rad）；该诊断输出早于最终伺服守卫 | 增大可能来自位置环延迟、承载偏差或硬件跟踪误差；结合最终 `servo guard` 领先量日志判断 |
 
 

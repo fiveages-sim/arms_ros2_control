@@ -108,6 +108,12 @@ namespace arms_controller_common
                                double minimum_distance);
 
     private:
+        enum class AlignmentMethod
+        {
+            kForceNormal,       // 接触合力方向/曲面法向估计 -> 目标姿态追踪
+            kTorqueAdmittance   // 腕部力矩误差 -> 导纳积分 -> 目标姿态偏置
+        };
+
         // ── Per-arm runtime state (index 0 = left, 1 = right) ──
         struct ArmSide
         {
@@ -153,6 +159,9 @@ namespace arms_controller_common
             Eigen::Matrix<double, 6, 1> pos_integral{Eigen::Matrix<double, 6, 1>::Zero()};
             Eigen::Matrix<double, 6, 1> force_integral{Eigen::Matrix<double, 6, 1>::Zero()};
             Eigen::Matrix<double, 6, 1> force_disp{Eigen::Matrix<double, 6, 1>::Zero()};
+            // 平移力控轴的实测位移参考点，**保存在 base 系**。
+            // 不能用任务系坐标向量：只初始化激活轴分量后，任务系一旋转，
+            // 未激活轴的历史分量就会混入当前轴（surface 模式会误报超行程）。
             Eigen::Vector3d workspace_position_reference{Eigen::Vector3d::Zero()};
             // 力控旋转轴的加性逐轴行程 [rad]：每周期把实测姿态的小角度增量按
             // base 轴分量累加。原实现用 log(R·R_refᵀ) 的投影，有两个致命缺陷：
@@ -175,8 +184,47 @@ namespace arms_controller_common
             std::array<bool, 6> force_axis_stalled{};
             // 接触门控的迟滞锁存：进用 contact_eps，退用 0.6·contact_eps。
             std::array<bool, 6> force_in_contact{};
-            // 曲面贴合：力矩驱动的目标姿态偏置（轴角向量，有界）。
+            // 力矩积分模式状态（compliance_align_method=torque_admittance）。
             compliance_detail::AlignmentState alignment;
+            // 曲面贴合：粗先验 + 切向力闭环的目标姿态偏置（base 系旋转矩阵）。
+            // 只修改目标姿态，不做位置补偿。
+            Eigen::Matrix3d surface_orientation_bias{Eigen::Matrix3d::Identity()};
+            // 贴合完成判定：角度 + 切向力 + 接触连续满足 hold_time。
+            bool surface_orientation_aligned{false};
+            double surface_orientation_stable_time{0.0};
+            // 纯力法向姿态跟踪：参考法向捕获/冻结、阻尼复测、接触点与位置补偿。
+            Eigen::Vector3d surface_orientation_normal_base{Eigen::Vector3d::Zero()};
+            bool surface_orientation_normal_valid{false};
+            double surface_orientation_contact_time{0.0};
+            double surface_orientation_contact_lost_time{0.0};
+            double surface_orientation_refine_time{0.0};
+            Eigen::Vector3d surface_orientation_refine_avg{Eigen::Vector3d::Zero()};
+            int surface_orientation_refine_count{0};
+            bool surface_orientation_refine_done{false};
+            double surface_orientation_refine_total{0.0};
+            Eigen::Matrix3d surface_orientation_contact_H{Eigen::Matrix3d::Zero()};
+            Eigen::Vector3d surface_orientation_contact_g{Eigen::Vector3d::Zero()};
+            Eigen::Vector3d surface_orientation_contact_point{Eigen::Vector3d::Zero()};
+            bool surface_orientation_contact_point_valid{false};
+            Eigen::Vector3d surface_orientation_position_bias{Eigen::Vector3d::Zero()};
+            Eigen::Vector3d surface_orientation_capture_axis{Eigen::Vector3d::Zero()};
+            Eigen::Vector3d surface_orientation_pivot_offset{Eigen::Vector3d::Zero()};
+            bool surface_orientation_pivot_valid{false};
+            Eigen::Matrix3d surface_orientation_pivot_bias_anchor{Eigen::Matrix3d::Identity()};
+            Eigen::Vector3d surface_orientation_position_bias_anchor{Eigen::Vector3d::Zero()};
+            bool surface_orientation_pivot_anchor_valid{false};
+            // surface 法向更新的稳态力/加速度门控与按弧长空间弦滤波：
+            // 短时间微分速度在慢速滑动（10 mm/s）下水平跨度仅 1~2 mm，会把 ±0.4 mm 的
+            // 粘滑/力环微抖放大成 ±10° 假坡度；改用按接触点弧长更新的双极空间弦
+            // chord = p_front(L1=5mm) - p_back(L2=18mm) 估计切向，速度无关且抗微抖。
+            double surface_normal_force_prev{0.0};
+            double surface_normal_force_rate{0.0};
+            bool surface_normal_force_prev_valid{false};
+            Eigen::Vector3d surface_normal_pos_prev{Eigen::Vector3d::Zero()};
+            Eigen::Vector3d surface_normal_pos_front{Eigen::Vector3d::Zero()};
+            Eigen::Vector3d surface_normal_pos_back{Eigen::Vector3d::Zero()};
+            Eigen::Vector3d surface_normal_force_filt{Eigen::Vector3d::Zero()};
+            bool surface_normal_meas_filt_valid{false};
             Eigen::Matrix<double, 6, 1> wrench_filt{Eigen::Matrix<double, 6, 1>::Zero()};
             // Low-pass filtered force-axis velocity (adds virtual inertia / damping
             // to the admittance law, suppresses low-frequency drag oscillation).
@@ -184,6 +232,7 @@ namespace arms_controller_common
             EndEffectorPose measured_prev;
             bool measured_prev_valid{false};
             Eigen::Matrix<double, 6, 1> measured_velocity{Eigen::Matrix<double, 6, 1>::Zero()};
+            Eigen::Matrix<double, 6, 1> measured_acceleration{Eigen::Matrix<double, 6, 1>::Zero()};
             Eigen::Matrix<double, 6, 1> command_lead{Eigen::Matrix<double, 6, 1>::Zero()};
             bool servo_limited{false};
             // 力控轴「领先量守卫」的按轴缩放（任务空间）：1.0 = 不限制。
@@ -234,6 +283,42 @@ namespace arms_controller_common
             rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_pub;
             rclcpp::Publisher<geometry_msgs::msg::WrenchStamped>::SharedPtr filtered_wrench_pub;
 
+            void resetSurfaceAlignmentState()
+            {
+                alignment.reset();
+                surface_orientation_bias.setIdentity();
+                surface_orientation_aligned = false;
+                surface_orientation_stable_time = 0.0;
+                surface_orientation_normal_base.setZero();
+                surface_orientation_normal_valid = false;
+                surface_orientation_contact_time = 0.0;
+                surface_orientation_contact_lost_time = 0.0;
+                surface_orientation_refine_time = 0.0;
+                surface_orientation_refine_avg.setZero();
+                surface_orientation_refine_count = 0;
+                surface_orientation_refine_done = false;
+                surface_orientation_refine_total = 0.0;
+                surface_orientation_contact_H.setZero();
+                surface_orientation_contact_g.setZero();
+                surface_orientation_contact_point.setZero();
+                surface_orientation_contact_point_valid = false;
+                surface_orientation_position_bias.setZero();
+                surface_orientation_capture_axis.setZero();
+                surface_orientation_pivot_offset.setZero();
+                surface_orientation_pivot_valid = false;
+                surface_orientation_pivot_bias_anchor.setIdentity();
+                surface_orientation_position_bias_anchor.setZero();
+                surface_orientation_pivot_anchor_valid = false;
+                surface_normal_force_prev = 0.0;
+                surface_normal_force_rate = 0.0;
+                surface_normal_force_prev_valid = false;
+                surface_normal_pos_prev.setZero();
+                surface_normal_pos_front.setZero();
+                surface_normal_pos_back.setZero();
+                surface_normal_force_filt.setZero();
+                surface_normal_meas_filt_valid = false;
+            }
+
             void resetControlState()
             {
                 wrench_filt.setZero();
@@ -247,11 +332,12 @@ namespace arms_controller_common
                 force_in_contact.fill(false);
                 measured_prev_valid = false;
                 measured_velocity.setZero();
+                measured_acceleration.setZero();
                 command_lead.setZero();
                 servo_limited = false;
                 force_lead_scale.fill(1.0);
                 force_feedback_valid = false;
-                alignment.reset();
+                resetSurfaceAlignmentState();
                 qdot_prev.resize(0);
                 v_pos_prev.setZero();
                 v_pos_filt.setZero();
@@ -317,6 +403,8 @@ namespace arms_controller_common
         { return task_selection_[is_left ? 0 : 1]; }
         const std::vector<double>& forceSetpointFor(bool is_left) const
         { return force_setpoint_[is_left ? 0 : 1]; }
+        /** 6 轴全力控且目标力全为 0 的自由拖动示教模式（不受 ±xmax 笼子/停滞锁死限制）。 */
+        bool isFreeDragMode(int side) const;
 
         /**
          * 刷新 compliance_* 参数。只在参数变化（on-set 回调置 dirty）时才真正读取，
@@ -412,7 +500,10 @@ namespace arms_controller_common
         RobotState makeRobotState(bool measured) const;
         RobotState commandRobotState(const std::vector<double>& positions) const;
         bool guardPositionCommands(const std::vector<double>& previous, double dt);
+        /** 力控外环速率上限（含 wrench / force_vel 低通滤波延迟）。 */
         double servoOuterRate() const;
+        /** 位控外环速率上限（不含力传感器/导纳滤波延迟）。 */
+        double servoPositionOuterRate() const;
         double servoResponseHorizon() const;
 
         bool computeToolGravityWrenchInSensorFrame(
@@ -432,8 +523,9 @@ namespace arms_controller_common
         void refreshTaskFrame();
         /** 连续旋转的任务轴系（ee/surface）把按轴保存的向量状态转换到新轴系。 */
         void rotateTaskFrameState(int side, const Eigen::Matrix3d& old_to_new);
-        /** 纯反馈曲面控制：用接触力和实测滑动方向估计法向并更新任务轴系。 */
-        void updateSurfaceTaskFrame(int side, int normal_axis, double dt);
+        /** 纯反馈曲面控制：用接触力和实测接触点滑动方向估计法向并更新任务轴系。 */
+        void updateSurfaceTaskFrame(int side, int normal_axis,
+                                    const EndEffectorPose& cur, double dt);
         /** 任务轴系切换时清空该臂按轴保存的力/位控状态并重捕获目标。 */
         void resetTaskFrameState(int side);
 
@@ -567,11 +659,47 @@ namespace arms_controller_common
         // contact_eps ≤ 0 关闭门控（旧行为）。
         double hybrid_force_contact_eps_{0.0};       // [N]/[Nm]
         double hybrid_force_approach_vel_{0.0};      // [m/s]；≤0 则用 f_eff/D 接近
-        // ── 曲面贴合：力矩驱动的"目标姿态偏置"外环（compliance_align_enable）──
-        // 与力控轴不同：输出不进关节位置积分，而是偏置**目标姿态**，由位控轴
-        // 跟踪。位控轴永远有增益（K·Δx），所以环境给增益就收敛（贴合成功）；
-        // 不给增益也只是有界地"错"（align_max），不会 windup / 越顶越狠。
+        // ── 曲面贴合：两种可切换的目标姿态偏置外环 ──
+        // force_normal：粗先验 + 切向力闭环（接触合力方向/曲面法向）；
+        // torque_admittance：旧版腕部力矩误差导纳积分。
+        AlignmentMethod align_method_{AlignmentMethod::kForceNormal};
         bool align_enabled_{false};
+        // 同一套切向力闭环的独立开关（脚本兼容）：与 align_enabled_ 任一为真即启用。
+        bool surface_orientation_align_{false};
+        // 冻结贴合外环更新（保留并继续叠加已有 bias；用于起点对准后纯轨迹回放）。
+        bool surface_orientation_align_freeze_{false};
+        // 路径回放期间继续更新贴合外环（保持切线姿态）；配合 task_frame=surface
+        // 时法向由去摩擦接触力反馈持续更新。
+        bool surface_orientation_align_during_path_{false};
+        // 切到 surface 时用 task_quat_* 作为初始法向姿态（而不是当前 EE 姿态），
+        // 让起点贴合外环可以在静止状态下从示教姿态收敛到给定法向。
+        bool surface_seed_from_task_quat_{false};
+        // 运动中曲面法向更新滤波时间常数 [s] 与最大角速度 [rad/s]。
+        // 默认慢于姿态贴合环，避免法向轴转得比工具姿态快导致切向力/轨迹振荡。
+        double surface_normal_filter_tau_{0.20};
+        double surface_normal_max_rate_{0.15};
+        // true: surface 任务系的力/位控轴固定（由种子 quat/初始姿态冻结），仅用独立的
+        // surface_normal_rotation_ 估计实时法向去更新姿态贴合偏置；这样法向
+        // 变化不会改变示教坐标系下的前进方向/位置控制轴（默认开启，防动态旋轴拉偏轨迹）。
+        bool surface_axes_fixed_{true};
+        double surface_orientation_align_max_rate_{0.15};  // rad/s
+        double surface_orientation_align_deadband_{0.01};  // rad
+        double surface_orientation_align_max_{1.0};        // rad
+        // 贴合完成判据：切向力阈值 [N] + 连续满足时间 [s]。
+        double surface_orientation_align_tangential_force_tol_{0.15};
+        double surface_orientation_align_min_force_{1.0};  // 贴合接触判定最小法向力 [N]
+        // 贴合开启时力控轴虚拟行程附加上限 [m]；0=仅用 hybrid_force_xmax_lin。
+        // 与 hybrid_force_xmax_lin 分开，后者同时是实测位移安全限位，不能设得太小。
+        double surface_orientation_align_travel_limit_{0.0};
+        double surface_orientation_align_hold_time_{2.0};
+        double surface_orientation_align_settle_time_{0.3};  // s，参考法向捕获/复测窗口
+        bool surface_orientation_align_pivot_{true};         // 绕估计接触点旋转的位置补偿
+        Eigen::Vector3d align_contact_offset_{Eigen::Vector3d::Zero()};  // 手动接触点 [m]
+        // 工具法向轴（TCP/EE 局部系单位向量）；全零时沿用任务系力控轴编号 e_{normal_axis}。
+        // 配了非零值后，可在 base 系 Z 力控下对齐工具 X 轴（不再强绑定轴号）。
+        Eigen::Vector3d align_tool_axis_{Eigen::Vector3d::Zero()};
+        // 按角度误差的比例接近增益 [1/s]：step_rate = min(max_rate, gain*angle)。
+        double surface_orientation_align_approach_gain_{0.8};
         // 标称偏转（任务轴系 RPY [rad]，默认 base，开环叠在目标
         // 姿态上，力矩外环只修残余）。静态默认值来自参数 compliance_align_cmd_rpy；
         // 如果收到过 left/right_align_cmd 话题（逐周期可调），以话题值为准。
@@ -590,8 +718,7 @@ namespace arms_controller_common
         // 贴合偏置、力控/位控的 S、F_des、限位与行程都在该坐标系里解释；只使用旋转，不使用原点。
         //   "base"/空/与 teleop_base_frame 同名：固定 base 系（默认）；
         //   "quat"：使用 task_quat_[side] 给出的相对 base 固定四元数 [x,y,z,w]；
-        //   "ee"：实时被控 EE 姿态（纯反馈曲面连续控制：配合贴合外环跟踪曲面法向）；
-        //   "surface"：接触力去摩擦投影得到法向（利用实测滑动方向）并动态更新轴系；
+        //   "ee" / "surface"：实时被控 EE 姿态（曲面贴合时作为粗先验轴系）；
         //   其他：静态 TF frame 名（查 base <- frame 的 rotation）。
         std::array<std::string, 2> task_frame_{{"base", "base"}};
         std::array<bool, 2> task_frame_changed_{{false, false}};
@@ -600,7 +727,11 @@ namespace arms_controller_common
             std::vector<double>{0.0, 0.0, 0.0, 1.0}};
         Eigen::Matrix3d task_frame_rotation_[2] = {
             Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
+        // 独立于受控任务轴系的实时曲面姿态估计（surface_axes_fixed_ 时使用）。
+        std::array<Eigen::Matrix3d, 2> surface_normal_rotation_{
+            Eigen::Matrix3d::Identity(), Eigen::Matrix3d::Identity()};
         std::array<bool, 2> surface_frame_ready_{{false, false}};
+        Eigen::Vector3d align_curvature_direction_{Eigen::Vector3d::Zero()};
         double hybrid_force_ki_{2.0};
         double hybrid_force_ki_max_{10.0};
         double hybrid_force_ki_leak_{0.5};        // integral leakage [1/s], anti-windup during drag
@@ -637,6 +768,9 @@ namespace arms_controller_common
         double hybrid_force_xmax_lin_{0.2};
         double hybrid_force_xmax_ang_{0.3};
         double hybrid_force_xmax_margin_ratio_{0.2};  // soft-limit fade margin as fraction of xmax
+        // true: 6 轴全力控且目标力全 0（手动示教自由拖动）时取消 ±xmax 行程笼子与
+        // 停滞锁死，并清零力积分防松手回弹；仍保留自碰撞、关节/腕部限位与领先量守卫。
+        bool free_drag_unlimited_{true};
         double hybrid_joint_vmax_{0.8};
         double hybrid_joint_limit_margin_{0.02};
         // 关节接近软限位时，在完整 6D 任务的精确零空间内向中位回退。
@@ -791,6 +925,10 @@ namespace arms_controller_common
         std::mutex wrench_mutex_;
         /// pending_path 的交接锁（订阅线程 → 控制线程，只在换路径时持有）。
         std::mutex path_mutex_;
+        /// path_settings_ 与跨线程路径规划配置（teleop_base_frame_ / path_vmax_）的互斥锁。
+        mutable std::mutex path_config_mutex_;
+        double path_vmax_cached_{0.15};
+        std::string path_base_frame_cached_{"base_link"};
         /// 路径事件的读写锁（订阅线程写 / 控制线程读，20 Hz，临界区只拷两个字符串）。
         std::mutex path_event_mutex_;
 

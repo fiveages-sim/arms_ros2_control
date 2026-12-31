@@ -26,19 +26,23 @@ bool left_zero_cal_done
 bool right_zero_cal_done
 float64 force_feedback_sign
 
-# Surface alignment (曲面贴合): torque-driven target-orientation bias.
-# The loop turns torque error into a bounded axis-angle bias that rotates the
-# TARGET orientation; position axes (S=0) track it.
+# Surface alignment (曲面贴合): selectable target-orientation bias method.
+# align_method: "force_normal" (contact-normal tracking) or
+#               "torque_admittance" (wrist torque integration).
 # Requires rx/ry/rz to be position axes, otherwise the bias is not tracked.
 # control_frame mirrors task_frame for compatibility. Only orientation is biased.
 # align_bias_left/right are axis-angle vectors in that frame; |bias| [rad] is
-# the current compliant re-orientation angle the environment is asking for.
+# the current compliant re-orientation angle.
 bool align_enabled
+string align_method
 string[2] control_frame
 float64 align_max
 float64 align_release
 float64[3] align_bias_left
 float64[3] align_bias_right
+# 纯力法向姿态跟踪完成判定：角度 <= deadband、任务系切向力 <= 阈值、接触连续满足 hold_time。
+bool left_force_align_done
+bool right_force_align_done
 
 # Per-arm task axis frame for force/position axes (not alignment frame).
 # task_frame[0]=left, task_frame[1]=right: effective name ("base"/teleop base,
